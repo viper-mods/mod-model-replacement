@@ -20,6 +20,7 @@ notify.remember_on = "Збережені правила завантажатьс
 notify.remember_off = "Збережені правила не завантажаться під час запуску (Очистити збережені правила видаляє їх)"
 notify.remember_failed = "Не вдалося змінити: {error}"
 notify.cant_change = "Неможливо змінити цього персонажа: {reason}"
+notify.model_too_big = "{file} має {size} МБ; межа — {limit} МБ"
 notify.no_nearby_npc = "У радіусі 30 м немає NPC"
 notify.copied_nearest = "Скопійовано найближчого NPC {model} ({outfit}) і збережено!"
 notify.copied_items.one = "{count} предмет"

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.20
+
+- **Fixed: big .glb / .vrm models (over 32 MB) failed with "GLB data is truncated".** VRChat
+  avatars with their textures inside are often 50-200 MB; only the first 32 MB was read, so the
+  file looked cut off. Models up to 256 MB now load (VIper 23bec44b).
+- A model file over 256 MB is no longer cut off: the mod says so once, e.g. "Nardoragon.glb is
+  300 MB; the limit is 256 MB" (in all 21 languages), and logs it.
+
 ## v0.3.19
 
 - **An Appearance Menu preset no longer follows you to the next character.** After you put a preset on a character (for example a dancer, with a preset made on Lucia) and then picked another character as the replacement (Mandy, a police officer...), the new character was dressed in the preset's clothes about a second after it appeared, even after Restore all. A preset's clothes now belong to that preset: a character picked after it wears its own clothes. Clothes picked on their own in the clothing page still stay on when you change the character.

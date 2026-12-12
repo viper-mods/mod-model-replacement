@@ -20,6 +20,7 @@ notify.remember_on = "Les règles enregistrées seront chargées au lancement du
 notify.remember_off = "Les règles enregistrées ne seront pas chargées au démarrage (Effacer les règles enregistrées les oublie)"
 notify.remember_failed = "Impossible de modifier : {error}"
 notify.cant_change = "Impossible de modifier ce personnage : {reason}"
+notify.model_too_big = "{file} fait {size} Mo ; la limite est de {limit} Mo"
 notify.no_nearby_npc = "Aucun PNJ trouvé dans un rayon de 30 m"
 notify.copied_nearest = "PNJ le plus proche {model} ({outfit}) copié et enregistré !"
 notify.copied_items.one = "{count} vêtement"

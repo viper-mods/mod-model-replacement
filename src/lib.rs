@@ -51,13 +51,14 @@ mod drawable_guard;
 mod fallback_d3d12;
 mod fallback_raster;
 mod lipsync;
+mod model_file;
 mod ped_names;
 mod ped_tex;
 mod saved;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.19";
+pub const MOD_VERSION: &str = "0.3.20";
 
 /// The mod's player-visible text, one table per language (`i18n/*.toml`, English first).
 pub(crate) static TR: viper::i18n::Strings = viper::i18n::Strings::new(&[
@@ -1071,9 +1072,7 @@ impl FrontendState {
             }
             v.restore_all();
             let full = replace::resolve_glb_path(&path);
-            let wide: Vec<u16> = full.encode_utf16().collect();
-            let Some(bytes) = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&wide], ""), replace::MAX_GLB_BYTES) else {
-                viper::log!("model-replacement: vehicle glb not found: {full}");
+            let Ok(bytes) = model_file::read(&full, "vehicle glb") else {
                 v.glb = None;
                 return;
             };
@@ -1092,7 +1091,7 @@ impl FrontendState {
                     None => alloc::format!("{full}.tex"),
                 };
                 let tw: Vec<u16> = tp.encode_utf16().collect();
-                viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tw], ""), 16).is_some()
+                viper_rt::sys::file_attributes(&viper_rt::sys::WidePath::join(&[&tw], "")).is_some()
             };
             let opts = viper::native_vehicle::VehicleMeshOptions { collapse_lods: true, palette_uvs: !v.tex_sidecar, ..Default::default() };
             v.swaps = if !v.abs_drawables.is_empty() {
@@ -1335,10 +1334,10 @@ impl FrontendState {
             return Err(viper::Error::Unsupported("D3D12 fallback hook install failed"));
         }
 
-        let wide: Vec<u16> = key.encode_utf16().collect();
-        let wp = viper_rt::sys::WidePath::join(&[&wide], "");
-        let bytes = viper_rt::sys::read_file(&wp, replace::MAX_GLB_BYTES)
-            .ok_or(viper::Error::NotFound)?;
+        let bytes = model_file::read(&key, "D3D12 fallback").map_err(|e| match e {
+            viper_rt::sys::ReadError::NotFound => viper::Error::NotFound,
+            viper_rt::sys::ReadError::TooBig { .. } => viper::Error::Refused("the .glb file is too big"),
+        })?;
 
         let slot = self.fallback_next_slot;
         let (verts, tris, textures) = fallback_d3d12::register_glb_bytes(slot, &bytes).map_err(|e| {
@@ -1478,10 +1477,7 @@ impl FrontendState {
         }
 
         let full = replace::resolve_glb_path(&glb_path);
-        let wide: Vec<u16> = full.encode_utf16().collect();
-        let wp = viper_rt::sys::WidePath::join(&[&wide], "");
-        let Some(bytes) = viper_rt::sys::read_file(&wp, replace::MAX_GLB_BYTES) else {
-            viper::log!("model-replacement: native_mesh failed to read '{full}', falling back to scene3d");
+        let Ok(bytes) = model_file::read(&full, "native_mesh") else {
             self.native_swap_failed_ped = Some(ped_ptr);
             return false;
         };
@@ -1856,6 +1852,9 @@ pub fn register(m: &mut Mod) {
             s.tick_swaps(g);
             s.tick_lipsync(g);
             s.npcs.tick(g);
+            for note in model_file::take_notes() {
+                let _ = g.notify(&note);
+            }
             if s.native_dump {
                 s.native_dump = false;
                 if let Ok(me) = g.player() {

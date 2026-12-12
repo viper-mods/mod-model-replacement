@@ -20,6 +20,7 @@ notify.remember_on = "Quy tắc đã lưu sẽ được tải khi game khởi đ
 notify.remember_off = "Quy tắc đã lưu sẽ không được tải khi khởi động (Xóa quy tắc đã lưu sẽ quên chúng)"
 notify.remember_failed = "Không thể thay đổi: {error}"
 notify.cant_change = "Không thể thay đổi nhân vật này: {reason}"
+notify.model_too_big = "{file} có dung lượng {size} MB; giới hạn là {limit} MB"
 notify.no_nearby_npc = "Không tìm thấy NPC nào trong vòng 30m"
 notify.copied_nearest = "Đã sao chép NPC gần nhất {model} ({outfit}) và lưu lại!"
 notify.copied_items.other = "{count} món"

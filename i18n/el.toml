@@ -20,6 +20,7 @@ notify.remember_on = "Οι αποθηκευμένοι κανόνες θα φορ
 notify.remember_off = "Οι αποθηκευμένοι κανόνες δεν θα φορτώνονται στην εκκίνηση (η Διαγραφή αποθηκευμένων κανόνων τους ξεχνά)"
 notify.remember_failed = "Αδυναμία αλλαγής: {error}"
 notify.cant_change = "Αυτός ο χαρακτήρας δεν μπορεί να αλλάξει: {reason}"
+notify.model_too_big = "Το {file} έχει {size} MB· το όριο είναι {limit} MB"
 notify.no_nearby_npc = "Δεν βρέθηκε NPC σε ακτίνα 30m"
 notify.copied_nearest = "Αντιγράφηκε το πλησιέστερο NPC {model} ({outfit}) και αποθηκεύτηκε!"
 notify.copied_items.one = "{count} αντικείμενο"
