@@ -220,6 +220,10 @@ glb.rescan_desc = "Aggiorna l'elenco dei file mesh .glb / .vrm in mods/models/."
 glb.none = "(Nessun file .glb / .vrm in mods/models/)"
 glb.none_desc = "Metti i file .glb o .vrm in <game>/mods/models/, poi riscansiona."
 glb.file_desc = "Carica e applica questa mesh esterna .glb / .vrm."
+glb.backend_ingame = "mesh di gioco"
+glb.backend_overlay = "renderer in sovrimpressione"
+glb.backend_pending = "renderer scelto all'applicazione"
+notify.overlay = "Sostituzione modello: {file} è disegnato sopra l'immagine del gioco (renderer in sovrimpressione): {why}"
 
 # Pagina degli abiti forzati.
 clothing_page.title = "Abiti forzati"

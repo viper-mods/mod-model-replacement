@@ -220,6 +220,10 @@ glb.rescan_desc = "Atualiza a lista de arquivos de malha .glb / .vrm em mods/mod
 glb.none = "(Nenhum arquivo .glb / .vrm em mods/models/)"
 glb.none_desc = "Coloque arquivos .glb ou .vrm em <game>/mods/models/ e depois reescaneie."
 glb.file_desc = "Carrega e aplica esta malha externa .glb / .vrm."
+glb.backend_ingame = "malha do jogo"
+glb.backend_overlay = "renderizador sobreposto"
+glb.backend_pending = "renderizador escolhido ao aplicar"
+notify.overlay = "Substituição de modelo: {file} é desenhado sobre a imagem do jogo (renderizador sobreposto): {why}"
 
 # Página de roupa forçada.
 clothing_page.title = "Roupa forçada"

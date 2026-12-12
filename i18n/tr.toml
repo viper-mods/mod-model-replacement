@@ -220,6 +220,10 @@ glb.rescan_desc = "mods/models/ içindeki .glb / .vrm mesh dosyalarının listes
 glb.none = "(mods/models/ içinde .glb / .vrm dosyası yok)"
 glb.none_desc = ".glb veya .vrm dosyalarını <game>/mods/models/ klasörüne koy, sonra yeniden tara."
 glb.file_desc = "Bu harici .glb / .vrm mesh'i yükle ve uygula."
+glb.backend_ingame = "oyun içi model"
+glb.backend_overlay = "kaplama oluşturucu"
+glb.backend_pending = "oluşturucu uygulanınca seçilir"
+notify.overlay = "Model Değiştirme: {file} oyun görüntüsünün üzerine çiziliyor (kaplama oluşturucu): {why}"
 
 # Forced clothing page.
 clothing_page.title = "Zorunlu Kıyafet"

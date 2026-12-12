@@ -220,6 +220,10 @@ glb.rescan_desc = "Päivitä kansion mods/models/ .glb / .vrm -meshtiedostojen l
 glb.none = "(Ei .glb / .vrm -tiedostoja kansiossa mods/models/)"
 glb.none_desc = "Pudota .glb- tai .vrm-tiedostoja kansioon <game>/mods/models/ ja skannaa uudelleen."
 glb.file_desc = "Lataa ja käytä tätä ulkoista .glb / .vrm -meshiä."
+glb.backend_ingame = "pelin verkko"
+glb.backend_overlay = "päällysrenderöijä"
+glb.backend_pending = "renderöijä valitaan käytettäessä"
+notify.overlay = "Mallin korvaus: {file} piirretään pelikuvan päälle (päällysrenderöijä): {why}"
 
 # Pakotettujen vaatteiden sivu.
 clothing_page.title = "Pakotetut vaatteet"

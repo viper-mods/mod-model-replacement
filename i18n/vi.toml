@@ -210,6 +210,10 @@ glb.rescan_desc = "Làm mới danh sách tệp mesh .glb / .vrm trong mods/model
 glb.none = "(Không có tệp .glb / .vrm nào trong mods/models/)"
 glb.none_desc = "Thả tệp .glb hoặc .vrm vào <game>/mods/models/ rồi quét lại."
 glb.file_desc = "Tải và áp dụng mesh .glb / .vrm bên ngoài này."
+glb.backend_ingame = "lưới trong game"
+glb.backend_overlay = "trình kết xuất lớp phủ"
+glb.backend_pending = "trình kết xuất được chọn khi áp dụng"
+notify.overlay = "Thay mô hình: {file} được vẽ đè lên hình ảnh game (trình kết xuất lớp phủ): {why}"
 
 # Forced clothing page.
 clothing_page.title = "Quần áo ép buộc"

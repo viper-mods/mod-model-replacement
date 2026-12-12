@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.3.21
+
+- **Fixed: big VRChat-style avatars stood in a T-pose and looked like a flat picture on the
+  screen.** A .glb / .vrm on your character is meant to be built into the character's own mesh,
+  so it gets the game's lighting and depth and moves with every animation. For avatars of about
+  20,000 vertices or more this always failed: almost the whole model was put into a single piece
+  of the character's outfit, which has no room for it. The mod then fell back to its overlay
+  renderer, which draws a still picture of the model over the game image. Now the model is spread
+  over the outfit pieces by how much room each one has, so avatars like a 22,000-vertex,
+  38,000-triangle dragon are built in whole. A model bigger than all the room there is
+  (roughly 45,000-50,000 triangles on Jason) is simplified to fit. The log says how many
+  triangles were used. Each body part goes to an outfit piece that carries that part's bones,
+  so no part of the model is moved by an unrelated bone (VIper c59ed984).
+- **Avatars with extra bones (non-humanoid rigs).** The humanoid bones are recognised by name
+  (VRChat/CATS such as "Left leg" / "Left knee", Unity humanoid, Mixamo, VRM, Blender .L/.R) and
+  follow the game's skeleton. Every other bone, such as tail, wings, ears, fingers and toe claws,
+  digitigrade shin segments, or jiggle, fluff and collider bones, now moves with its nearest
+  recognised parent and keeps its rest shape relative to it. Before, these bones were stuck to an
+  unrelated bone, which tore the mesh. A bone whose name only sounds like a face bone (for example
+  "Butt_Jiggle_Collider", which contains "lid") is no longer treated as an eyelid. The log lists
+  which bones were recognised and which bones follow which.
+- **When the overlay renderer is used, it follows the skeleton and says why it is in use.** If
+  the model can't be built into the character, the overlay renderer now moves the model's pieces
+  with the character's bones instead of showing the rest pose, and keeps the model's textures.
+  The menu's .glb page shows "in-game mesh" or "overlay renderer". The first time the overlay is
+  used for a file, a notification and the log give the reason. The old log line "host scene3d
+  unavailable" is gone: it was printed on every runtime except the VIctory-NVIDIA one built into
+  viper.exe, and it was not an error.
+
 ## v0.3.20
 
 - **Fixed: big .glb / .vrm models (over 32 MB) failed with "GLB data is truncated".** VRChat

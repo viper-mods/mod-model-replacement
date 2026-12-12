@@ -240,6 +240,10 @@ glb.rescan_desc = "Odśwież listę plików meshy .glb / .vrm w mods/models/."
 glb.none = "(Brak plików .glb / .vrm w mods/models/)"
 glb.none_desc = "Wrzuć pliki .glb lub .vrm do <game>/mods/models/ i zeskanuj ponownie."
 glb.file_desc = "Wczytaj i zastosuj ten zewnętrzny mesh .glb / .vrm."
+glb.backend_ingame = "siatka w grze"
+glb.backend_overlay = "renderer nakładki"
+glb.backend_pending = "renderer wybierany przy zastosowaniu"
+notify.overlay = "Zamiana modelu: {file} jest rysowany na obrazie gry (renderer nakładki): {why}"
 
 # Strona wymuszonych ubrań.
 clothing_page.title = "Wymuszone ubrania"

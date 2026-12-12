@@ -220,6 +220,10 @@ glb.rescan_desc = "Oppdater listen over .glb / .vrm-meshfiler i mods/models/."
 glb.none = "(Ingen .glb / .vrm-filer i mods/models/)"
 glb.none_desc = "Legg .glb- eller .vrm-filer i <game>/mods/models/ og skann på nytt."
 glb.file_desc = "Last inn og bruk denne eksterne .glb / .vrm-meshen."
+glb.backend_ingame = "mesh i spillet"
+glb.backend_overlay = "overlay-renderer"
+glb.backend_pending = "renderer velges ved bruk"
+notify.overlay = "Model Replacement: {file} tegnes oppå spillbildet (overlay-renderer): {why}"
 
 # Side: tvungne klær.
 clothing_page.title = "Tvungne klær"

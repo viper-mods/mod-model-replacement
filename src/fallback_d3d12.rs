@@ -19,7 +19,8 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use viper::glb::GlbError;
+use viper::bone_rig::SegmentPiece;
+use viper::glb::{GlbAsset, GlbError};
 use viper::scene3d::{Instance, SceneCamera, MAX_INSTANCES, MAX_SLOTS};
 
 use super::fallback_raster::RasterMesh;
@@ -245,6 +246,31 @@ pub fn register_glb_bytes(slot: u32, bytes: &[u8]) -> Result<(usize, usize, usiz
 }
 
 /// Publishes the current frame's camera and instances for the D3D12 `Present` hook to render.
+/// Registers one rig segment of the model already loaded in slot `whole_slot` into `slot`,
+/// sharing that model's decoded textures. Returns the segment's triangle count.
+pub fn register_segment(slot: u32, whole_slot: u32, asset: &GlbAsset, piece: &SegmentPiece) -> Result<usize, GlbError> {
+    if slot >= MAX_SLOTS || whole_slot >= MAX_SLOTS {
+        return Err(GlbError::InvalidAccessor);
+    }
+    spin_lock(&SCENE_LOCK);
+    let res = unsafe {
+        let s = &mut *SCENE_DATA.0.get();
+        if s.meshes.len() < MAX_SLOTS as usize {
+            s.meshes.resize(MAX_SLOTS as usize, None);
+        }
+        match s.meshes[whole_slot as usize].as_ref() {
+            Some(whole) => RasterMesh::from_segment(asset, piece, whole).map(|m| {
+                let tris = m.triangle_count();
+                s.meshes[slot as usize] = Some(m);
+                tris
+            }),
+            None => Err(GlbError::EmptyMesh),
+        }
+    };
+    unlock(&SCENE_LOCK);
+    res
+}
+
 pub fn submit(camera: &SceneCamera, instances: &[Instance]) {
     if instances.is_empty() {
         clear();

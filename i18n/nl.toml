@@ -220,6 +220,10 @@ glb.rescan_desc = "Ververs de lijst met .glb / .vrm-meshbestanden in mods/models
 glb.none = "(Geen .glb / .vrm-bestanden in mods/models/)"
 glb.none_desc = "Zet .glb- of .vrm-bestanden in <game>/mods/models/ en scan opnieuw."
 glb.file_desc = "Laad en pas deze externe .glb / .vrm-mesh toe."
+glb.backend_ingame = "mesh in het spel"
+glb.backend_overlay = "overlay-renderer"
+glb.backend_pending = "renderer wordt bij toepassen gekozen"
+notify.overlay = "Model Replacement: {file} wordt over het spelbeeld getekend (overlay-renderer): {why}"
 
 # Forced clothing page.
 clothing_page.title = "Afgedwongen Kleding"

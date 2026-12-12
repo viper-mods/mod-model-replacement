@@ -58,7 +58,7 @@ mod saved;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.3.20";
+pub const MOD_VERSION: &str = "0.3.21";
 
 /// The mod's player-visible text, one table per language (`i18n/*.toml`, English first).
 pub(crate) static TR: viper::i18n::Strings = viper::i18n::Strings::new(&[
@@ -207,6 +207,17 @@ struct GlbDefaults {
     max_distance: Option<f32>,
     /// Drive the mesh with the ped's live skeleton (`rig = "skeleton"`), bone by bone.
     skeleton: bool,
+}
+
+/// How an external mesh on the player is drawn.
+#[derive(Clone, Debug, PartialEq)]
+enum RenderStatus {
+    /// Not tried yet (or no external mesh on the player).
+    Pending,
+    /// Built into the character's own mesh: game lighting, depth and animation.
+    InGame,
+    /// Drawn by the overlay renderer, and why the in-game swap could not take it.
+    Overlay(String),
 }
 
 impl Default for GlbDefaults {
@@ -539,6 +550,12 @@ struct FrontendState {
     debug_cam_lost: u32,
     /// `true` when host `viper_scene3d_*` is unavailable and we render via built-in D3D12 fallback.
     using_fallback_renderer: bool,
+    /// Whether the overlay renderer's mesh follows the skeleton ([`FrontendState::attach_bone_rig`]).
+    overlay_rigged: bool,
+    /// How the external mesh is drawn right now (menu + log).
+    render_status: RenderStatus,
+    /// The file the overlay notice was last shown for (shown once per file).
+    overlay_notified: Option<String>,
     fallback_next_slot: u32,
     fallback_loaded: Vec<(String, u32)>,
     fallback_instances: Vec<scene3d::Instance>,
@@ -1349,9 +1366,49 @@ impl FrontendState {
         self.fallback_loaded.push((key, slot));
         self.using_fallback_renderer = true;
         viper::log!(
-            "model-replacement: host scene3d unavailable; loaded '{path}' into built-in D3D12 renderer (slot={slot}, verts={verts}, tris={tris}, textures={textures})"
+            "model-replacement: '{path}' loaded for the built-in overlay renderer (slot={slot}, verts={verts}, tris={tris}, textures={textures}); it is drawn there only while the in-game mesh swap can't take it (this runtime has no scene3d renderer of its own, only the VIctory-NVIDIA one built into viper.exe does)"
         );
         Ok(slot)
+    }
+
+    /// Drives a ped mesh with the character's animated skeleton, bone by bone: with
+    /// `rig = "skeleton"` on the runtime's renderer, and always on the built-in overlay renderer
+    /// (it has no animation of its own: without the rig the model would stand in its bind pose).
+    /// `rig = "none"` (rigid) keeps the mesh in one piece.
+    fn attach_bone_rig(&mut self, path: &str, opts: &GlbDefaults, spec: MeshSpec) -> MeshSpec {
+        let wanted = opts.skeleton || (self.using_fallback_renderer && opts.rig != AnimRig::None);
+        if !wanted {
+            return spec;
+        }
+        let res = if self.using_fallback_renderer {
+            let key = replace::resolve_glb_path(path);
+            let Some(whole) = self.fallback_loaded.iter().find(|(k, _)| *k == key).map(|&(_, slot)| slot) else {
+                return spec;
+            };
+            let next = &mut self.fallback_next_slot;
+            self.replacer.register_bone_rig_file_with(path, opts.scale, &mut |asset, piece| {
+                if *next >= scene3d::MAX_SLOTS {
+                    return Err(viper::Error::Refused("no free overlay mesh slots for the rig"));
+                }
+                fallback_d3d12::register_segment(*next, whole, asset, piece)
+                    .map_err(|_| viper::Error::InvalidArgument("a rig segment could not be built"))?;
+                *next += 1;
+                Ok(*next - 1)
+            })
+        } else {
+            self.replacer.register_bone_rig_file(path, opts.scale)
+        };
+        match res {
+            Ok(rig) => {
+                self.overlay_rigged = true;
+                spec.with_bone_rig(rig)
+            }
+            Err(e) => {
+                viper::log!("model-replacement: '{path}' can't follow the skeleton ({e}); it is drawn in its bind pose");
+                self.overlay_rigged = false;
+                spec
+            }
+        }
     }
 
     fn build_runtime_rules(&mut self) -> Vec<Rule> {
@@ -1367,13 +1424,8 @@ impl FrontendState {
                     for p in &paths {
                         match self.register_external_mesh(p) {
                             Ok(slot) => {
-                                let mut spec = opts.to_spec(slot, for_vehicle);
-                                if opts.skeleton && !for_vehicle && !self.using_fallback_renderer {
-                                    match self.replacer.register_bone_rig_file(p, opts.scale) {
-                                        Ok(rig) => spec = spec.with_bone_rig(rig),
-                                        Err(e) => viper::log!("model-replacement: skeleton rig for '{p}' failed: {e}"),
-                                    }
-                                }
+                                let spec = opts.to_spec(slot, for_vehicle);
+                                let spec = if for_vehicle { spec } else { self.attach_bone_rig(p, &opts, spec) };
                                 specs.push(spec);
                             }
                             Err(e) => viper::log!("model-replacement: failed to load '{p}': {e}"),
@@ -1419,6 +1471,23 @@ impl FrontendState {
         }
         self.native_swap_key = None;
         self.native_swap_failed_ped = None;
+    }
+
+    /// Records (and logs and shows once per file) that `path` is drawn by the overlay renderer.
+    fn note_overlay(&mut self, g: &Game<'_>, path: &str, why: &str) {
+        let anim = if self.overlay_rigged {
+            "its pieces follow the character's bones"
+        } else {
+            "it stands in its bind pose"
+        };
+        viper::log!(
+            "model-replacement: '{path}' can't be built into the character ({why}); drawn by the overlay renderer instead: over the game image, without the game's lighting or depth, {anim}"
+        );
+        self.render_status = RenderStatus::Overlay(String::from(why));
+        if self.overlay_notified.as_deref() != Some(path) {
+            self.overlay_notified = Some(String::from(path));
+            let _ = g.notify(&TR.f("notify.overlay", &[("file", path), ("why", why)]));
+        }
     }
 
     fn tick_native_mesh(&mut self, g: &Game<'_>) -> bool {
@@ -1484,7 +1553,7 @@ impl FrontendState {
         let mut asset = match viper::glb::GlbAsset::from_bytes_with_coords(&bytes, viper::glb::CoordSystem::GltfYUp) {
             Ok(a) => a,
             Err(e) => {
-                viper::log!("model-replacement: native_mesh failed to parse '{glb_path}': {e}, falling back to scene3d");
+                self.note_overlay(g, &glb_path, &alloc::format!("the file can't be read as a mesh ({e})"));
                 self.native_swap_failed_ped = Some(ped_ptr);
                 return false;
             }
@@ -1524,12 +1593,20 @@ impl FrontendState {
                 // Ensure the ped isn't alpha-hidden by a prior scene3d pass.
                 let _ = me.reset_alpha();
                 scene3d::clear();
+                let note = viper::native_mesh::last_install_note();
+                viper::log!(
+                    "model-replacement: '{glb_path}' is built into the character's own mesh and follows the game's animation{}",
+                    if note.is_empty() { String::new() } else { alloc::format!(" ({note})") }
+                );
+                self.render_status = RenderStatus::InGame;
                 self.native_swap = Some(swap);
                 self.native_swap_key = Some((ped_ptr, glb_path));
                 true
             }
             None => {
-                viper::dlog!("model-replacement: native_mesh install returned None for '{glb_path}', falling back to scene3d");
+                let note = viper::native_mesh::last_install_note();
+                let why = if note.is_empty() { String::from("the in-game mesh swap was refused") } else { note };
+                self.note_overlay(g, &glb_path, &why);
                 self.native_swap_failed_ped = Some(ped_ptr);
                 false
             }
@@ -1787,6 +1864,9 @@ pub fn register(m: &mut Mod) {
         debug_cam: None,
         debug_cam_lost: 0,
         using_fallback_renderer: false,
+        overlay_rigged: false,
+        render_status: RenderStatus::Pending,
+        overlay_notified: None,
         fallback_next_slot: base_slot,
         fallback_loaded: Vec::new(),
         fallback_instances: Vec::new(),
@@ -5041,11 +5121,12 @@ impl ReplaceMenu {
 
     fn to_glb_page(&mut self) -> Page {
         self.glb_files = discover_external_mesh_files();
-        let backend_badge = if scene3d::is_available() {
-            "scene3d"
-        } else {
-            "D3D12"
+        let backend_badge = match &self.shared.borrow().render_status {
+            RenderStatus::InGame => TR.t("glb.backend_ingame"),
+            RenderStatus::Overlay(_) => TR.t("glb.backend_overlay"),
+            RenderStatus::Pending => TR.t("glb.backend_pending"),
         };
+        let backend_badge = backend_badge.as_str();
         let mut rows = vec![Row::action(TR.t("glb.rescan"))
             .detail(TR.n("glb.files", cnt(self.glb_files.len()), &[("backend", backend_badge)]))
             .description(TR.t("glb.rescan_desc"))];
@@ -5251,12 +5332,9 @@ impl ReplaceMenu {
         let slot = s.register_external_mesh(file)?;
         let for_vehicle = matches!(target, Target::AllVehicles { .. });
         let mut spec = s.glb_opts.to_spec(slot, for_vehicle);
-        if s.glb_opts.skeleton && !for_vehicle && !s.using_fallback_renderer {
-            let rig_scale = s.glb_opts.scale;
-            match s.replacer.register_bone_rig_file(file, rig_scale) {
-                Ok(rig) => spec = spec.with_bone_rig(rig),
-                Err(e) => viper::log!("model-replacement: skeleton rig for '{file}' failed: {e}"),
-            }
+        if !for_vehicle {
+            let opts = s.glb_opts.clone();
+            spec = s.attach_bone_rig(file, &opts, spec);
         }
         s.primary_glb_label = String::from(file);
         let glb_opts = s.glb_opts.clone();

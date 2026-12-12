@@ -240,6 +240,10 @@ glb.rescan_desc = "Оновити список файлів мешів .glb / .v
 glb.none = "(Немає файлів .glb / .vrm у mods/models/)"
 glb.none_desc = "Покладіть файли .glb або .vrm у <game>/mods/models/ і проскануйте знову."
 glb.file_desc = "Завантажити й застосувати цей зовнішній меш .glb / .vrm."
+glb.backend_ingame = "меш у грі"
+glb.backend_overlay = "оверлейний рендерер"
+glb.backend_pending = "рендерер обирається під час застосування"
+notify.overlay = "Заміна моделі: {file} малюється поверх зображення гри (оверлейний рендерер): {why}"
 
 # Сторінка примусового одягу.
 clothing_page.title = "Примусовий одяг"

@@ -230,6 +230,10 @@ glb.rescan_desc = "Obnoví seznam .glb / .vrm souborů s meshi v mods/models/."
 glb.none = "(Žádné .glb / .vrm soubory v mods/models/)"
 glb.none_desc = "Vlož .glb nebo .vrm soubory do <game>/mods/models/ a prohledej znovu."
 glb.file_desc = "Načte a použije tento externí .glb / .vrm mesh."
+glb.backend_ingame = "herní model"
+glb.backend_overlay = "překryvný renderer"
+glb.backend_pending = "renderer se zvolí při použití"
+notify.overlay = "Náhrada modelu: {file} se kreslí přes obraz hry (překryvný renderer): {why}"
 
 # Forced clothing page.
 clothing_page.title = "Vynucené oblečení"

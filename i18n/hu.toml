@@ -220,6 +220,10 @@ glb.rescan_desc = "A mods/models/ mappában lévő .glb / .vrm mesh-fájlok list
 glb.none = "(Nincs .glb / .vrm fájl a mods/models/ mappában)"
 glb.none_desc = "Tegyél .glb vagy .vrm fájlokat a <game>/mods/models/ mappába, majd olvasd be újra."
 glb.file_desc = "Ennek a külső .glb / .vrm mesh-nek a betöltése és alkalmazása."
+glb.backend_ingame = "játékbeli háló"
+glb.backend_overlay = "átfedő renderelő"
+glb.backend_pending = "a renderelő alkalmazáskor dől el"
+notify.overlay = "Modellcsere: a(z) {file} a játékkép fölé rajzolódik (átfedő renderelő): {why}"
 
 # Forced clothing page.
 clothing_page.title = "Kényszerített ruházat"

@@ -210,6 +210,10 @@ glb.rescan_desc = "Segarkan daftar file mesh .glb / .vrm di mods/models/."
 glb.none = "(Tidak ada file .glb / .vrm di mods/models/)"
 glb.none_desc = "Taruh file .glb atau .vrm ke <game>/mods/models/ lalu pindai ulang."
 glb.file_desc = "Muat dan terapkan mesh .glb / .vrm eksternal ini."
+glb.backend_ingame = "mesh dalam game"
+glb.backend_overlay = "renderer overlay"
+glb.backend_pending = "renderer dipilih saat diterapkan"
+notify.overlay = "Model Replacement: {file} digambar di atas gambar game (renderer overlay): {why}"
 
 # Forced clothing page.
 clothing_page.title = "Pakaian Paksa"

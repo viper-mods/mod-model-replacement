@@ -220,6 +220,10 @@ glb.rescan_desc = "Actualise la liste des fichiers de maillage .glb / .vrm dans 
 glb.none = "(Aucun fichier .glb / .vrm dans mods/models/)"
 glb.none_desc = "Dépose des fichiers .glb ou .vrm dans <game>/mods/models/ puis réanalyse."
 glb.file_desc = "Charge et applique ce maillage externe .glb / .vrm."
+glb.backend_ingame = "maillage du jeu"
+glb.backend_overlay = "rendu en surimpression"
+glb.backend_pending = "rendu choisi à l'application"
+notify.overlay = "Remplacement de modèle : {file} est dessiné par-dessus l'image du jeu (rendu en surimpression) : {why}"
 
 # Page des vêtements forcés.
 clothing_page.title = "Vêtements forcés"

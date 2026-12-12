@@ -220,6 +220,10 @@ glb.rescan_desc = "Ανανέωση της λίστας αρχείων mesh .glb
 glb.none = "(Δεν υπάρχουν αρχεία .glb / .vrm στο mods/models/)"
 glb.none_desc = "Βάλε αρχεία .glb ή .vrm στο <game>/mods/models/ και κάνε επανασάρωση."
 glb.file_desc = "Φόρτωση και εφαρμογή αυτού του εξωτερικού mesh .glb / .vrm."
+glb.backend_ingame = "πλέγμα στο παιχνίδι"
+glb.backend_overlay = "renderer επικάλυψης"
+glb.backend_pending = "ο renderer επιλέγεται στην εφαρμογή"
+notify.overlay = "Αντικατάσταση μοντέλου: το {file} σχεδιάζεται πάνω από την εικόνα του παιχνιδιού (renderer επικάλυψης): {why}"
 
 # Forced clothing page.
 clothing_page.title = "Επιβεβλημένα ρούχα"

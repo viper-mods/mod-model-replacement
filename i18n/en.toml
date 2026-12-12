@@ -220,6 +220,10 @@ glb.rescan_desc = "Refresh the list of .glb / .vrm mesh files in mods/models/."
 glb.none = "(No .glb / .vrm files in mods/models/)"
 glb.none_desc = "Drop .glb or .vrm files into <game>/mods/models/ then rescan."
 glb.file_desc = "Load and apply this external .glb / .vrm mesh."
+glb.backend_ingame = "in-game mesh"
+glb.backend_overlay = "overlay renderer"
+glb.backend_pending = "renderer chosen on apply"
+notify.overlay = "Model Replacement: {file} is drawn over the game image (overlay renderer): {why}"
 
 # Forced clothing page.
 clothing_page.title = "Forced Clothing"

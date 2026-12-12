@@ -230,6 +230,10 @@ glb.rescan_desc = "Reîmprospătează lista fișierelor mesh .glb / .vrm din mod
 glb.none = "(Niciun fișier .glb / .vrm în mods/models/)"
 glb.none_desc = "Pune fișiere .glb sau .vrm în <game>/mods/models/, apoi rescanează."
 glb.file_desc = "Încarcă și aplică acest mesh extern .glb / .vrm."
+glb.backend_ingame = "mesh în joc"
+glb.backend_overlay = "renderer suprapus"
+glb.backend_pending = "rendererul se alege la aplicare"
+notify.overlay = "Înlocuire model: {file} este desenat peste imaginea jocului (renderer suprapus): {why}"
 
 # Pagina Haine forțate.
 clothing_page.title = "Haine forțate"

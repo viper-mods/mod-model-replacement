@@ -220,6 +220,10 @@ glb.rescan_desc = "Die Liste der .glb / .vrm-Mesh-Dateien in mods/models/ aktual
 glb.none = "(Keine .glb / .vrm-Dateien in mods/models/)"
 glb.none_desc = "Lege .glb- oder .vrm-Dateien in <game>/mods/models/ ab und scanne dann neu."
 glb.file_desc = "Dieses externe .glb / .vrm-Mesh laden und anwenden."
+glb.backend_ingame = "Spielmesh"
+glb.backend_overlay = "Overlay-Renderer"
+glb.backend_pending = "Renderer wird beim Anwenden gewählt"
+notify.overlay = "Modellersetzung: {file} wird über das Spielbild gezeichnet (Overlay-Renderer): {why}"
 
 # Seite Erzwungene Kleidung.
 clothing_page.title = "Erzwungene Kleidung"

@@ -220,6 +220,10 @@ glb.rescan_desc = "Uppdatera listan över .glb / .vrm-meshfiler i mods/models/."
 glb.none = "(Inga .glb / .vrm-filer i mods/models/)"
 glb.none_desc = "Lägg .glb- eller .vrm-filer i <game>/mods/models/ och sök igenom igen."
 glb.file_desc = "Ladda och tillämpa den här externa .glb / .vrm-meshen."
+glb.backend_ingame = "mesh i spelet"
+glb.backend_overlay = "överlagringsrenderare"
+glb.backend_pending = "renderare väljs vid tillämpning"
+notify.overlay = "Model Replacement: {file} ritas ovanpå spelbilden (överlagringsrenderare): {why}"
 
 # Forced clothing page.
 clothing_page.title = "Tvingade kläder"

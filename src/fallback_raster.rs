@@ -5,9 +5,11 @@
 //! Platform-independent: compiles and runs unit tests directly on macOS/Linux/Windows hosts.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use viper::bone_rig::SegmentPiece;
 use viper::glb::{CoordSystem, GlbAsset, GlbError};
 use viper::scene3d::{AnimRig, Instance, SceneCamera, SHADOW_MESH_ID};
 
@@ -157,7 +159,8 @@ pub struct RasterMesh {
     /// Per-triangle index into [`Self::materials`] (`u16::MAX` = default untextured material).
     pub tri_materials: Vec<u16>,
     pub materials: Vec<RasterMaterial>,
-    pub textures: Vec<DecodedTexture>,
+    /// Decoded base colour textures (shared by every rig segment of the same model).
+    pub textures: Arc<Vec<DecodedTexture>>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
     #[allow(dead_code)]
@@ -318,7 +321,7 @@ impl RasterMesh {
             indices,
             tri_materials,
             materials,
-            textures,
+            textures: Arc::new(textures),
             bounds_min: norm_min,
             bounds_max: norm_max,
             orig_verts,
@@ -331,6 +334,57 @@ impl RasterMesh {
         }
 
         Ok(mesh)
+    }
+
+    /// One rig segment of `asset` (its [`SegmentPiece`]: positions already relative to the
+    /// segment's bone pivot, so nothing is grounded, centered or rescaled), with the materials and
+    /// decoded textures of `whole` (the same file registered as one mesh), shared, not copied.
+    pub fn from_segment(asset: &GlbAsset, piece: &SegmentPiece, whole: &RasterMesh) -> Result<Self, GlbError> {
+        if piece.positions.is_empty() || piece.indices.len() < 3 {
+            return Err(GlbError::EmptyMesh);
+        }
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in &piece.positions {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let at = |i: u32| i as usize;
+        let fallback_mat: u16 = if whole.materials.is_empty() { u16::MAX } else { 0 };
+        Ok(Self {
+            positions: piece.positions.clone(),
+            normals: piece.verts.iter().map(|&v| normalize3(asset.normals.get(at(v)).copied().unwrap_or([0.0, 1.0, 0.0]))).collect(),
+            uvs: piece
+                .verts
+                .iter()
+                .map(|&v| {
+                    let uv = asset.uvs.get(at(v)).copied().unwrap_or([0.0, 0.0]);
+                    [if uv[0].is_finite() { uv[0] } else { 0.0 }, if uv[1].is_finite() { uv[1] } else { 0.0 }]
+                })
+                .collect(),
+            colors: piece
+                .verts
+                .iter()
+                .map(|&v| {
+                    let c = asset.colors.get(at(v)).copied().unwrap_or([255; 4]);
+                    [c[0], c[1], c[2]]
+                })
+                .collect(),
+            indices: piece.indices.clone(),
+            tri_materials: piece
+                .src_tris
+                .iter()
+                .map(|&t| asset.triangle_materials.get(at(t)).copied().unwrap_or(fallback_mat))
+                .collect(),
+            materials: whole.materials.clone(),
+            textures: whole.textures.clone(),
+            bounds_min: lo,
+            bounds_max: hi,
+            orig_verts: piece.verts.len(),
+            orig_tris: piece.indices.len() / 3,
+        })
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -1677,6 +1731,43 @@ mod tests {
             red_dominant > 100,
             "expected vivid red textured pixels, got only {red_dominant}"
         );
+    }
+
+    #[test]
+    fn rig_segment_shares_textures_and_keeps_its_pivot_space() {
+        let positions = [[-0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.6, 1.6, 0.0], [-0.6, 1.6, 0.0]];
+        let normals = [[0.0, 0.0, -1.0]; 4];
+        let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let indices = [0u16, 1, 2, 0, 2, 3];
+        let png = crate::tex_decode::encode_test_png_rgba(2, 2, &[[245, 40, 20, 255]; 4]);
+        let glb = build_textured_glb(&[(&positions, &normals, &uvs, &indices, &png)]);
+        let asset = GlbAsset::from_bytes_with_coords(&glb, CoordSystem::GltfYUp).unwrap();
+        let whole = RasterMesh::from_glb_asset(&asset).unwrap();
+        // Upper triangle only, 0.8 m above its pivot (a bone at the quad's middle).
+        let piece = SegmentPiece {
+            verts: alloc::vec![0, 2, 3],
+            positions: alloc::vec![[-0.6, -0.8, 0.0], [0.6, 0.8, 0.0], [-0.6, 0.8, 0.0]],
+            indices: alloc::vec![0, 1, 2],
+            src_tris: alloc::vec![1],
+        };
+        let seg = RasterMesh::from_segment(&asset, &piece, &whole).unwrap();
+        assert!(Arc::ptr_eq(&seg.textures, &whole.textures), "textures are shared, not copied");
+        assert_eq!(seg.positions[0], [-0.6, -0.8, 0.0], "not grounded or recentered");
+        assert_eq!(seg.uvs[1], [1.0, 0.0]);
+        assert_eq!(seg.tri_materials, alloc::vec![0]);
+
+        let mut slots: Vec<Option<RasterMesh>> = vec![None; 64];
+        slots[11] = Some(seg);
+        let inst = Instance::new(11, viper::Vec3::new(0.0, 0.0, 0.8), 1.0);
+        let mut rast = Rasterizer::new();
+        let _ = rast.render_scene(&slots, &test_camera(), &[inst], 640, 360).expect("segment renders");
+        let red = rast
+            .pixels
+            .iter()
+            .zip(rast.depth.iter())
+            .filter(|(px, d)| d.is_finite() && px[0] > px[1].saturating_add(40) && px[0] > px[2].saturating_add(40))
+            .count();
+        assert!(red > 50, "segment is textured ({red} red pixels)");
     }
 
     #[test]
