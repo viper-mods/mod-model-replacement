@@ -56,10 +56,12 @@ mod ped_names;
 mod ped_tex;
 mod protagonist_swap;
 mod saved;
+mod sga_flush;
+mod shader_restore;
 mod soldiers;
 mod tex_decode;
 
-pub const MOD_VERSION: &str = "0.4.0";
+pub const MOD_VERSION: &str = "0.4.1";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -382,13 +384,22 @@ impl VehicleTest {
     /// a streamed-out model's memory may already be reused, and its texture slots are gone.
     fn restore_all(&mut self) {
         let live: Vec<usize> = self.swaps.iter().filter(|s| s.is_live()).map(|s| s.drawable()).collect();
+        let mut restored_bufs = Vec::new();
+        for &drw in &live {
+            sga_flush::collect_drawable_buffers(drw, &mut restored_bufs);
+        }
+        for (drw, mut b) in self.tex_backups.drain(..) {
+            if live.contains(&drw) {
+                b.restore();
+            } else {
+                b.discard();
+            }
+        }
         for mut sw in self.swaps.drain(..) {
             sw.restore();
         }
-        for (drw, b) in self.tex_backups.drain(..) {
-            if live.contains(&drw) {
-                b.restore();
-            }
+        if !restored_bufs.is_empty() {
+            sga_flush::flush_buffers(&restored_bufs, "veh_restore");
         }
         for (drw, mi, gi, old) in self.shader_restore.drain(..) {
             if live.contains(&drw) {
@@ -429,6 +440,11 @@ impl VehicleTest {
         }
         viper::dlog!("model-replacement: {} vehicle drawable(s) streamed out: {dead:#x?}", dead.len());
         self.swaps.retain(|s| !dead.contains(&s.drawable()));
+        for (d, b) in &mut self.tex_backups {
+            if dead.contains(d) {
+                b.discard();
+            }
+        }
         self.tex_backups.retain(|(d, _)| !dead.contains(d));
         self.shader_restore.retain(|(d, ..)| !dead.contains(d));
         self.body_drawables.retain(|d| !dead.contains(d));
@@ -480,7 +496,7 @@ struct VehicleTest {
     /// `vehicle_ft_path = "0x40,0x40,0x108,0x8"`: a drawable reached from the fragType.
     ft_path: Vec<usize>,
     /// Per drawable: the texture slots it had before our texture was bound.
-    tex_backups: Vec<(usize, viper::native_mesh::ShaderTextureBackup)>,
+    tex_backups: Vec<(usize, shader_restore::ShaderSlotGuard)>,
     /// The parsed vehicle GLB (kept to install into high-detail fragments as they stream in).
     asset: Option<viper::glb::GlbAsset>,
     /// Bone count of the vehicle's fragment skeleton (identifies its high-detail fragments).
@@ -512,6 +528,50 @@ struct VehicleTest {
     silenced: Vec<(usize, u64)>,
 }
 
+/// Consecutive settled in-game frames required before auto-applying external `.glb` / `.vrm`
+/// rules at launch (prevents premature buffer writes and D3D12 overlay submissions while loading).
+const LAUNCH_SETTLE_FRAMES: u32 = 15;
+
+/// Launch-readiness gate for external `.glb` / `.vrm` auto-application and overlay rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LaunchGate {
+    settled_frames: u32,
+    ready: bool,
+}
+
+impl LaunchGate {
+    const fn new() -> Self {
+        Self { settled_frames: 0, ready: false }
+    }
+
+    /// Advances the gate by one tick and returns whether external `.glb` / `.vrm` application is
+    /// safe to run.
+    fn tick(
+        &mut self,
+        probed: bool,
+        cutscene_active: bool,
+        has_live_ped: bool,
+        has_components: bool,
+    ) -> bool {
+        if !probed || cutscene_active || !has_live_ped || !has_components {
+            self.settled_frames = 0;
+            return self.ready && !cutscene_active && has_live_ped;
+        }
+        if !self.ready {
+            self.settled_frames = self.settled_frames.saturating_add(1);
+            if self.settled_frames >= LAUNCH_SETTLE_FRAMES {
+                self.ready = true;
+            }
+        }
+        self.ready
+    }
+
+    #[cfg(test)]
+    fn is_ready(&self) -> bool {
+        self.ready
+    }
+}
+
 struct FrontendState {
     auto_enable: bool,
     replacer: ModelReplacer,
@@ -532,9 +592,12 @@ struct FrontendState {
     no_ragdoll: bool,
     keep_timer: u32,
     native_swap: Option<viper::native_mesh::NativePedMeshSwap>,
+    native_swap_bufs: Vec<(usize, &'static str)>,
+    native_shader_guard: shader_restore::ShaderSlotGuard,
     native_swap_key: Option<(usize, String)>,
     native_swap_failed_ped: Option<usize>,
     native_tex_seq: u32,
+    launch_gate: LaunchGate,
     facial: FacialController,
     facial_target: FacialTarget,
     facial_time: f32,
@@ -795,19 +858,33 @@ impl FrontendState {
                             }
                         }
                         if let Some(sg) = viper::native_vehicle::drawable_shader_group(drw) {
-                            let b = viper::native_mesh::TextureBindings { diffuse: Some(tp), bump: None, spec: None };
-                            let mut backup = viper::native_mesh::ShaderTextureBackup::default();
-                            let mut n = viper::native_mesh::bind_shader_group_textures(sg, b, &mut backup);
-                            if let Some(si) = v.veh_shader {
+                            let mut hashes: Vec<u32> = shader_restore::PED_SAMPLER_HASHES.to_vec();
+                            let extra_hs: Vec<u32> = if let Some(si) = v.veh_shader {
                                 // Every sampler of the chosen shader but the normal map.
-                                let hs: Vec<u32> = viper::native_vehicle::shader_sampler_hashes(drw, si)
+                                viper::native_vehicle::shader_sampler_hashes(drw, si)
                                     .into_iter()
                                     .filter(|&h| !v.tex_keep.contains(&h))
-                                    .collect();
-                                viper::dlog!("model-replacement: shader {si} samplers bound: {hs:08x?}");
-                                n += viper::native_mesh::bind_shader_group_texture_hashes(sg, &hs, tp, &mut backup);
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            for &h in &extra_hs {
+                                if !hashes.contains(&h) {
+                                    hashes.push(h);
+                                }
                             }
-                            v.tex_backups.push((drw, backup));
+                            let mut guard = shader_restore::ShaderSlotGuard::default();
+                            guard.capture_groups(&[sg], &hashes);
+
+                            let b = viper::native_mesh::TextureBindings { diffuse: Some(tp), bump: None, spec: None };
+                            let mut tmp = viper::native_mesh::ShaderTextureBackup::default();
+                            let mut n = viper::native_mesh::bind_shader_group_textures(sg, b, &mut tmp);
+                            if !extra_hs.is_empty() {
+                                viper::dlog!("model-replacement: shader {:?} samplers bound: {extra_hs:08x?}", v.veh_shader);
+                                n += viper::native_mesh::bind_shader_group_texture_hashes(sg, &extra_hs, tp, &mut tmp);
+                            }
+                            guard.snapshot_bound();
+                            v.tex_backups.push((drw, guard));
                             viper::dlog!("model-replacement: vehicle texture bound on {drw:#x} ({n} slots)");
                         } else {
                             v.tex_backups.push((drw, Default::default()));
@@ -882,6 +959,9 @@ impl FrontendState {
                     }
                 }
                 if !sws.is_empty() {
+                    let mut vbufs = Vec::new();
+                    sga_flush::collect_drawable_buffers(d, &mut vbufs);
+                    sga_flush::flush_buffers(&vbufs, "veh_hd");
                     viper::dlog!("model-replacement: high-detail fragment {ft:#x} drawable {d:#x} adopted ({} hosts)", sws.len());
                     hd_alt.push(ft);
                     // Restored last-first (the first carries the hidden headers and LOD folds).
@@ -1190,6 +1270,11 @@ impl FrontendState {
                 out
             };
             v.installed_on = Some(lp);
+            let mut vbufs = Vec::new();
+            for &drw in &v.body_drawables {
+                sga_flush::collect_drawable_buffers(drw, &mut vbufs);
+            }
+            sga_flush::flush_buffers(&vbufs, "veh_install");
             viper::dlog!("model-replacement: vehicle install on lazer {lp:#x}: {} swap(s)", v.swaps.len());
             v.base_bones = v.body_drawables.first().map_or(0, |&d| viper::native_vehicle::drawable_bone_count(d));
             if let Some(ft) = viper::native_vehicle::vehicle_frag_type(lp) {
@@ -1305,11 +1390,13 @@ impl FrontendState {
     }
 
     fn primary_target(&self) -> Target {
-        self.replacer
-            .rules()
-            .first()
-            .map(|r| r.target.clone())
-            .unwrap_or_else(|| Target::AllPeds { exclude: vec![JASON] })
+        if let Some(r) = self.replacer.rules().first() {
+            return r.target.clone();
+        }
+        if let Some(ConfigRule::ExternalGlb { target, .. }) = self.config_rules.first() {
+            return target.clone();
+        }
+        Target::AllPeds { exclude: vec![JASON] }
     }
 
     fn primary_clothing(&self) -> ForcedClothing {
@@ -1321,6 +1408,19 @@ impl FrontendState {
 
     fn primary_summary(&self) -> (String, String, String) {
         let Some(r) = self.replacer.rules().first() else {
+            if let Some(ConfigRule::ExternalGlb { target, paths, opts }) = self.config_rules.first() {
+                let from_lbl = target_label(target);
+                let name = if !self.primary_glb_label.is_empty() {
+                    self.primary_glb_label.clone()
+                } else {
+                    paths.join("|")
+                };
+                return (
+                    from_lbl,
+                    TR.f("label.glb", &[("file", &name)]),
+                    format!("{:.2}x / {}", opts.scale, rig_label(opts.rig)),
+                );
+            }
             return (TR.t("label.none"), TR.t("label.none"), TR.t("label.default"));
         };
         let from_lbl = target_label(&r.target);
@@ -1350,7 +1450,13 @@ impl FrontendState {
         }
     }
 
-    fn register_external_mesh(&mut self, path: &str) -> Result<u32> {
+    /// Registers an external `.glb` / `.vrm` mesh for the overlay renderer.
+    ///
+    /// When `defer_fallback` is `true` (ped rules with `native_mesh = true` on runtimes without
+    /// host `scene3d`, such as Vodka), we deliberately skip installing `fallback_d3d12` Present
+    /// hooks so the native mesh path runs with zero D3D12 hook interference. The overlay fallback
+    /// is only installed lazily if native mesh refuses the model or `native_mesh = false`.
+    fn register_external_mesh(&mut self, path: &str, defer_fallback: bool) -> Result<u32> {
         if fallback_raster::select_backend(scene3d::is_available())
             == fallback_raster::RendererBackend::HostScene3d
         {
@@ -1368,6 +1474,12 @@ impl FrontendState {
                 }
                 Err(e) => return Err(e),
             }
+        }
+
+        if defer_fallback {
+            return Err(viper::Error::Unsupported(
+                "deferred to native_mesh (skipping eager D3D12 overlay hooks)",
+            ));
         }
 
         let key = replace::resolve_glb_path(path);
@@ -1456,13 +1568,18 @@ impl FrontendState {
                 }
                 ConfigRule::ExternalGlb { target, paths, opts } => {
                     let for_vehicle = matches!(target, Target::AllVehicles { .. });
+                    let defer_fallback = self.prefer_native_mesh && !for_vehicle;
                     let mut specs = Vec::new();
+                    let mut deferred_any = false;
                     for p in &paths {
-                        match self.register_external_mesh(p) {
+                        match self.register_external_mesh(p, defer_fallback) {
                             Ok(slot) => {
                                 let spec = opts.to_spec(slot, for_vehicle);
                                 let spec = if for_vehicle { spec } else { self.attach_bone_rig(p, &opts, spec) };
                                 specs.push(spec);
+                            }
+                            Err(viper::Error::Unsupported(_)) if defer_fallback => {
+                                deferred_any = true;
                             }
                             Err(e) => viper::log!("model-replacement: failed to load '{p}': {e}"),
                         }
@@ -1475,6 +1592,12 @@ impl FrontendState {
                     } else if specs.len() > 1 {
                         self.primary_glb_label = paths.join("|");
                         out.push(Rule::external_mesh_pool(target, specs));
+                    } else if deferred_any {
+                        self.primary_glb_label = paths.join("|");
+                        viper::dlog!(
+                            "model-replacement: '{}' queued for native_mesh (D3D12 overlay hooks deferred)",
+                            self.primary_glb_label
+                        );
                     }
                 }
             }
@@ -1501,10 +1624,51 @@ impl FrontendState {
         }
     }
 
+    /// Lazily activates the D3D12 overlay fallback for a ped `.glb` rule ONLY after native mesh
+    /// has refused it and the world has settled.
+    fn activate_deferred_fallback(&mut self, g: &Game<'_>, target: &Target, glb_path: &str) {
+        if self.using_fallback_renderer
+            || fallback_raster::select_backend(scene3d::is_available())
+                == fallback_raster::RendererBackend::HostScene3d
+        {
+            return;
+        }
+        let opts = self
+            .config_rules
+            .first()
+            .and_then(|r| match r {
+                ConfigRule::ExternalGlb { opts, .. } => Some(opts.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.glb_opts.clone());
+        match self.register_external_mesh(glb_path, false) {
+            Ok(slot) => {
+                let spec = opts.to_spec(slot, false);
+                let spec = self.attach_bone_rig(glb_path, &opts, spec);
+                self.replacer.set_rules(g, vec![Rule::external_mesh(target.clone(), spec)]);
+            }
+            Err(e) => {
+                viper::log!("model-replacement: deferred overlay fallback failed for '{glb_path}': {e}");
+            }
+        }
+    }
+
     fn restore_native_swap(&mut self, g: &Game<'_>) {
         if let Some(mut swap) = self.native_swap.take() {
+            // Bypass viper::native_mesh's legacy ShaderTextureBackup::restore() and restore all
+            // captured shader slots (with pinned streaming refs) BEFORE swap.restore() releases
+            // our custom runtime textures.
+            swap.forget_textures();
+            self.native_shader_guard.restore();
             swap.restore(g);
+            let bufs = core::mem::take(&mut self.native_swap_bufs);
+            if !bufs.is_empty() {
+                sga_flush::flush_buffers(&bufs, "restore");
+            }
+        } else if !self.native_shader_guard.is_empty() {
+            self.native_shader_guard.restore();
         }
+        self.native_swap_bufs.clear();
         self.native_swap_key = None;
         self.native_swap_failed_ped = None;
         self.overlay_notified = None;
@@ -1573,6 +1737,7 @@ impl FrontendState {
         if let Some(ref mut swap) = self.native_swap {
             if self.native_swap_key.as_ref().is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path) {
                 swap.tick_texture(g);
+                self.native_shader_guard.snapshot_bound();
                 return true;
             }
             self.restore_native_swap(g);
@@ -1664,13 +1829,32 @@ impl FrontendState {
             }
         }
         let baked = sidecar_baked.or_else(|| embedded_rgba.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice())));
-        let installed = if viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed) {
+        let use_multi = viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed);
+        let installed = if use_multi {
             viper::native_mesh::NativePedMeshSwap::install_multi(g, &me, &asset, &tex_name, baked)
         } else {
             viper::native_mesh::NativePedMeshSwap::install(g, &me, &asset, &tex_name, scale, z_offset, baked)
         };
         match installed {
             Some(swap) => {
+                // Flush EVERY patched vertex & meshlet buffer through our unified write-lock +
+                // Vodka pieces/bindless-SRV uploader (covers multi-part, single-mesh split over N
+                // outfit parts, and single-part installs identically).
+                let host_comps: Vec<usize> = if !swap.hosts.is_empty() {
+                    swap.hosts.clone()
+                } else {
+                    vec![swap.host_comp_idx]
+                };
+                let phase = if use_multi { "install_multi" } else { "install_single" };
+                let (bufs, _) = sga_flush::flush_ped_components(&me, &host_comps, phase);
+                self.native_swap_bufs = bufs;
+
+                // Capture & pin EVERY shader texture slot across swap.host_sgs BEFORE tick_texture
+                // overwrites them so SWAP RESTORED restores Jason/Lucia's exact skin textures.
+                self.native_shader_guard.discard();
+                self.native_shader_guard
+                    .capture_groups(&swap.host_sgs, &shader_restore::PED_SAMPLER_HASHES);
+
                 // Ensure the ped isn't alpha-hidden by a prior scene3d pass.
                 let _ = me.reset_alpha();
                 scene3d::clear();
@@ -1687,6 +1871,7 @@ impl FrontendState {
             None => {
                 let note = viper::native_mesh::last_install_note();
                 let why = if note.is_empty() { String::from("the in-game mesh swap was refused") } else { note };
+                self.activate_deferred_fallback(g, &target, &glb_path);
                 self.note_overlay(g, &glb_path, &why);
                 self.native_swap_failed_ped = Some(ped_ptr);
                 false
@@ -1891,6 +2076,9 @@ pub fn register(m: &mut Mod) {
     );
 
     let auto_enable = m.setting_bool("enabled").unwrap_or(false);
+    if let Some(dbg) = m.setting_bool("debug") {
+        viper::debug::set(dbg);
+    }
     let base_slot = m
         .setting_u64("base_slot")
         .map(|v| v as u32)
@@ -1924,9 +2112,12 @@ pub fn register(m: &mut Mod) {
         no_ragdoll: false,
         keep_timer: 0,
         native_swap: None,
+        native_swap_bufs: Vec::new(),
+        native_shader_guard: shader_restore::ShaderSlotGuard::default(),
         native_swap_key: None,
         native_swap_failed_ped: None,
         native_tex_seq: 0,
+        launch_gate: LaunchGate::new(),
         facial,
         facial_target,
         facial_time: 0.0,
@@ -2072,23 +2263,51 @@ pub fn register(m: &mut Mod) {
                 }
                 s.first_toml_poll = false;
             }
-            let native_active = if probed_native {
+            let (has_live_ped, has_components) = match g.player() {
+                Ok(me) => {
+                    let dh = viper::native_mesh::ped_draw_handler(&me);
+                    let comps = if dh != 0 {
+                        !viper::native_mesh::ped_component_drawables(&me).is_empty()
+                    } else {
+                        false
+                    };
+                    (dh != 0, comps)
+                }
+                Err(_) => (false, false),
+            };
+            let world_settled = s.launch_gate.tick(
+                probed_native,
+                g.cutscene_active(),
+                has_live_ped,
+                has_components,
+            );
+            let native_active = if world_settled {
                 s.tick_native_mesh(g)
             } else {
                 false
             };
-            if !native_active {
+            let ped_glb_waiting_native = s.prefer_native_mesh
+                && !world_settled
+                && matches!(
+                    s.config_rules.first(),
+                    Some(ConfigRule::ExternalGlb { target, .. }) if target.targets_peds()
+                );
+            if !native_active && !ped_glb_waiting_native {
                 if s.using_fallback_renderer {
-                    s.fallback_instances.clear();
-                    let mut buf = core::mem::take(&mut s.fallback_instances);
-                    s.replacer.collect_instances(g, dt, &mut buf);
-                    if !buf.is_empty() {
-                        let cam = scene3d::SceneCamera::from_game(g);
-                        fallback_d3d12::submit(&cam, &buf);
+                    if world_settled && !g.cutscene_active() {
+                        s.fallback_instances.clear();
+                        let mut buf = core::mem::take(&mut s.fallback_instances);
+                        s.replacer.collect_instances(g, dt, &mut buf);
+                        if !buf.is_empty() {
+                            let cam = scene3d::SceneCamera::from_game(g);
+                            fallback_d3d12::submit(&cam, &buf);
+                        } else {
+                            fallback_d3d12::clear();
+                        }
+                        s.fallback_instances = buf;
                     } else {
                         fallback_d3d12::clear();
                     }
-                    s.fallback_instances = buf;
                 } else {
                     s.replacer.tick(g, dt);
                 }
@@ -4561,6 +4780,8 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     if let Some(v) = get("native_vb_test") {
         if let (Ok(me), Ok(stage)) = (g.player(), v.trim().trim_matches('"').parse::<u32>()) {
             viper::native_mesh::vb_reencode_test(&me, stage);
+            let phase = if stage == 0 { "vb_test_restore" } else { "vb_test" };
+            sga_flush::flush_ped_components(&me, &[], phase);
         }
     }
     if let Some(b) = get_bool("native_meshlet_test") {
@@ -5710,7 +5931,8 @@ impl ReplaceMenu {
         }
         s.restore_native_swap(g);
         let for_vehicle = matches!(target, Target::AllVehicles { .. });
-        let slot_res = s.register_external_mesh(file);
+        let defer_fallback = s.prefer_native_mesh && !for_vehicle;
+        let slot_res = s.register_external_mesh(file, defer_fallback);
         let rule_opt = match slot_res {
             Ok(slot) => {
                 let mut spec = s.glb_opts.to_spec(slot, for_vehicle);
@@ -6553,5 +6775,43 @@ mod tests {
                 assert!(text.contains(&needle), "locale {lang} missing key {key}");
             }
         }
+    }
+
+    #[test]
+    fn launch_gate_waits_for_probed_settled_ped_and_resets_during_loading() {
+        let mut gate = LaunchGate::new();
+        assert!(!gate.is_ready());
+
+        // Not ready while initial probe timer hasn't fired yet.
+        for _ in 0..30 {
+            assert!(!gate.tick(false, false, true, true));
+        }
+        assert!(!gate.is_ready());
+
+        // Partial settling resets if ped or components disappear or cutscene activates.
+        for _ in 0..(LAUNCH_SETTLE_FRAMES - 1) {
+            assert!(!gate.tick(true, false, true, true));
+        }
+        assert!(!gate.tick(true, false, true, false)); // components vanished -> reset
+        assert_eq!(gate.settled_frames, 0);
+        assert!(!gate.is_ready());
+
+        // Cutscene blocks readiness during launch settle.
+        for _ in 0..(LAUNCH_SETTLE_FRAMES - 1) {
+            assert!(!gate.tick(true, false, true, true));
+        }
+        assert!(!gate.tick(true, true, true, true));
+        assert_eq!(gate.settled_frames, 0);
+
+        // Exactly LAUNCH_SETTLE_FRAMES consecutive healthy frames unlocks the gate.
+        for _ in 0..(LAUNCH_SETTLE_FRAMES - 1) {
+            assert!(!gate.tick(true, false, true, true));
+        }
+        assert!(gate.tick(true, false, true, true));
+        assert!(gate.is_ready());
+
+        // Once settled, a cutscene pauses overlay/auto-apply without losing initial settle.
+        assert!(!gate.tick(true, true, true, true));
+        assert!(gate.tick(true, false, true, true));
     }
 }

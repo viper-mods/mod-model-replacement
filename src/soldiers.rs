@@ -73,6 +73,8 @@ pub struct Npcs {
     retargeted: Vec<(usize, usize, Vec<(usize, u16)>)>,
     group_tex: native_mesh::ShaderTextureBackup,
     player: Option<NativePedMeshSwap>,
+    player_bufs: Vec<(usize, &'static str)>,
+    npc_bufs: Vec<Vec<(usize, &'static str)>>,
     /// Frames to wait before retrying a failed player swap (the player may not be streamed yet).
     player_retry: u32,
     /// Ped texture table slots we wrote: (address, original, ours).
@@ -396,6 +398,10 @@ impl Npcs {
                         let hosts = native_mesh::NATIVE_HOSTS_MASK.swap(0, Relaxed);
                         self.player = NativePedMeshSwap::install_multi_shared(g, &me, &look.levels[0].0, tex);
                         native_mesh::NATIVE_HOSTS_MASK.store(hosts, Relaxed);
+                        if let Some(ref sw) = self.player {
+                            let (bufs, _) = crate::sga_flush::flush_ped_components(&me, &sw.hosts, "soldier_player");
+                            self.player_bufs = bufs;
+                        }
                         viper::log!("model-replacement: player -> {name}: {}", if self.player.is_some() { "installed" } else { "FAILED" });
                         if self.player.is_none() {
                             self.player_retry = 30;
@@ -852,6 +858,8 @@ impl Npcs {
                 native_mesh::NATIVE_HOSTS_MASK.store(hosts, Relaxed);
                 match sw {
                     Some(sw) => {
+                        let (bufs, _) = crate::sga_flush::flush_ped_components(&ped, &sw.hosts, "soldier_npc");
+                        self.npc_bufs.push(bufs);
                         viper::dlog!(
                             "model-replacement: npc {:#x} (model {:#x}, slot {slot:#x}) -> {} in comps {:?}",
                             sw.ped_ptr,
@@ -1172,16 +1180,22 @@ impl Npcs {
             if sw.is_live() {
                 sw.forget_textures();
                 sw.restore(g);
+                crate::sga_flush::flush_buffers(&self.player_bufs, "soldier_player_restore");
             }
         }
+        self.player_bufs.clear();
         self.player_retry = 0;
         for (_, g) in self.hidden.drain(..) {
             native_mesh::restore_ped_components(&g);
         }
-        for (_, mut sw) in self.done.drain(..).rev() {
+        let npc_bufs: Vec<_> = self.npc_bufs.drain(..).collect();
+        for (idx, (_, mut sw)) in self.done.drain(..).enumerate().rev() {
             if sw.is_live() {
                 sw.forget_textures();
                 sw.restore(g);
+                if let Some(bufs) = npc_bufs.get(idx) {
+                    crate::sga_flush::flush_buffers(bufs, "soldier_npc_restore");
+                }
             }
         }
         self.failed.clear();

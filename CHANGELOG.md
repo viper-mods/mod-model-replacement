@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.4.1
+
+- **Fixed: custom `.glb` / `.vrm` meshes still shattered on Vodka (`larp-gpu::pieces`) after `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP`.**
+  - Disassembling GTA VI 1.0.2.1 (`gbuf_create_resource` `0x0006DC20`, `grcVertexBuffer::Place` `0x04EC59E0`, `sgaBuffer::Place` `0x04EC5390`, `sgaDevice_CreatePlacedSRV` `0x04ECC800`) and inspecting Vodka v0.7.3's `larp-gpu::pieces` revealed why `tex_lock`/`tex_unlock` alone could not re-upload streamed ped vertex/meshlet buffers: ped VBs (`tf=0x1601`) and meshlet buffers (`tf=0x1380`) live in RAGE9's streaming pager arena (backed by GPU-only VRAM pieces at `sga_buf + 0x38`), whereas Vodka's `tex_unlock` (`wcheap::unlocking`) only re-uploads write-combined heap / `bufobj` buffers.
+  - Added unified `sga_flush` synchronization (`src/sga_flush.rs`): every in-place write and restore now executes a proper `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP` write lock (`resource@0x30`, `mode@0x3C = 2`) **and**, when a runtime hooks `gbuf_create_resource` with streamed GPU pieces, re-registers the buffer over its existing CPU arena pointer so Vodka retires the stale piece and uploads the new vertex/meshlet bytes into a fresh VRAM piece at `sga_buf + 0x38`, then refreshes the buffer's existing bindless SRV descriptor slot in place via `sgaDevice_CreatePlacedSRV` (`0x04ECC800`) without changing its bindless index.
+  - Wired `sga_flush` across **100%** of buffer write and restore paths — multi-part swaps (`tung_tung_sahur.glb`), single-mesh split-over-N-parts swaps (`dummy.glb`), single-part swaps, soldier NPC swaps, vehicle mesh swaps, `native_vb_test` (including stage `0` restore), and `SWAP RESTORED` — and initialized `debug = true` immediately at mod registration with detailed `sga_flush[...]` diagnostics.
+- **Fixed: Jason/Lucia's skin stayed black after `SWAP RESTORED` until reloading the save.**
+  - Added `ShaderSlotGuard` (`src/shader_restore.rs`), which captures every `DiffuseTex` / `BumpTex` / `SpecTex` / `0x0149D3C3` slot directly from `data = *(shader + 0x10)` (fixing the extra `*(data + 0x10)` indirection bug that skipped restoring all 59 slots) and pins tagged RAGE9 streaming texture references (`0x8000_0000_0000_0000 | ref`) with `STREAMING_TEX_REF_ADDREF` before overwriting so RAGE9 never evicts the character's skin textures. Restores all original slots and balances streaming refcounts before releasing custom runtime textures.
+- **Fixed: auto-applying an active `.glb` rule at game launch crashed Vodka with `DXGI_ERROR_DEVICE_REMOVED`.**
+  - Added `LaunchGate` (`15` consecutive settled in-game frames after initial probe with `!cutscene_active`, valid `CPedDrawHandler`, and resident outfit drawables) before auto-applying `.glb` rules or submitting overlay frames.
+  - Deferred `fallback_d3d12` COM vtable hooks completely while `native_mesh = true` on ped rules so the D3D12 overlay never interferes with Vodka's swapchain/queue during launch or normal native mesh swaps.
+  - Hardened `fallback_d3d12` against `DXGI_ERROR_DEVICE_REMOVED` when `native_mesh = false`: checks `ID3D12Device::GetDeviceRemovedReason`, skips frames while the previous GPU fence is still in flight (never resetting an in-flight command allocator or overwriting an in-flight upload buffer), and clamps `CopyTextureRegion` boxes to backbuffer bounds.
+
 ## v0.4.0
 
 - **New: Protagonist Swap (Own Skeleton)** — play as any of GTA VI's **350+ Story Characters** (or any of the ~2,700 ped models in the game) with their **real native `CPed` body, `crSkeleton`, height, proportions, and default outfit** instead of stretching meshes onto Jason's or Lucia's rig!

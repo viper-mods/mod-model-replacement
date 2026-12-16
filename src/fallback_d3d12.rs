@@ -820,6 +820,14 @@ mod win_impl {
 
     static CAPTURED_QUEUE: AtomicUsize = AtomicUsize::new(0);
     static LOGGED_FIRST_DRAW: AtomicBool = AtomicBool::new(false);
+    static DEVICE_FAULTED: AtomicBool = AtomicBool::new(false);
+
+    unsafe fn device_get_removed_reason(dev: *mut c_void) -> i32 {
+        // ID3D12Device::GetDeviceRemovedReason is vtable slot 37.
+        let f: unsafe extern "system" fn(*mut c_void) -> i32 =
+            core::mem::transmute(vtable_fn(dev, 37));
+        f(dev)
+    }
 
     struct GpuPipeline {
         device: *mut c_void,
@@ -961,7 +969,10 @@ mod win_impl {
     static PIPELINE: SyncCell<GpuPipeline> = SyncCell(UnsafeCell::new(GpuPipeline::new()));
 
     unsafe fn render_onto_swapchain(sc: *mut c_void) {
-        if !ACTIVE.load(Ordering::Acquire) || !HAS_FRAME.load(Ordering::Acquire) {
+        if !ACTIVE.load(Ordering::Acquire)
+            || !HAS_FRAME.load(Ordering::Acquire)
+            || DEVICE_FAULTED.load(Ordering::Acquire)
+        {
             return;
         }
         let queue = CAPTURED_QUEUE.load(Ordering::Acquire) as *mut c_void;
@@ -995,6 +1006,21 @@ mod win_impl {
             unlock(&PIPE_LOCK);
             return;
         };
+
+        // Bail out cleanly if the D3D12 device is already removed/faulted.
+        let removed = device_get_removed_reason(dev);
+        if removed < 0 {
+            if !DEVICE_FAULTED.swap(true, Ordering::AcqRel) {
+                viper::log!(
+                    "model-replacement[d3d12-fallback]: disabling overlay after device removed (hr={:#x})",
+                    removed as u32
+                );
+            }
+            com_release(dev);
+            com_release(backbuffer);
+            unlock(&PIPE_LOCK);
+            return;
+        }
 
         // Ensure captured queue belongs to the same ID3D12Device as this swapchain.
         let queue_dev = get_device(queue);
@@ -1044,6 +1070,14 @@ mod win_impl {
             return;
         }
         com_release(dev);
+
+        // Never overwrite upload_ptr or reset cmd_alloc while the previous submission is still in
+        // flight on the GPU — resetting an in-flight allocator causes DXGI_ERROR_DEVICE_REMOVED.
+        if pipe.fence_value > 0 && fence_completed_value(pipe.fence) < pipe.fence_value {
+            com_release(backbuffer);
+            unlock(&PIPE_LOCK);
+            return;
+        }
 
         let row_pitch = align_up(region.width * bpp, 256);
         let upload_bytes = (row_pitch as usize) * (region.height as usize);
@@ -1124,11 +1158,19 @@ mod win_impl {
         };
 
         for &(ry, x0, x1) in &pipe.spans {
+            if ry >= region.height || region.y.saturating_add(ry) >= screen_h {
+                continue;
+            }
+            let max_x = region.width.min(screen_w.saturating_sub(region.x));
+            let cx1 = x1.min(max_x);
+            if x0 >= cx1 {
+                continue;
+            }
             let src_box = D3D12Box {
                 left: x0,
                 top: ry,
                 front: 0,
-                right: x1,
+                right: cx1,
                 bottom: ry + 1,
                 back: 1,
             };
