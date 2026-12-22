@@ -7111,8 +7111,25 @@ fn install_pack_on_ped(
             }
         }
         let vanilla_body_grid = crate::clothing_fit::BodySurfaceGrid::build(&van_pos, &van_nrm, &van_tris);
-        let vam_body_grid =
-            crate::clothing_fit::BodySurfaceGrid::build_from_flat_indices(&pos_bind, &nvs, &work_indices);
+        let vam_skin_bones: Vec<[u32; 4]> = wsorted
+            .iter()
+            .map(|&(_, js)| {
+                [
+                    asset_bone_ids.get(js[0] as usize).copied().unwrap_or(nm::BONE_PELVIS),
+                    asset_bone_ids.get(js[1] as usize).copied().unwrap_or(nm::BONE_PELVIS),
+                    asset_bone_ids.get(js[2] as usize).copied().unwrap_or(nm::BONE_PELVIS),
+                    asset_bone_ids.get(js[3] as usize).copied().unwrap_or(nm::BONE_PELVIS),
+                ]
+            })
+            .collect();
+        let vam_skin_weights: Vec<[f32; 4]> = wsorted.iter().map(|&(ws, _)| ws).collect();
+        let vam_body_grid = crate::clothing_fit::BodySurfaceGrid::build_from_flat_indices_with_skinning(
+            &pos_bind,
+            &nvs,
+            &work_indices,
+            vam_skin_bones,
+            vam_skin_weights,
+        );
 
         // 2. Decode all kept non-toenail clothing geometries, detect high heels, and refit!
         let mut raw_shoe_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
@@ -7131,6 +7148,9 @@ fn install_pack_on_ped(
             let mut comp_cull_tris: Vec<[u32; 3]> = Vec::new();
             let mut comp_moved = 0usize;
             let mut comp_attempted_moved = 0usize;
+            let mut comp_nrm_upd = 0usize;
+            let mut comp_w_copied = 0usize;
+            let mut comp_w_blended = 0usize;
             let mut comp_out_mm = 0.0f32;
             let mut comp_in_mm = 0.0f32;
 
@@ -7152,6 +7172,7 @@ fn install_pack_on_ped(
                     let Some(md) = (plausible(mdl)).then(|| inspect_model(mdl)).flatten() else {
                         continue;
                     };
+                    let mdl_pal = model_palette(mdl);
                     let geoms = try_read::<usize>(mdl + nm::MODEL_GEOMS).unwrap_or(0);
                     if !plausible(geoms) {
                         continue;
@@ -7180,6 +7201,13 @@ fn install_pack_on_ped(
                         let off4 = try_read::<u32>(gvcl + nm::VCL_OFFSETS + 4 * 4).unwrap_or(0) as usize;
                         let st4 = tpl.strides[4];
                         let fmt4 = tpl.formats[4];
+                        let off16 = try_read::<u32>(gvcl + nm::VCL_OFFSETS + 16 * 4).unwrap_or(0) as usize;
+                        let st16 = tpl.strides[16];
+                        let fmt16 = tpl.formats[16];
+                        let off20 = try_read::<u32>(gvcl + nm::VCL_OFFSETS + 20 * 4).unwrap_or(0) as usize;
+                        let st20 = tpl.strides[20];
+                        let off17 = try_read::<u32>(gvcl + nm::VCL_OFFSETS + 17 * 4).unwrap_or(0) as usize;
+                        let st17 = tpl.strides[17];
                         let vn = (gvc as usize).min(16384);
                         if vn == 0 || !readable(ggd.vb_gpu_addr, off0 + vn * 8) {
                             continue;
@@ -7299,6 +7327,32 @@ fn install_pack_on_ped(
                                     &refitted_pos,
                                     axis_sel,
                                 ) {
+                                    comp_nrm_upd += crate::clothing_fit::reencode_rage9_normals_into_vb(
+                                        &mut new_vb,
+                                        off4,
+                                        st4,
+                                        fmt4,
+                                        &orig_pos,
+                                        &refitted_pos,
+                                        &local_tris,
+                                    );
+                                    let wstats = crate::clothing_fit::copy_bone_weights_into_vb(
+                                        &mut new_vb,
+                                        off16,
+                                        st16,
+                                        fmt16,
+                                        off20,
+                                        st20,
+                                        off17,
+                                        st17,
+                                        &mdl_pal,
+                                        &refitted_pos,
+                                        &orig_nrm,
+                                        &vam_body_grid,
+                                        ankle_z,
+                                    );
+                                    comp_w_copied += wstats.copied_verts;
+                                    comp_w_blended += wstats.blended_verts;
                                     comp_geoms_refit.push((mi, gi, new_vb, blo, bhi));
                                     comp_moved += rstats.moved_verts;
                                     comp_out_mm = comp_out_mm.max(rstats.max_out_mm);
@@ -7328,11 +7382,14 @@ fn install_pack_on_ped(
 
             if !comp_geoms_refit.is_empty() {
                 viper::log!(
-                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), has_cloth={}, bmask={bmask0:#x}, moved={}v, out_max={:.1}mm, in_max={:.1}mm)",
+                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), has_cloth={}, bmask={bmask0:#x}, moved={}v, nrm_upd={}, w_copy={}/{}, out_max={:.1}mm, in_max={:.1}mm)",
                     cc.idx,
                     comp_geoms_refit.len(),
                     cc.has_cloth,
                     comp_moved,
+                    comp_nrm_upd,
+                    comp_w_copied,
+                    comp_w_blended,
                     comp_out_mm,
                     comp_in_mm,
                 );
@@ -8582,10 +8639,11 @@ fn install_pack_on_ped(
             None
         }
     });
-    // `(drw_hd, expected_orig_sg_hd, target_sg_or_zero, cloned_drw_or_zero)`: handled purely inside
-    // `ped_tex::get_comp_hook` (LOD-0 pin + borrowed SG + isolated cloned drawable substitution)
-    // so neither `CPedRenderData` nor shared streamed drawables used by nearby NPCs are mutated!
-    let mut pack_sg_overrides: Vec<(usize, usize, usize, usize)> = Vec::new();
+    // `(drw_hd, expected_orig_sg_hd, target_sg_or_zero, cloned_drw_or_zero, expected_entry_or_zero)`:
+    // handled purely inside `ped_tex::get_comp_hook` (LOD-0 pin + borrowed SG + isolated cloned
+    // drawable substitution, including per-ped `entry` matching when `COMP_SG_HD == 0` on non-skin
+    // clothing!) so neither `CPedRenderData` nor shared streamed drawables used by NPCs are mutated!
+    let mut pack_sg_overrides: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
     // `(dh, comp_idx, borrow_lender)`: every swapped host enters `mat_hook` to clear global
     // `0x822F6C34` via `sub_144E2F670(0)`, while `borrow_lender = true` also borrows the lender's
     // uncovered `0xF6C3FF80` material cbuffer!
@@ -8650,7 +8708,7 @@ fn install_pack_on_ped(
                         let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
                         let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
                         if plausible(r_drw) && plausible(r_sg) {
-                            let tup = (r_drw, r_sg, l.sg, cloned_drw_ptr);
+                            let tup = (r_drw, r_sg, l.sg, cloned_drw_ptr, 0);
                             if !pack_sg_overrides.contains(&tup) {
                                 pack_sg_overrides.push(tup);
                             }
@@ -8658,7 +8716,7 @@ fn install_pack_on_ped(
                     }
                 }
                 if plausible(hd_sg) {
-                    let tup = (cand.drw, hd_sg, l.sg, cloned_drw_ptr);
+                    let tup = (cand.drw, hd_sg, l.sg, cloned_drw_ptr, 0);
                     if !pack_sg_overrides.contains(&tup) {
                         pack_sg_overrides.push(tup);
                     }
@@ -8704,7 +8762,7 @@ fn install_pack_on_ped(
                     let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
                     let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
                     if plausible(r_drw) && plausible(r_sg) {
-                        let tup = (r_drw, r_sg, target_sg, cloned_drw_ptr);
+                        let tup = (r_drw, r_sg, target_sg, cloned_drw_ptr, 0);
                         if !pack_sg_overrides.contains(&tup) {
                             pack_sg_overrides.push(tup);
                         }
@@ -8712,7 +8770,7 @@ fn install_pack_on_ped(
                 }
             }
             if plausible(hd_sg) {
-                let tup = (cand.drw, hd_sg, target_sg, cloned_drw_ptr);
+                let tup = (cand.drw, hd_sg, target_sg, cloned_drw_ptr, 0);
                 if !pack_sg_overrides.contains(&tup) {
                     pack_sg_overrides.push(tup);
                 }
@@ -8759,42 +8817,54 @@ fn install_pack_on_ped(
             }
             if let Some(ccd) = ClonedClothingDrawable::build_from_refit(refit) {
                 let ccd_ptr = ccd.drw_ptr();
+                let mut reg_entries = 0usize;
+                let mut null_sg_entries = 0usize;
                 for rdp in render_data_ptrs(dh) {
                     let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
                     let cc_n = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
                     if plausible(ep) && cc_n > 0 {
                         // Match by `orig_drw` first so hair/accessory slot shifts on fast-cache
                         // reapplies still bind the refitted clothing clone to the right component.
+                        // Support BOTH non-null `COMP_SG_HD` AND NULL `COMP_SG_HD` (non-skin
+                        // garments that draw with `drw->m_ShaderGroup` directly!) via per-ped `e`!
                         let mut matched = false;
                         for ci in 0..cc_n {
                             let e = ep + ci * nm::COMP_ENTRY_STRIDE;
                             let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
                             if r_drw == refit.orig_drw {
                                 let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
-                                if plausible(r_sg) {
-                                    let tup = (r_drw, r_sg, 0, ccd_ptr);
-                                    if !pack_sg_overrides.contains(&tup) {
-                                        pack_sg_overrides.push(tup);
-                                    }
-                                    matched = true;
+                                let exp_sg = if plausible(r_sg) { r_sg } else { 0 };
+                                if exp_sg == 0 {
+                                    null_sg_entries += 1;
                                 }
+                                let tup = (r_drw, exp_sg, 0, ccd_ptr, e);
+                                if !pack_sg_overrides.contains(&tup) {
+                                    pack_sg_overrides.push(tup);
+                                    reg_entries += 1;
+                                }
+                                matched = true;
                             }
                         }
                         if !matched && refit.comp_idx < cc_n {
                             let e = ep + refit.comp_idx * nm::COMP_ENTRY_STRIDE;
                             let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
-                            let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
-                            if plausible(r_drw) && plausible(r_sg) {
-                                let tup = (r_drw, r_sg, 0, ccd_ptr);
+                            if plausible(r_drw) {
+                                let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
+                                let exp_sg = if plausible(r_sg) { r_sg } else { 0 };
+                                if exp_sg == 0 {
+                                    null_sg_entries += 1;
+                                }
+                                let tup = (r_drw, exp_sg, 0, ccd_ptr, e);
                                 if !pack_sg_overrides.contains(&tup) {
                                     pack_sg_overrides.push(tup);
+                                    reg_entries += 1;
                                 }
                             }
                         }
                     }
                 }
                 viper::log!(
-                    "body_packs: clothing_fit: installed per-ped ClonedClothingDrawable comp[{}] orig={:#x} -> clone={:#x} ({} VB(s), has_cloth={})",
+                    "body_packs: clothing_fit: installed per-ped ClonedClothingDrawable comp[{}] orig={:#x} -> clone={:#x} ({} VB(s), has_cloth={}, hook_entries={reg_entries}, null_sg={null_sg_entries})",
                     refit.comp_idx,
                     refit.orig_drw,
                     ccd_ptr,
@@ -8926,7 +8996,7 @@ fn install_pack_on_ped(
     };
 
     if used_ped_tex_hooks {
-        ped_tex::set_pack_sg_and_drw_map(&pack_sg_overrides);
+        ped_tex::set_pack_sg_drw_entry_map(&pack_sg_overrides);
         if let Some(lcomp) = mat_lender_comp {
             ped_tex::set_pack_mat_lender(dh, rd_ptr, lcomp, &pack_mat_targets);
         } else if !pack_mat_targets.is_empty() {
@@ -10405,12 +10475,13 @@ fn refresh_swap_alt_lists_fast(swap: &mut PedPackSwap, dh: usize) {
     }
     let hit = ped_tex::ALT_HIT_MASK.load(core::sync::atomic::Ordering::Relaxed);
     let drw_hits = ped_tex::DRW_CLONE_HITS.load(core::sync::atomic::Ordering::Relaxed);
+    let cloth_hits = ped_tex::CLOTHING_CLONE_HITS.load(core::sync::atomic::Ordering::Relaxed);
     if (!swap.clone_verified_logged && drw_hits > 0) || (hit & !swap.alt_logged != 0) {
         swap.clone_verified_logged = swap.clone_verified_logged || drw_hits > 0;
         swap.alt_logged |= hit;
         let comps: Vec<usize> = (0..64).filter(|b| hit & (1usize << b) != 0).collect();
         viper::log!(
-            "body_packs: cloned drawable render verified (drw_hits={drw_hits}, alt_suppressed_comps={comps:?})"
+            "body_packs: cloned drawable render verified (drw_hits={drw_hits}, clothing_hits={cloth_hits}, alt_suppressed_comps={comps:?})"
         );
     }
 }

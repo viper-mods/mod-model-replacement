@@ -134,55 +134,108 @@ fn cell_of_5cm(p: [f32; 3]) -> [i32; 3] {
     [q(p[0]), q(p[1]), q(p[2])]
 }
 
-/// Exact closest point on triangle `(a, b, c)` to query point `p` (Christer Ericson, RTCD §5.1.5).
+/// Exact closest point + barycentric coordinates `(q, [u, v, w])` on triangle `(a, b, c)`
+/// to query point `p` (Christer Ericson, RTCD §5.1.5). Guarantees `u + v + w == 1.0`.
 #[inline]
-fn closest_point_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+fn closest_point_and_bary_on_triangle(
+    p: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
     let ab = sub3(b, a);
     let ac = sub3(c, a);
     let ap = sub3(p, a);
     let d1 = dot3(ab, ap);
     let d2 = dot3(ac, ap);
     if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
+        return (a, [1.0, 0.0, 0.0]);
     }
     let bp = sub3(p, b);
     let d3 = dot3(ab, bp);
     let d4 = dot3(ac, bp);
     if d3 >= 0.0 && d4 <= d3 {
-        return b;
+        return (b, [0.0, 1.0, 0.0]);
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         let v = d1 / (d1 - d3);
-        return [a[0] + ab[0] * v, a[1] + ab[1] * v, a[2] + ab[2] * v];
+        return (
+            [a[0] + ab[0] * v, a[1] + ab[1] * v, a[2] + ab[2] * v],
+            [1.0 - v, v, 0.0],
+        );
     }
     let cp = sub3(p, c);
     let d5 = dot3(ab, cp);
     let d6 = dot3(ac, cp);
     if d6 >= 0.0 && d5 <= d6 {
-        return c;
+        return (c, [0.0, 0.0, 1.0]);
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let w = d2 / (d2 - d6);
-        return [a[0] + ac[0] * w, a[1] + ac[1] * w, a[2] + ac[2] * w];
+        return (
+            [a[0] + ac[0] * w, a[1] + ac[1] * w, a[2] + ac[2] * w],
+            [1.0 - w, 0.0, w],
+        );
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return [
-            b[0] + (c[0] - b[0]) * w,
-            b[1] + (c[1] - b[1]) * w,
-            b[2] + (c[2] - b[2]) * w,
-        ];
+        return (
+            [
+                b[0] + (c[0] - b[0]) * w,
+                b[1] + (c[1] - b[1]) * w,
+                b[2] + (c[2] - b[2]) * w,
+            ],
+            [0.0, 1.0 - w, w],
+        );
     }
     let denom = 1.0 / (va + vb + vc);
     let v = vb * denom;
     let w = vc * denom;
+    let u = 1.0 - v - w;
+    (
+        [
+            a[0] + ab[0] * v + ac[0] * w,
+            a[1] + ab[1] * v + ac[1] * w,
+            a[2] + ab[2] * v + ac[2] * w,
+        ],
+        [u, v, w],
+    )
+}
+
+/// Exact closest point on triangle `(a, b, c)` to query point `p` (Christer Ericson, RTCD §5.1.5).
+#[inline]
+fn closest_point_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    closest_point_and_bary_on_triangle(p, a, b, c).0
+}
+
+/// Minimal-arc Rodrigues rotation mapping unit normal `n_from` -> `n_to`, clamped to a maximum
+/// angle whose cosine is `min_cos` (e.g. `0.70710678` = 45°), applied to vector `v`.
+///
+/// Used by Outfit Studio "Conform All" to express a garment vertex's offset `(p - p_van)` in the
+/// vanilla surface's local `(T, B, N)` frame and reconstruct it in the rotated VaM surface's
+/// `(T', B', N')` frame without pinching on curved breasts, hips, and glutes.
+#[inline]
+fn rotate_vec_from_to_clamped(v: [f32; 3], n_from: [f32; 3], n_to: [f32; 3], min_cos: f32) -> [f32; 3] {
+    let c = dot3(n_from, n_to);
+    if !c.is_finite() || c >= 0.9999 {
+        return v;
+    }
+    let axis_raw = cross3(n_from, n_to);
+    let Some(u) = norm3(axis_raw) else {
+        return v;
+    };
+    let cos_a = c.clamp(min_cos, 1.0);
+    let sin_a = sqrt_f32((1.0 - cos_a * cos_a).max(0.0));
+    let uxv = cross3(u, v);
+    let u_dot_v = dot3(u, v);
+    let one_minus_c = 1.0 - cos_a;
     [
-        a[0] + ab[0] * v + ac[0] * w,
-        a[1] + ab[1] * v + ac[1] * w,
-        a[2] + ab[2] * v + ac[2] * w,
+        v[0] * cos_a + uxv[0] * sin_a + u[0] * u_dot_v * one_minus_c,
+        v[1] * cos_a + uxv[1] * sin_a + u[1] * u_dot_v * one_minus_c,
+        v[2] * cos_a + uxv[2] * sin_a + u[2] * u_dot_v * one_minus_c,
     ]
 }
 
@@ -450,17 +503,33 @@ struct SurfaceTri {
     b: [f32; 3],
     c: [f32; 3],
     nrm: [f32; 3],
+    idx: [u32; 3],
 }
 
-/// 3D spatial triangle hash grid (`5 cm` cells) for fast closest-point & ray-along-normal
-/// queries on both the live vanilla body (`has_skin`) and the untouched VaM replacement body.
+/// 3D spatial triangle hash grid (`5 cm` cells) for fast closest-point, ray-along-normal,
+/// and Outfit Studio barycentric skin-weight queries on both the live vanilla body (`has_skin`)
+/// and the untouched VaM replacement body.
 pub struct BodySurfaceGrid {
     tris: Vec<SurfaceTri>,
     tri_cells: BTreeMap<[i32; 3], Vec<u32>>,
+    /// Optional per-vertex GTA VI bone ID hashes (`[u32; 4]`) + weights (`[f32; 4]`) for
+    /// Outfit Studio "Copy Bone Weights" onto tight refitted garments.
+    skin_bones: Vec<[u32; 4]>,
+    skin_weights: Vec<[f32; 4]>,
 }
 
 impl BodySurfaceGrid {
     pub fn build(positions: &[[f32; 3]], normals: &[[f32; 3]], raw_tris: &[[u32; 3]]) -> Self {
+        Self::build_inner(positions, normals, raw_tris, Vec::new(), Vec::new())
+    }
+
+    fn build_inner(
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        raw_tris: &[[u32; 3]],
+        skin_bones: Vec<[u32; 4]>,
+        skin_weights: Vec<[f32; 4]>,
+    ) -> Self {
         let mut tris = Vec::new();
         let mut tri_cells: BTreeMap<[i32; 3], Vec<u32>> = BTreeMap::new();
         for &[ia, ib, ic] in raw_tris {
@@ -484,7 +553,7 @@ impl BodySurfaceGrid {
                 fnrm = [-fnrm[0], -fnrm[1], -fnrm[2]];
             }
             let tidx = tris.len() as u32;
-            tris.push(SurfaceTri { a: pa, b: pb, c: pc, nrm: fnrm });
+            tris.push(SurfaceTri { a: pa, b: pb, c: pc, nrm: fnrm, idx: [ia, ib, ic] });
             let lo = [
                 pa[0].min(pb[0]).min(pc[0]),
                 pa[1].min(pb[1]).min(pc[1]),
@@ -505,7 +574,7 @@ impl BodySurfaceGrid {
                 }
             }
         }
-        Self { tris, tri_cells }
+        Self { tris, tri_cells, skin_bones, skin_weights }
     }
 
     pub fn build_from_flat_indices(
@@ -517,7 +586,111 @@ impl BodySurfaceGrid {
         for tri in indices.chunks_exact(3) {
             tris.push([tri[0], tri[1], tri[2]]);
         }
-        Self::build(positions, normals, &tris)
+        Self::build_inner(positions, normals, &tris, Vec::new(), Vec::new())
+    }
+
+    /// Like [`Self::build_from_flat_indices`], additionally storing per-vertex GTA VI bone ID
+    /// hashes and weights so Outfit Studio "Copy Bone Weights" can transfer barycentric skin
+    /// weights directly from the closest VaM body triangle onto tight refitted garments.
+    pub fn build_from_flat_indices_with_skinning(
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        indices: &[u32],
+        skin_bones: Vec<[u32; 4]>,
+        skin_weights: Vec<[f32; 4]>,
+    ) -> Self {
+        let mut tris = Vec::with_capacity(indices.len() / 3);
+        for tri in indices.chunks_exact(3) {
+            tris.push([tri[0], tri[1], tri[2]]);
+        }
+        Self::build_inner(positions, normals, &tris, skin_bones, skin_weights)
+    }
+
+    #[inline]
+    pub fn has_skinning(&self) -> bool {
+        !self.skin_bones.is_empty() && self.skin_bones.len() == self.skin_weights.len()
+    }
+
+    /// Queries the closest body triangle within `max_dist` and returns `(dist, [(bone_id, weight); 8])`
+    /// with barycentrically interpolated VaM bone weights across the triangle's 3 vertices.
+    fn query_bary_skin_weights(
+        &self,
+        p: [f32; 3],
+        query_nrm: [f32; 3],
+        max_dist: f32,
+    ) -> Option<(f32, [(u32, f32); 8], usize)> {
+        if self.tris.is_empty() || !self.has_skinning() {
+            return None;
+        }
+        let has_nrm = dot3(query_nrm, query_nrm) > 1e-4;
+        let max_d2 = max_dist * max_dist;
+        let c = cell_of_5cm(p);
+        let r = if max_dist > 0.05 { 2 } else { 1 };
+        let mut best_d2 = max_d2;
+        let mut best: Option<(u32, [f32; 3])> = None;
+
+        for gx in (c[0] - r)..=(c[0] + r) {
+            for gy in (c[1] - r)..=(c[1] + r) {
+                for gz in (c[2] - r)..=(c[2] + r) {
+                    let Some(list) = self.tri_cells.get(&[gx, gy, gz]) else {
+                        continue;
+                    };
+                    for &tidx in list {
+                        let t = self.tris[tidx as usize];
+                        if has_nrm && dot3(query_nrm, t.nrm) < -0.25 {
+                            continue;
+                        }
+                        let (q, bary) = closest_point_and_bary_on_triangle(p, t.a, t.b, t.c);
+                        let d = sub3(p, q);
+                        let d2 = dot3(d, d);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best = Some((tidx, bary));
+                        }
+                    }
+                }
+            }
+        }
+        let (tidx, bary) = best?;
+        let t = self.tris[tidx as usize];
+        let mut acc = [(0u32, 0.0f32); 8];
+        let mut len = 0usize;
+        for (vi_idx, &bw) in t.idx.iter().zip(bary.iter()) {
+            if bw <= 1e-5 {
+                continue;
+            }
+            let vi = *vi_idx as usize;
+            if vi >= self.skin_bones.len() {
+                continue;
+            }
+            let bs = self.skin_bones[vi];
+            let ws = self.skin_weights[vi];
+            for k in 0..4 {
+                let w = ws[k] * bw;
+                if w <= 1e-5 {
+                    continue;
+                }
+                let bid = bs[k];
+                if let Some(slot) = acc[..len].iter_mut().find(|e| e.0 == bid) {
+                    slot.1 += w;
+                } else if len < acc.len() {
+                    acc[len] = (bid, w);
+                    len += 1;
+                } else if let Some((min_i, min_e)) = acc
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
+                {
+                    if w > min_e.1 {
+                        acc[min_i] = (bid, w);
+                    }
+                }
+            }
+        }
+        if len == 0 {
+            return None;
+        }
+        Some((sqrt_f32(best_d2), acc, len))
     }
 
     #[inline]
@@ -803,7 +976,7 @@ pub fn refit_clothing_geometry(
         let mut d = [0.0f32; 3];
         if !vanilla_body.is_empty() {
             if let Some((p_van, n_van, dist_van)) = vanilla_body.closest_surface(p, n, 0.085, -0.25) {
-                if let Some((_p_vam, _n_vam, s)) =
+                if let Some((p_vam, n_vam, s)) =
                     vam_body.query_along_normal(p_van, n_van, 0.035, -0.055, 0.095)
                 {
                     let w = if s >= 0.0 {
@@ -814,8 +987,30 @@ pub fn refit_clothing_geometry(
                         // so loose jackets/flared hems never collapse inward!
                         1.0 - smoothstep(0.015, 0.060, dist_van)
                     };
-                    let ds = (s * w).clamp(-MAX_REFIT_IN, MAX_REFIT_OUT);
-                    d = [n_van[0] * ds, n_van[1] * ds, n_van[2] * ds];
+                    // Outfit Studio "Conform All" local `(T, B, N)` surface-frame transfer:
+                    // express the garment vertex's offset `(p - p_van)` in the vanilla triangle's
+                    // local `(T, B, N)` frame and reconstruct it in the corresponding VaM triangle's
+                    // rotated `(T', B', N')` frame (`p_vam + R(n_van -> n_vam) * (p - p_van)`),
+                    // preventing pinching on curved breasts, hips, and glutes!
+                    let offset_van = sub3(p, p_van);
+                    let offset_vam = rotate_vec_from_to_clamped(offset_van, n_van, n_vam, 0.70710678);
+                    let p_target = add3(p_vam, offset_vam);
+                    let raw_d = sub3(p_target, p);
+                    let mut scaled_d = [raw_d[0] * w, raw_d[1] * w, raw_d[2] * w];
+                    // Clamp normal component to `[-MAX_REFIT_IN, MAX_REFIT_OUT]` and total
+                    // displacement magnitude to `MAX_REFIT_OUT`.
+                    let dn = dot3(scaled_d, n_van);
+                    let dn_clamped = dn.clamp(-MAX_REFIT_IN, MAX_REFIT_OUT);
+                    if (dn_clamped - dn).abs() > 1e-6 {
+                        let corr = dn_clamped - dn;
+                        scaled_d = add3(scaled_d, [n_van[0] * corr, n_van[1] * corr, n_van[2] * corr]);
+                    }
+                    let dm2 = dot3(scaled_d, scaled_d);
+                    if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
+                        let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+                        scaled_d = [scaled_d[0] * inv, scaled_d[1] * inv, scaled_d[2] * inv];
+                    }
+                    d = scaled_d;
                 }
             }
         }
@@ -1012,6 +1207,477 @@ pub fn refit_clothing_geometry(
             welded_seam_verts,
         },
     )
+}
+
+// ---------------------------------------------------------------------------
+// Outfit Studio `ch4` Normal Re-Encoding (Preserves UV Tangent Bits 20..32!)
+// ---------------------------------------------------------------------------
+
+/// Encodes a unit normal `[nx, ny, nz]` into the low 20 bits (`qu | (qv << 10)`) of a RAGE9
+/// `fmt4 == 41` octahedral normal+tangent frame, preserving bits `20..32` (UV tangent angle &
+/// handedness) from `orig_word`. Exact inverse of `body_packs::decode_packed_normal_frame(w, 41)`.
+#[inline]
+fn patch_oct_normal_preserve_tangent(orig_word: u32, n: [f32; 3]) -> u32 {
+    let l1 = n[0].abs() + n[1].abs() + n[2].abs();
+    if !l1.is_finite() || l1 < 1e-6 {
+        return orig_word;
+    }
+    let inv = 1.0 / l1;
+    let mut ox = n[0] * inv;
+    let mut oy = n[1] * inv;
+    let oz = n[2] * inv;
+    if oz < 0.0 {
+        let sx = if ox < 0.0 { -1.0f32 } else { 1.0f32 };
+        let sy = if oy < 0.0 { -1.0f32 } else { 1.0f32 };
+        let nx = (1.0 - oy.abs()) * sx;
+        let ny = (1.0 - ox.abs()) * sy;
+        ox = nx;
+        oy = ny;
+    }
+    let qu = ((ox + 1.0) * 511.5 + 0.5).clamp(0.0, 1023.0) as u32;
+    let qv = ((oy + 1.0) * 511.5 + 0.5).clamp(0.0, 1023.0) as u32;
+    (orig_word & 0xFFF0_0000) | (qu & 0x3FF) | ((qv & 0x3FF) << 10)
+}
+
+/// Encodes a unit normal `[nx, ny, nz]` into the low 30 bits of a RAGE9 `fmt4 == 24` signed
+/// 10_10_10_2 normal, preserving bits `30..32` from `orig_word`.
+#[inline]
+fn patch_10_10_10_normal_preserve_w(orig_word: u32, n: [f32; 3]) -> u32 {
+    let q = |v: f32| -> u32 {
+        let s = v.clamp(-1.0, 1.0) * 511.0;
+        let i = if s >= 0.0 { (s + 0.5) as i32 } else { (s - 0.5) as i32 };
+        (i.clamp(-511, 511) as u32) & 0x3FF
+    };
+    (orig_word & 0xC000_0000) | q(n[0]) | (q(n[1]) << 10) | (q(n[2]) << 20)
+}
+
+/// Re-encodes `ch4` normals in a cloned refitted clothing VB by rotating each moved vertex's
+/// original `ch4` normal by the local surface-normal rotation from `orig_pos` -> `refitted_pos`
+/// (preserving authored hard seams, creases, and `fmt4 == 41` UV tangent bits `20..32`).
+///
+/// Only touches `ch4` when `st4 == 4 && (fmt4 == 41 || fmt4 == 24)`. Returns count of updated verts.
+pub fn reencode_rage9_normals_into_vb(
+    vb_bytes: &mut [u8],
+    off4: usize,
+    st4: u8,
+    fmt4: u8,
+    orig_pos: &[[f32; 3]],
+    refitted_pos: &[[f32; 3]],
+    cloth_tris: &[[u32; 3]],
+) -> usize {
+    let vn = orig_pos.len();
+    if vn == 0
+        || refitted_pos.len() != vn
+        || cloth_tris.is_empty()
+        || st4 != 4
+        || (fmt4 != 41 && fmt4 != 24)
+        || off4 < 128
+        || off4.checked_add(vn * 4).is_none_or(|e| e > vb_bytes.len())
+    {
+        return 0;
+    }
+
+    // Weld vertices at 0.5 mm so UV-seam twins share identical before/after surface normals.
+    let mut weld_buckets: BTreeMap<[i32; 3], Vec<usize>> = BTreeMap::new();
+    let mut canon_of = vec![0usize; vn];
+    let mut canon_pos: Vec<[f32; 3]> = Vec::with_capacity(vn);
+    let weld_r2 = 0.0005 * 0.0005;
+    for i in 0..vn {
+        let p = orig_pos[i];
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            let cid = canon_pos.len();
+            canon_pos.push([0.0; 3]);
+            canon_of[i] = cid;
+            continue;
+        }
+        let bk = weld_key_half_mm(p);
+        let mut found = None;
+        's: for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(list) = weld_buckets.get(&[bk[0] + dx, bk[1] + dy, bk[2] + dz]) {
+                        for &cid in list {
+                            let d = sub3(p, canon_pos[cid]);
+                            if dot3(d, d) <= weld_r2 {
+                                found = Some(cid);
+                                break 's;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(cid) = found {
+            canon_of[i] = cid;
+        } else {
+            let cid = canon_pos.len();
+            canon_pos.push(p);
+            canon_of[i] = cid;
+            weld_buckets.entry(bk).or_default().push(cid);
+        }
+    }
+
+    let cn = canon_pos.len();
+    let mut n_before = vec![[0.0f32; 3]; cn];
+    let mut n_after = vec![[0.0f32; 3]; cn];
+    for &[ia, ib, ic] in cloth_tris {
+        let (a_i, b_i, c_i) = (ia as usize, ib as usize, ic as usize);
+        if a_i >= vn || b_i >= vn || c_i >= vn {
+            continue;
+        }
+        let (pa0, pb0, pc0) = (orig_pos[a_i], orig_pos[b_i], orig_pos[c_i]);
+        let (pa1, pb1, pc1) = (refitted_pos[a_i], refitted_pos[b_i], refitted_pos[c_i]);
+        if !pa0[0].is_finite() || !pb0[0].is_finite() || !pc0[0].is_finite() {
+            continue;
+        }
+        if !pa1[0].is_finite() || !pb1[0].is_finite() || !pc1[0].is_finite() {
+            continue;
+        }
+        let fn0 = cross3(sub3(pb0, pa0), sub3(pc0, pa0));
+        let fn1 = cross3(sub3(pb1, pa1), sub3(pc1, pa1));
+        for &k in &[a_i, b_i, c_i] {
+            let cid = canon_of[k];
+            n_before[cid][0] += fn0[0];
+            n_before[cid][1] += fn0[1];
+            n_before[cid][2] += fn0[2];
+            n_after[cid][0] += fn1[0];
+            n_after[cid][1] += fn1[1];
+            n_after[cid][2] += fn1[2];
+        }
+    }
+
+    let mut updated = 0usize;
+    for vi in 0..vn {
+        let d = sub3(refitted_pos[vi], orig_pos[vi]);
+        if dot3(d, d) <= 1e-8 {
+            continue;
+        }
+        let cid = canon_of[vi];
+        let (Some(nb), Some(na)) = (norm3(n_before[cid]), norm3(n_after[cid])) else {
+            continue;
+        };
+        if dot3(nb, na) > 0.9999 {
+            continue;
+        }
+        let at = off4 + vi * 4;
+        let orig_word = u32::from_le_bytes([
+            vb_bytes[at],
+            vb_bytes[at + 1],
+            vb_bytes[at + 2],
+            vb_bytes[at + 3],
+        ]);
+        let Some(n_orig) = crate::body_packs::decode_packed_normal_frame(orig_word, fmt4) else {
+            continue;
+        };
+        let n_rot = rotate_vec_from_to_clamped(n_orig, nb, na, 0.5);
+        let Some(n_new) = norm3(n_rot) else {
+            continue;
+        };
+        let new_word = match fmt4 {
+            41 => patch_oct_normal_preserve_tangent(orig_word, n_new),
+            24 => patch_10_10_10_normal_preserve_w(orig_word, n_new),
+            _ => continue,
+        };
+        if new_word != orig_word {
+            vb_bytes[at..at + 4].copy_from_slice(&new_word.to_le_bytes());
+            updated += 1;
+        }
+    }
+    updated
+}
+
+// ---------------------------------------------------------------------------
+// Outfit Studio "Copy Bone Weights" (`ch16` BLENDWEIGHTS0 + `ch20` BLENDINDICES0)
+// ---------------------------------------------------------------------------
+
+/// Full skin-weight transfer inner radius (`3.5 cm`): tight garments (bras, tops, leggings,
+/// skirts) within this distance of the VaM body adopt 100% barycentric VaM body skinning.
+const COPY_WEIGHTS_INNER_DIST: f32 = 0.035;
+/// Smooth fade-out outer radius (`5.5 cm`): loose hems, coats, and jackets beyond this distance
+/// keep 100% of their original Rockstar vanilla bone weights.
+const COPY_WEIGHTS_OUTER_DIST: f32 = 0.055;
+
+/// Statistics returned by [`copy_bone_weights_into_vb`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BoneWeightCopyStats {
+    pub copied_verts: usize,
+    pub blended_verts: usize,
+    pub skipped_unmapped_verts: usize,
+}
+
+/// Quantizes 4 non-negative weights (summing to ~1.0) into `[u8; 4]` summing to exact `255`.
+#[inline]
+fn quantize_weights_255(w: [f32; 4]) -> [u8; 4] {
+    let sum = (w[0] + w[1] + w[2] + w[3]).max(1e-6);
+    let mut out = [0u8; 4];
+    let mut total = 0u32;
+    let mut best_k = 0usize;
+    let mut best_v = -1.0f32;
+    for k in 0..4 {
+        let norm = (w[k] / sum).clamp(0.0, 1.0);
+        if norm > best_v {
+            best_v = norm;
+            best_k = k;
+        }
+        let q = (norm * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        out[k] = q;
+        total += q as u32;
+    }
+    if total > 255 {
+        let diff = (total - 255) as u8;
+        out[best_k] = out[best_k].saturating_sub(diff);
+    } else if total < 255 {
+        let diff = (255 - total) as u8;
+        out[best_k] = out[best_k].saturating_add(diff);
+    }
+    out
+}
+
+/// Outfit Studio "Copy Bone Weights" onto a cloned refitted clothing VB (`ch16` `BLENDWEIGHTS0`
+/// + `ch20` `BLENDINDICES0`, plus optional `ch17` `BLENDWEIGHTS1` attenuation):
+///
+/// - For each garment vertex within `3.5 cm` of the VaM body (smoothly blended out to `5.5 cm`),
+///   samples barycentric VaM skin weights from the closest VaM body triangle and maps ONLY bones
+///   already present in `garment_palette` (`m_BoneIds`).
+/// - Requires `>= 50%` of the VaM weight to map into `garment_palette` before modifying a vertex;
+///   otherwise leaves the vertex's vanilla weights untouched.
+/// - Re-normalizes top-4 weights to sum to exact `255` and welds across `0.5 mm` UV seams so
+///   seam twins deform identically during skeletal animation!
+/// - Never touches vertices below `ankle_z + 3 cm` (shoes/heels stay 100% rigid).
+#[allow(clippy::too_many_arguments)]
+pub fn copy_bone_weights_into_vb(
+    vb_bytes: &mut [u8],
+    off16: usize,
+    st16: u8,
+    fmt16: u8,
+    off20: usize,
+    st20: u8,
+    off17: usize,
+    st17: u8,
+    garment_palette: &[u32],
+    refitted_pos: &[[f32; 3]],
+    refitted_nrm: &[[f32; 3]],
+    vam_body: &BodySurfaceGrid,
+    ankle_z: Option<f32>,
+) -> BoneWeightCopyStats {
+    let vn = refitted_pos.len();
+    if vn == 0
+        || garment_palette.is_empty()
+        || !vam_body.has_skinning()
+        || st16 != 4
+        || fmt16 != 28
+        || (st20 != 4 && st20 != 16)
+        || off16 < 128
+        || off20 < 128
+        || off16.checked_add(vn * 4).is_none_or(|e| e > vb_bytes.len())
+        || off20
+            .checked_add(vn * st20 as usize)
+            .is_none_or(|e| e > vb_bytes.len())
+    {
+        return BoneWeightCopyStats::default();
+    }
+    let has_ch17 = st17 == 4
+        && off17 >= 128
+        && off17.checked_add(vn * 4).is_some_and(|e| e <= vb_bytes.len());
+    let ankle_guard_z = ankle_z.map(|az| az + 0.030);
+
+    // Map bone_id hash -> palette index in O(log P) via BTreeMap.
+    let mut pal_lookup: BTreeMap<u32, u16> = BTreeMap::new();
+    for (pi, &bid) in garment_palette.iter().enumerate() {
+        if pi <= u16::MAX as usize && (st20 == 16 || pi <= u8::MAX as usize) {
+            pal_lookup.entry(bid).or_insert(pi as u16);
+        }
+    }
+    if pal_lookup.is_empty() {
+        return BoneWeightCopyStats::default();
+    }
+
+    // Weld garment vertices at 0.5 mm so UV-seam twins receive bit-identical bone weights.
+    let mut weld_buckets: BTreeMap<[i32; 3], Vec<usize>> = BTreeMap::new();
+    let mut canon_of = vec![0usize; vn];
+    let mut canon_pos: Vec<[f32; 3]> = Vec::with_capacity(vn);
+    let mut canon_nrm_sum: Vec<[f32; 3]> = Vec::with_capacity(vn);
+    let weld_r2 = 0.0005 * 0.0005;
+    for i in 0..vn {
+        let p = refitted_pos[i];
+        let n = refitted_nrm.get(i).copied().unwrap_or([0.0; 3]);
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            let cid = canon_pos.len();
+            canon_pos.push([0.0; 3]);
+            canon_nrm_sum.push([0.0; 3]);
+            canon_of[i] = cid;
+            continue;
+        }
+        let bk = weld_key_half_mm(p);
+        let mut found = None;
+        's: for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(list) = weld_buckets.get(&[bk[0] + dx, bk[1] + dy, bk[2] + dz]) {
+                        for &cid in list {
+                            let d = sub3(p, canon_pos[cid]);
+                            if dot3(d, d) <= weld_r2 {
+                                found = Some(cid);
+                                break 's;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(cid) = found {
+            canon_of[i] = cid;
+            canon_nrm_sum[cid][0] += n[0];
+            canon_nrm_sum[cid][1] += n[1];
+            canon_nrm_sum[cid][2] += n[2];
+        } else {
+            let cid = canon_pos.len();
+            canon_pos.push(p);
+            canon_nrm_sum.push(n);
+            canon_of[i] = cid;
+            weld_buckets.entry(bk).or_default().push(cid);
+        }
+    }
+
+    let cn = canon_pos.len();
+    // Per-canonical query result: `Some((alpha, [(pal_idx, norm_w); 4], count))`.
+    let mut canon_res: Vec<Option<(f32, [(u16, f32); 4], usize)>> = vec![None; cn];
+    let mut skipped_unmapped_verts = 0usize;
+    for c in 0..cn {
+        let p = canon_pos[c];
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            continue;
+        }
+        if let Some(az) = ankle_guard_z {
+            if p[2] < az {
+                continue;
+            }
+        }
+        let n = norm3(canon_nrm_sum[c]).unwrap_or([0.0; 3]);
+        let Some((dist, raw_bw, raw_len)) =
+            vam_body.query_bary_skin_weights(p, n, COPY_WEIGHTS_OUTER_DIST)
+        else {
+            continue;
+        };
+        let alpha = 1.0 - smoothstep(COPY_WEIGHTS_INNER_DIST, COPY_WEIGHTS_OUTER_DIST, dist);
+        if alpha <= 0.01 {
+            continue;
+        }
+        let mut total_w = 0.0f32;
+        let mut mapped_w = 0.0f32;
+        let mut mapped = [(0u16, 0.0f32); 8];
+        let mut mlen = 0usize;
+        for &(bid, w) in &raw_bw[..raw_len] {
+            total_w += w;
+            if let Some(&pidx) = pal_lookup.get(&bid) {
+                mapped_w += w;
+                if let Some(slot) = mapped[..mlen].iter_mut().find(|e| e.0 == pidx) {
+                    slot.1 += w;
+                } else if mlen < mapped.len() {
+                    mapped[mlen] = (pidx, w);
+                    mlen += 1;
+                }
+            }
+        }
+        if total_w <= 1e-5 || mapped_w < total_w * 0.50 || mlen == 0 {
+            skipped_unmapped_verts += 1;
+            continue;
+        }
+        mapped[..mlen].sort_by(|a, b| b.1.total_cmp(&a.1));
+        let keep = mlen.min(4);
+        let top_sum: f32 = mapped[..keep].iter().map(|e| e.1).sum::<f32>().max(1e-6);
+        let mut top4 = [(0u16, 0.0f32); 4];
+        for k in 0..keep {
+            top4[k] = (mapped[k].0, mapped[k].1 / top_sum);
+        }
+        canon_res[c] = Some((alpha, top4, keep));
+    }
+
+    let mut copied_verts = 0usize;
+    let mut blended_verts = 0usize;
+    for vi in 0..vn {
+        let Some((alpha, vam_top4, vam_len)) = canon_res[canon_of[vi]] else {
+            continue;
+        };
+        let w_at = off16 + vi * 4;
+        let i_at = off20 + vi * st20 as usize;
+
+        let mut merged = [(0u16, 0.0f32); 8];
+        let mut mlen = 0usize;
+        for &(pidx, w) in &vam_top4[..vam_len] {
+            let sw = w * alpha;
+            if sw > 1e-5 {
+                merged[mlen] = (pidx, sw);
+                mlen += 1;
+            }
+        }
+
+        if alpha < 0.999 {
+            let van_scale = 1.0 - alpha;
+            for k in 0..4 {
+                let raw_w = vb_bytes[w_at + k] as f32 * (1.0 / 255.0) * van_scale;
+                if raw_w <= 1e-5 {
+                    continue;
+                }
+                let pidx = if st20 == 4 {
+                    vb_bytes[i_at + k] as u16
+                } else {
+                    let b = &vb_bytes[i_at + k * 4..i_at + k * 4 + 4];
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]]).min(u16::MAX as u32) as u16
+                };
+                if let Some(slot) = merged[..mlen].iter_mut().find(|e| e.0 == pidx) {
+                    slot.1 += raw_w;
+                } else if mlen < merged.len() {
+                    merged[mlen] = (pidx, raw_w);
+                    mlen += 1;
+                }
+            }
+        }
+
+        if mlen == 0 {
+            continue;
+        }
+        merged[..mlen].sort_by(|a, b| b.1.total_cmp(&a.1));
+        let keep = mlen.min(4);
+        let dom = merged[0].0;
+        let mut out_w = [0.0f32; 4];
+        let mut out_i = [dom; 4];
+        for k in 0..keep {
+            out_i[k] = merged[k].0;
+            out_w[k] = merged[k].1;
+        }
+        let qw = quantize_weights_255(out_w);
+        vb_bytes[w_at..w_at + 4].copy_from_slice(&qw);
+        if st20 == 4 {
+            for k in 0..4 {
+                vb_bytes[i_at + k] = out_i[k].min(255) as u8;
+            }
+        } else {
+            for k in 0..4 {
+                let idx_u32 = out_i[k] as u32;
+                vb_bytes[i_at + k * 4..i_at + k * 4 + 4].copy_from_slice(&idx_u32.to_le_bytes());
+            }
+        }
+        if has_ch17 {
+            let w1_at = off17 + vi * 4;
+            let keep_w1 = (1.0 - alpha).clamp(0.0, 1.0);
+            for k in 0..4 {
+                let scaled = (vb_bytes[w1_at + k] as f32 * keep_w1 + 0.5).clamp(0.0, 255.0) as u8;
+                vb_bytes[w1_at + k] = scaled;
+            }
+        }
+        if alpha >= 0.999 {
+            copied_verts += 1;
+        } else {
+            blended_verts += 1;
+        }
+    }
+
+    BoneWeightCopyStats {
+        copied_verts,
+        blended_verts,
+        skipped_unmapped_verts,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1431,7 +2097,6 @@ pub fn compute_deep_interior_cull_mask(
         },
     )
 }
-
 /// GTA V-style deep-interior body triangle culling: drops any VaM body triangle whose 3 vertices
 /// are ALL strictly deep (`>= 3.0 cm` from any open garment rim) inside a refitted opaque garment.
 ///
@@ -1758,5 +2423,190 @@ mod tests {
         let grid = ClothingSurfaceGrid::build_with_tris(cloth, &tris);
         // Only the 6 outer perimeter edges should be rims (0 false rims on the internal x=0 seam)!
         assert_eq!(grid.open_rim_count(), 6);
+    }
+
+    #[test]
+    fn outfit_studio_tbn_conform_rotates_offset_on_curved_bust() {
+        // Vanilla flat front chest panel at y = -0.10, normal = (0, -1, 0).
+        let van_pos = [
+            [-0.12, -0.10, 0.10],
+            [0.12, -0.10, 0.10],
+            [0.12, -0.10, 0.30],
+            [-0.12, -0.10, 0.30],
+        ];
+        let van_nrm = [[0.0, -1.0, 0.0]; 4];
+        let van_tris = [[0, 1, 2], [0, 2, 3]];
+        let van_grid = BodySurfaceGrid::build(&van_pos, &van_nrm, &van_tris);
+
+        // VaM curved upper-bust slope tilted ~30 deg upward: normal ≈ (0, -0.866, +0.5).
+        // At z = 0.20, y = -0.13 (30 mm fuller forward, sloping back as z rises).
+        let vam_pos = [
+            [-0.12, -0.1589, 0.15],
+            [0.12, -0.1589, 0.15],
+            [0.12, -0.1011, 0.25],
+            [-0.12, -0.1011, 0.25],
+        ];
+        let vam_nrm = [[0.0, -0.866, 0.5]; 4];
+        let vam_tris = [[0, 1, 2], [0, 2, 3]];
+        let vam_grid = BodySurfaceGrid::build(&vam_pos, &vam_nrm, &vam_tris);
+
+        // Tight top vertex 20 mm in front of vanilla chest at z = 0.20, y = -0.12.
+        // In the rotated `(T', B', N')` frame, its 20 mm normal offset rotates upward (+Z)
+        // along the tilted VaM normal instead of staying purely horizontal along -Y!
+        let cloth_pos = [[0.0, -0.12, 0.20]];
+        let cloth_nrm = [[0.0, -1.0, 0.0]];
+        let (refitted, stats) =
+            refit_clothing_geometry(&cloth_pos, &cloth_nrm, &[], &van_grid, &vam_grid, Some(-0.88));
+        assert_eq!(stats.moved_verts, 1);
+        assert!(
+            refitted[0][2] > 0.205,
+            "TBN conform must rotate normal offset upward along curved bust slope, got z={}",
+            refitted[0][2]
+        );
+        assert!(
+            refitted[0][1] < -0.135,
+            "TBN conform must expand garment outward past fuller bust, got y={}",
+            refitted[0][1]
+        );
+    }
+
+    #[test]
+    fn reencode_ch4_normals_updates_normal_and_preserves_tangent_bits() {
+        // Two triangles whose normal tilts from (0, -1, 0) toward (0, -0.707, 0.707).
+        let orig_pos = [
+            [-0.10, -0.10, 0.00],
+            [0.10, -0.10, 0.00],
+            [0.00, -0.10, 0.10],
+        ];
+        let refitted_pos = [
+            [-0.10, -0.10, 0.00],
+            [0.10, -0.10, 0.00],
+            [0.00, -0.18, 0.08], // top vertex pushed outward along -Y -> tilts face normal upward (+Z)
+        ];
+        let tris = [[0, 1, 2]];
+
+        // Test fmt4 == 41 (octahedral normal in bits 0..20, UV tangent angle in bits 20..32).
+        let tangent_bits: u32 = 0xABC0_0000;
+        let orig_w41 = patch_oct_normal_preserve_tangent(tangent_bits, [0.0, -1.0, 0.0]);
+        let mut vb41 = vec![0u8; 128 + 3 * 4];
+        for i in 0..3 {
+            vb41[128 + i * 4..128 + i * 4 + 4].copy_from_slice(&orig_w41.to_le_bytes());
+        }
+        let upd41 =
+            reencode_rage9_normals_into_vb(&mut vb41, 128, 4, 41, &orig_pos, &refitted_pos, &tris);
+        assert_eq!(upd41, 1, "only moved vertex 2 should update its ch4 normal");
+        let new_w41 = u32::from_le_bytes(vb41[128 + 8..128 + 12].try_into().unwrap());
+        assert_eq!(
+            new_w41 & 0xFFF0_0000,
+            tangent_bits,
+            "UV tangent bits 20..32 must be preserved byte-exact"
+        );
+        let dec41 = crate::body_packs::decode_packed_normal_frame(new_w41, 41).unwrap();
+        assert!(dec41[2] < -0.5, "overhanging top-forward slope normal must tilt downward (-Z), got {dec41:?}");
+
+        // Test fmt4 == 24 (signed 10_10_10_2 normal in bits 0..30, w bits 30..32 preserved).
+        let w_bits: u32 = 0xC000_0000;
+        let orig_w24 = patch_10_10_10_normal_preserve_w(w_bits, [0.0, -1.0, 0.0]);
+        let mut vb24 = vec![0u8; 128 + 3 * 4];
+        for i in 0..3 {
+            vb24[128 + i * 4..128 + i * 4 + 4].copy_from_slice(&orig_w24.to_le_bytes());
+        }
+        let upd24 =
+            reencode_rage9_normals_into_vb(&mut vb24, 128, 4, 24, &orig_pos, &refitted_pos, &tris);
+        assert_eq!(upd24, 1);
+        let new_w24 = u32::from_le_bytes(vb24[128 + 8..128 + 12].try_into().unwrap());
+        assert_eq!(new_w24 & 0xC000_0000, w_bits);
+        let dec24 = crate::body_packs::decode_packed_normal_frame(new_w24, 24).unwrap();
+        assert!(dec24[2] < -0.5, "fmt24 overhanging normal must tilt downward (-Z), got {dec24:?}");
+    }
+
+    #[test]
+    fn outfit_studio_copy_bone_weights_transfers_close_blends_mid_and_preserves_loose_and_seams() {
+        const BONE_SPINE2: u32 = 0x1111_0001;
+        const BONE_SPINE3: u32 = 0x1111_0002;
+        const BONE_BREAST_L: u32 = 0x1111_0003;
+        const BONE_PELVIS: u32 = 0x1111_0004;
+
+        // VaM chest triangle at y = -0.10 weighted 50% SPINE3 + 50% BREAST_L.
+        let vam_pos = [
+            [-0.10, -0.10, 0.10],
+            [0.10, -0.10, 0.10],
+            [0.00, -0.10, 0.30],
+        ];
+        let vam_nrm = [[0.0, -1.0, 0.0]; 3];
+        let vam_idx = [0u32, 1, 2];
+        let vam_bones = vec![[BONE_SPINE3, BONE_BREAST_L, 0, 0]; 3];
+        let vam_weights = vec![[0.6, 0.4, 0.0, 0.0]; 3];
+        let vam_grid = BodySurfaceGrid::build_from_flat_indices_with_skinning(
+            &vam_pos,
+            &vam_nrm,
+            &vam_idx,
+            vam_bones,
+            vam_weights,
+        );
+
+        // Garment palette has SPINE2 (0), SPINE3 (1), BREAST_L (2), PELVIS (3).
+        let garment_pal = [BONE_SPINE2, BONE_SPINE3, BONE_BREAST_L, BONE_PELVIS];
+
+        // 4 garment vertices:
+        // v0: tight bust vert 1.0 cm from VaM chest -> 100% VaM weights (SPINE3=153, BREAST_L=102)
+        // v1: UV-seam twin of v0 -> bit-identical to v0!
+        // v2: mid-distance vert 4.5 cm from VaM chest -> 50/50 blend with vanilla SPINE2!
+        // v3: loose jacket hem 8.0 cm from VaM chest -> 100% untouched vanilla SPINE2 (255)!
+        let cloth_pos = [
+            [0.0, -0.110, 0.18],
+            [0.0, -0.110, 0.18],
+            [0.0, -0.145, 0.18],
+            [0.0, -0.180, 0.18],
+        ];
+        let cloth_nrm = [[0.0, -1.0, 0.0]; 4];
+        let off16 = 128usize;
+        let off20 = 128 + 16;
+        let mut vb = vec![0u8; 128 + 32];
+        for i in 0..4 {
+            // Vanilla weights: 100% palette[0] (SPINE2)
+            vb[off16 + i * 4..off16 + i * 4 + 4].copy_from_slice(&[255, 0, 0, 0]);
+            vb[off20 + i * 4..off20 + i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
+        }
+
+        let stats = copy_bone_weights_into_vb(
+            &mut vb,
+            off16,
+            4,
+            28,
+            off20,
+            4,
+            0,
+            0,
+            &garment_pal,
+            &cloth_pos,
+            &cloth_nrm,
+            &vam_grid,
+            Some(-0.88),
+        );
+        assert_eq!(stats.copied_verts, 2, "v0 and UV-seam twin v1 should be 100% copied");
+        assert_eq!(stats.blended_verts, 1, "v2 at 4.5 cm should be smoothly blended");
+
+        // v0: weights sum to exact 255, mapped to palette[1] (SPINE3) and palette[2] (BREAST_L)
+        let w0 = &vb[off16..off16 + 4];
+        let i0 = &vb[off20..off20 + 4];
+        assert_eq!(w0.iter().map(|&b| b as u32).sum::<u32>(), 255);
+        assert_eq!(i0[0], 1);
+        assert_eq!(i0[1], 2);
+        assert!(w0[0] >= 150 && w0[1] >= 100, "got w0={w0:?}");
+
+        // UV-seam twin v1 is bit-identical to v0!
+        assert_eq!(&vb[off16 + 4..off16 + 8], w0);
+        assert_eq!(&vb[off20 + 4..off20 + 8], i0);
+
+        // v2 (4.5 cm): blended, sums to 255, retains vanilla SPINE2 (0) AND gains SPINE3 (1)
+        let w2 = &vb[off16 + 8..off16 + 12];
+        let i2 = &vb[off20 + 8..off20 + 12];
+        assert_eq!(w2.iter().map(|&b| b as u32).sum::<u32>(), 255);
+        assert!(i2.contains(&0) && i2.contains(&1), "v2 should blend vanilla + VaM: i2={i2:?} w2={w2:?}");
+
+        // v3 (8.0 cm): 100% untouched vanilla SPINE2
+        assert_eq!(&vb[off16 + 12..off16 + 16], &[255, 0, 0, 0]);
+        assert_eq!(&vb[off20 + 12..off20 + 16], &[0, 0, 0, 0]);
     }
 }

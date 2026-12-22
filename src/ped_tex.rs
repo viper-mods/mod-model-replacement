@@ -484,22 +484,28 @@ pub static SG_HITS: AtomicUsize = AtomicUsize::new(0);
 /// Diagnostic counter for cloned-drawable substitutions in `get_comp_hook` (capped at 64 to avoid
 /// render-thread atomic contention).
 pub static DRW_CLONE_HITS: AtomicUsize = AtomicUsize::new(0);
+/// Diagnostic counter for refitted `ClonedClothingDrawable` substitutions in `get_comp_hook`
+/// (capped at 64 so logs prove clothing clones actually render on screen).
+pub static CLOTHING_CLONE_HITS: AtomicUsize = AtomicUsize::new(0);
 
 /// Lock-free double-buffered avatar-swap / body-pack LOD-0 pin, borrowed-SG & cloned-drawable
-/// table in `sub_1402A8970`: `[drw_hd, expected_orig_sg_hd, target_sg_or_zero, cloned_drw_or_zero]`.
+/// table in `sub_1402A8970`:
+/// `[drw_hd, expected_orig_sg_hd, target_sg_or_zero, cloned_drw_or_zero, expected_entry_or_zero]`.
 ///
-/// Keying by BOTH `drw_hd` (`*(entry + 0x30)`) AND `expected_orig_sg_hd` (`*(entry + 0x38)`) gives
-/// 100% Frame-0 rebuild safety, and double-buffering (`PACK_SG_ACTIVE`) guarantees the render
-/// thread never observes a partially updated or cleared table mid-frame!
+/// Keying by `(drw_hd, expected_orig_sg_hd)` when `expected_orig_sg_hd != 0`, OR by
+/// `(drw_hd, expected_entry)` when `expected_orig_sg_hd == 0` (non-skin clothing components whose
+/// `COMP_SG_HD` at `entry + 0x38` is NULL because they draw with `drw->m_ShaderGroup` directly!)
+/// gives 100% per-ped isolation AND Frame-0 rebuild safety, while double-buffering
+/// (`PACK_SG_ACTIVE`) guarantees the render thread never observes a partially updated table!
 struct PackSgBank {
     count: AtomicUsize,
-    slots: [[AtomicUsize; 4]; PACK_SLOTS],
+    slots: [[AtomicUsize; 5]; PACK_SLOTS],
 }
 impl PackSgBank {
     const fn new() -> Self {
         Self {
             count: AtomicUsize::new(0),
-            slots: [const { [const { AtomicUsize::new(0) }; 4] }; PACK_SLOTS],
+            slots: [const { [const { AtomicUsize::new(0) }; 5] }; PACK_SLOTS],
         }
     }
 }
@@ -551,6 +557,33 @@ fn mat_block_textures(dh: usize, comp: u32) -> Option<(usize, [usize; 3])> {
 /// three texture references (`+0x30/+0x38/+0x40`) for the call (0.4.3-beta.3: the two that
 /// stayed, the parachute on the arm and the bird on the belly, are on the lender's body piece).
 pub static STRIP_TATTOOS: AtomicBool = AtomicBool::new(true);
+
+#[cfg(test)]
+#[inline]
+pub fn match_pack_comp_override_entry(
+    entry: usize,
+    hd_drw: usize,
+    hd_sg: usize,
+    entries: &[(usize, usize, usize, usize, usize)],
+) -> Option<(usize, usize)> {
+    if hd_drw == 0 || entry == 0 {
+        return None;
+    }
+    for &(drw, orig_sg, target_sg, cloned_drw, exp_entry) in entries {
+        if drw != hd_drw {
+            continue;
+        }
+        let matched = if orig_sg != 0 {
+            hd_sg == orig_sg
+        } else {
+            exp_entry != 0 && entry == exp_entry
+        };
+        if matched {
+            return Some((target_sg, cloned_drw));
+        }
+    }
+    None
+}
 
 #[cfg(test)]
 #[inline]
@@ -784,9 +817,19 @@ unsafe extern "C" fn get_comp_hook(
     if pn != 0 && entry >= 0x1_0000 {
         let hd_drw = unsafe { *((entry + COMP_ENTRY_DRW_HD) as *const usize) };
         let hd_sg = unsafe { *((entry + COMP_ENTRY_SG_HD) as *const usize) };
-        if hd_drw != 0 && hd_sg != 0 {
+        if hd_drw != 0 {
             for slot in &bank.slots[..pn] {
-                if slot[0].load(Relaxed) == hd_drw && slot[1].load(Relaxed) == hd_sg {
+                if slot[0].load(Relaxed) != hd_drw {
+                    continue;
+                }
+                let exp_sg = slot[1].load(Relaxed);
+                let exp_entry = slot[4].load(Relaxed);
+                let matched = if exp_sg != 0 {
+                    hd_sg == exp_sg
+                } else {
+                    exp_entry != 0 && entry == exp_entry
+                };
+                if matched {
                     let target_sg = slot[2].load(Relaxed);
                     let cloned_drw = slot[3].load(Relaxed);
                     let mut r = unsafe { orig(entry, 0, out_drw, out_sg, out_lod, out_flag) };
@@ -800,6 +843,9 @@ unsafe extern "C" fn get_comp_hook(
                         }
                         if DRW_CLONE_HITS.load(Relaxed) < 64 {
                             DRW_CLONE_HITS.fetch_add(1, Relaxed);
+                        }
+                        if exp_entry != 0 && CLOTHING_CLONE_HITS.load(Relaxed) < 64 {
+                            CLOTHING_CLONE_HITS.fetch_add(1, Relaxed);
                         }
                     } else {
                         set_thread_alt_suppress(current_tid(), false);
@@ -1452,17 +1498,38 @@ pub fn set_pack_sg_map(entries: &[(usize, usize, usize)]) {
         bank.slots[i][1].store(orig_sg, Relaxed);
         bank.slots[i][2].store(target_sg, Relaxed);
         bank.slots[i][3].store(0, Relaxed);
+        bank.slots[i][4].store(0, Relaxed);
     }
     bank.count.store(n, Ordering::Release);
     PACK_SG_ACTIVE.store(next, Ordering::Release);
 }
 
 /// Like [`set_pack_sg_map`], additionally substituting `*out_drw = cloned_drw` when
-/// `cloned_drw != 0` so a per-ped cloned `rmcDrawable` draws strictly for the target ped without
-/// ever mutating the shared streamed drawable used by nearby NPCs! Published atomically via
+/// `cloned_drw != 0` and supporting per-ped `expected_entry` matching when `orig_sg == 0`
+/// (e.g. non-skin clothing components whose `COMP_SG_HD` is NULL). Published atomically via
 /// `PACK_SG_ACTIVE` so the render thread never sees a partially written table.
+pub fn set_pack_sg_drw_entry_map(entries: &[(usize, usize, usize, usize, usize)]) {
+    DRW_CLONE_HITS.store(0, Relaxed);
+    CLOTHING_CLONE_HITS.store(0, Relaxed);
+    let next = (PACK_SG_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
+    let bank = &PACK_SG_BANKS[next];
+    let n = entries.len().min(PACK_SLOTS);
+    for (i, &(drw, orig_sg, target_sg, cloned_drw, exp_entry)) in entries.iter().take(n).enumerate() {
+        bank.slots[i][0].store(drw, Relaxed);
+        bank.slots[i][1].store(orig_sg, Relaxed);
+        bank.slots[i][2].store(target_sg, Relaxed);
+        bank.slots[i][3].store(cloned_drw, Relaxed);
+        bank.slots[i][4].store(exp_entry, Relaxed);
+    }
+    bank.count.store(n, Ordering::Release);
+    PACK_SG_ACTIVE.store(next, Ordering::Release);
+}
+
+/// Backwards-compatible wrapper over [`set_pack_sg_drw_entry_map`] with `exp_entry = 0`.
+#[allow(dead_code)]
 pub fn set_pack_sg_and_drw_map(entries: &[(usize, usize, usize, usize)]) {
     DRW_CLONE_HITS.store(0, Relaxed);
+    CLOTHING_CLONE_HITS.store(0, Relaxed);
     let next = (PACK_SG_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
     let bank = &PACK_SG_BANKS[next];
     let n = entries.len().min(PACK_SLOTS);
@@ -1471,6 +1538,7 @@ pub fn set_pack_sg_and_drw_map(entries: &[(usize, usize, usize, usize)]) {
         bank.slots[i][1].store(orig_sg, Relaxed);
         bank.slots[i][2].store(target_sg, Relaxed);
         bank.slots[i][3].store(cloned_drw, Relaxed);
+        bank.slots[i][4].store(0, Relaxed);
     }
     bank.count.store(n, Ordering::Release);
     PACK_SG_ACTIVE.store(next, Ordering::Release);
@@ -1673,5 +1741,32 @@ mod tests {
         assert!(is_thread_alt_suppressed(tid_b));
         clear_all_thread_alt_suppress();
         assert!(!is_thread_alt_suppressed(tid_b));
+    }
+
+    #[test]
+    fn match_pack_comp_override_entry_handles_null_sg_clothing_and_isolates_npcs() {
+        let shared_shirt_drw = 0x1D_2246_EFA0;
+        let lucia_entry = 0x27_DBD1_A400;
+        let npc_entry = 0x27_DBE9_0000;
+        let cloned_shirt = 0x16_46F0_4A52;
+        let entries = [
+            // Non-skin clothing with NULL COMP_SG_HD (`orig_sg == 0`), keyed by exact `entry`.
+            (shared_shirt_drw, 0, 0, cloned_shirt, lucia_entry),
+        ];
+        // Lucia's clothing component with NULL `hd_sg` matches!
+        assert_eq!(
+            match_pack_comp_override_entry(lucia_entry, shared_shirt_drw, 0, &entries),
+            Some((0, cloned_shirt))
+        );
+        // Nearby NPC wearing the exact same shirt drawable has a different `entry` -> None!
+        assert_eq!(
+            match_pack_comp_override_entry(npc_entry, shared_shirt_drw, 0, &entries),
+            None
+        );
+        // After outfit rebuild, Lucia gets a new `CPedRenderData` entry -> disarms on Frame 0!
+        assert_eq!(
+            match_pack_comp_override_entry(lucia_entry + 0x1000, shared_shirt_drw, 0, &entries),
+            None
+        );
     }
 }
