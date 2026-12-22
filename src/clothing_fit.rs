@@ -685,10 +685,11 @@ impl BodySurfaceGrid {
 // Per-Ped Garment Refit (BodySlide / Cyberpunk Smooth Delta-Field Transfer)
 // ---------------------------------------------------------------------------
 
-/// Minimum fabric clearance (`5.0 mm`) enforced between refitted garment and untouched VaM body.
-const MIN_FABRIC_CLEARANCE: f32 = 0.005;
-/// Maximum outward garment inflation (`8.5 cm`).
-const MAX_REFIT_OUT: f32 = 0.085;
+/// Minimum fabric clearance (`11.0 mm`) enforced between refitted garment and untouched VaM body
+/// in bind pose so coarse garment triangle chords and posed skeletal skinning never poke through.
+const MIN_FABRIC_CLEARANCE: f32 = 0.011;
+/// Maximum outward garment inflation (`10.5 cm`).
+const MAX_REFIT_OUT: f32 = 0.105;
 /// Maximum inward garment conformance (`4.5 cm`, e.g. pulling loose ERIS waistband onto slim waist).
 const MAX_REFIT_IN: f32 = 0.045;
 
@@ -819,11 +820,11 @@ pub fn refit_clothing_geometry(
             }
         }
 
-        // Direct VaM anti-penetration floor: guarantees garment stays >= 5 mm outside VaM body
-        // even where Rockstar omitted vanilla skin under a closed top!
+        // Direct VaM anti-penetration floor: guarantees garment stays >= 11 mm outside VaM body
+        // even where Rockstar omitted vanilla skin under a closed top or pants!
         let p_cand = add3(p, d);
         if let Some((_q, n_vam, signed_d)) =
-            vam_body.query_penetration(p_cand, n, 0.022, MIN_FABRIC_CLEARANCE)
+            vam_body.query_penetration(p_cand, n, 0.035, MIN_FABRIC_CLEARANCE)
         {
             let push = (MIN_FABRIC_CLEARANCE - signed_d).clamp(0.0, MAX_REFIT_OUT);
             d = add3(d, [n_vam[0] * push, n_vam[1] * push, n_vam[2] * push]);
@@ -911,7 +912,7 @@ pub fn refit_clothing_geometry(
         }
         let p_cand = add3(canon_pos[c], cur[c]);
         if let Some((_q, n_vam, signed_d)) =
-            vam_body.query_penetration(p_cand, canon_nrm[c], 0.018, MIN_FABRIC_CLEARANCE)
+            vam_body.query_penetration(p_cand, canon_nrm[c], 0.030, MIN_FABRIC_CLEARANCE)
         {
             let push = (MIN_FABRIC_CLEARANCE - signed_d).clamp(0.0, MAX_REFIT_OUT);
             if push > 1e-4 {
@@ -1105,21 +1106,49 @@ impl ClothingSurfaceGrid {
         let mut open_rim_cells: BTreeMap<[i32; 3], Vec<u32>> = BTreeMap::new();
 
         if !raw_tris.is_empty() && !samples.is_empty() {
-            // Weld garment vertices at 0.5 mm so internal garment UV seams are NOT misclassified
-            // as open boundary edges.
-            let mut weld_map: BTreeMap<[i32; 3], u32> = BTreeMap::new();
+            // Weld garment vertices across a 3x3x3 neighborhood (1.0 mm radius) so internal UV
+            // seams and meshlet boundaries crossing a 0.5 mm grid cell boundary are NEVER
+            // misclassified as open rim edges!
+            let mut weld_buckets: BTreeMap<[i32; 3], Vec<u32>> = BTreeMap::new();
+            let mut weld_pos: Vec<[f32; 3]> = Vec::with_capacity(samples.len());
             let mut sample_weld: Vec<u32> = vec![0; samples.len()];
-            let mut next_w = 0u32;
+            let weld_r2 = 0.001 * 0.001;
             for (i, s) in samples.iter().enumerate() {
                 if !s.pos[0].is_finite() || !s.pos[1].is_finite() || !s.pos[2].is_finite() {
+                    let wid = weld_pos.len() as u32;
+                    weld_pos.push([0.0; 3]);
+                    sample_weld[i] = wid;
                     continue;
                 }
-                let k = weld_key_half_mm(s.pos);
-                let wid = *weld_map.entry(k).or_insert_with(|| {
-                    let id = next_w;
-                    next_w += 1;
-                    id
-                });
+                let bk = [
+                    crate::fallback_raster::floor_f32(s.pos[0] * 1000.0) as i32,
+                    crate::fallback_raster::floor_f32(s.pos[1] * 1000.0) as i32,
+                    crate::fallback_raster::floor_f32(s.pos[2] * 1000.0) as i32,
+                ];
+                let mut found: Option<u32> = None;
+                'search: for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            if let Some(list) = weld_buckets.get(&[bk[0] + dx, bk[1] + dy, bk[2] + dz]) {
+                                for &wid in list {
+                                    let d = sub3(s.pos, weld_pos[wid as usize]);
+                                    if dot3(d, d) <= weld_r2 {
+                                        found = Some(wid);
+                                        break 'search;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let wid = if let Some(w) = found {
+                    w
+                } else {
+                    let w = weld_pos.len() as u32;
+                    weld_pos.push(s.pos);
+                    weld_buckets.entry(bk).or_default().push(w);
+                    w
+                };
                 sample_weld[i] = wid;
             }
 
@@ -1179,7 +1208,7 @@ impl ClothingSurfaceGrid {
                     if u != v {
                         let key = if u < v { (u, v) } else { (v, u) };
                         let entry = edge_info.entry(key).or_insert((0, fnrm, false));
-                        if entry.0 >= 1 && dot3(entry.1, fnrm) < -0.25 {
+                        if entry.0 >= 1 && dot3(entry.1, fnrm) < -0.55 {
                             entry.2 = true;
                         }
                         entry.0 += 1;
@@ -1706,5 +1735,28 @@ mod tests {
         assert_eq!(stats.culled_tris, 1, "only deep-interior tri should be culled");
         assert_eq!(stats.kept_tris, 2, "folded-waistband rim and exposed skin must be kept");
         assert_eq!(kept, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn clothing_grid_welds_uv_seams_across_grid_cell_boundaries() {
+        // Two adjacent quads sharing an internal UV seam at x = 0.00001 vs x = -0.00001 (straddling
+        // a 0.5 mm / 1.0 mm grid boundary). Without 3x3x3 neighborhood welding, the shared seam
+        // gets split into two fake open-rim edges!
+        let cloth = vec![
+            // Left quad (-0.15 .. -0.00001)
+            ClothingSample { pos: [-0.15, 0.12, 0.00], nrm: [0.0, 1.0, 0.0] },
+            ClothingSample { pos: [-0.00001, 0.12, 0.00], nrm: [0.0, 1.0, 0.0] },
+            ClothingSample { pos: [-0.00001, 0.12, 0.20], nrm: [0.0, 1.0, 0.0] },
+            ClothingSample { pos: [-0.15, 0.12, 0.20], nrm: [0.0, 1.0, 0.0] },
+            // Right quad (+0.00001 .. +0.15)
+            ClothingSample { pos: [0.00001, 0.12, 0.00], nrm: [0.0, 1.0, 0.0] },
+            ClothingSample { pos: [0.15, 0.12, 0.00], nrm: [0.0, 1.0, 0.0] },
+            ClothingSample { pos: [0.15, 0.12, 0.20], nrm: [0.0, 1.0, 0.0] },
+            ClothingSample { pos: [0.00001, 0.12, 0.20], nrm: [0.0, 1.0, 0.0] },
+        ];
+        let tris = [[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+        let grid = ClothingSurfaceGrid::build_with_tris(cloth, &tris);
+        // Only the 6 outer perimeter edges should be rims (0 false rims on the internal x=0 seam)!
+        assert_eq!(grid.open_rim_count(), 6);
     }
 }

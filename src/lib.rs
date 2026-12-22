@@ -106,7 +106,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.84";
+pub const MOD_VERSION: &str = "0.4.3-beta.85";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -729,6 +729,16 @@ impl LaunchGate {
     fn is_ready(&self) -> bool {
         self.ready
     }
+}
+
+/// Returns `true` when `tick_native_mesh` should run on this frame.
+/// Once a custom `.glb`/`.vrm` swap is already active on the live protagonist, keep ticking it
+/// right through cutscenes (matching GTA V / FiveM and `body_packs`) so seamless/in-world
+/// cutscenes never revert to vanilla Jason or stall on post-cutscene rebuilds. Brand-new installs
+/// still wait for `world_settled` (non-cutscene gameplay).
+#[inline]
+fn should_tick_native_mesh(world_settled: bool, has_live_ped: bool, has_active_swap: bool) -> bool {
+    world_settled || (has_active_swap && has_live_ped)
 }
 
 struct FrontendState {
@@ -1930,16 +1940,6 @@ impl FrontendState {
             self.undress_room(g);
             return false;
         }
-        if g.cutscene_active() {
-            if self.avatar_swap.is_some() || self.native_swap.is_some() {
-                viper::log!(
-                    "model-replacement: pausing custom mesh for cutscene -> restoring original character drawables"
-                );
-                self.restore_native_swap(g);
-                self.native_rebuild_gate.arm_cutscene_or_outfit(viper_rt::sys::now_ms());
-            }
-            return false;
-        }
 
         let (target, glb_path, scale, z_offset) = match self.config_rules.first() {
             Some(ConfigRule::ExternalGlb { target, paths, opts })
@@ -1991,9 +1991,6 @@ impl FrontendState {
             }
             self.restore_native_swap(g);
         }
-        if self.native_rebuild_gate.tick(viper_rt::sys::now_ms()) {
-            return false;
-        }
         if let Some(ref mut swap) = self.native_swap {
             if self.native_swap_key.as_ref().is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path) {
                 swap.tick_texture(g);
@@ -2001,6 +1998,16 @@ impl FrontendState {
                 return true;
             }
             self.restore_native_swap(g);
+        }
+
+        // Defer *new* installs while a cutscene is active (e.g. opening cutscene or right after a
+        // cutscene genuinely rebuilt the ped's outfit) so allocation/upload runs once gameplay resumes.
+        if g.cutscene_active() {
+            return false;
+        }
+
+        if self.native_rebuild_gate.tick(viper_rt::sys::now_ms()) {
+            return false;
         }
 
         if self.native_swap_failed_ped == Some(ped_ptr) {
@@ -2881,18 +2888,6 @@ pub fn register(m: &mut Mod) {
                 Err(_) => (false, false),
             };
             let cutscene = g.cutscene_active();
-            if cutscene && (s.avatar_swap.is_some() || s.native_swap.is_some()) {
-                // Cutscenes spawn separate cutscene actors that share streamed grmDrawables with
-                // gameplay peds (both the protagonist's cutscene outfit and other NPCs like Brian).
-                // Restore original drawables on cutscene start so no cutscene actor inherits
-                // mutated host meshes or unhidden clothes; `tick_native_mesh` re-applies cleanly
-                // once the cutscene finishes and the post-cutscene outfit settles.
-                viper::log!(
-                    "model-replacement: pausing custom mesh for cutscene -> restoring original character drawables"
-                );
-                s.restore_native_swap(g);
-                s.native_rebuild_gate.arm_cutscene_or_outfit(viper_rt::sys::now_ms());
-            }
             let world_settled = s.launch_gate.tick(
                 probed_native,
                 cutscene,
@@ -2900,7 +2895,8 @@ pub fn register(m: &mut Mod) {
                 has_components,
             );
             crate::live_ptrs::phase(10, viper_rt::sys::now_us().saturating_sub(gate_t0));
-            let native_active = if world_settled {
+            let has_active_swap = s.avatar_swap.is_some() || s.native_swap.is_some();
+            let native_active = if should_tick_native_mesh(world_settled, has_live_ped, has_active_swap) {
                 ph!(11, s.tick_native_mesh(g))
             } else {
                 false
@@ -8793,5 +8789,17 @@ mod tests {
         assert!(should_overlay_hide_for_native(true, true, true, false));
         // Overlay-only mode (prefer_native_mesh == false) -> overlay hide allowed!
         assert!(should_overlay_hide_for_native(false, false, true, false));
+    }
+
+    #[test]
+    fn should_tick_native_mesh_keeps_active_swap_through_cutscenes_but_defers_new_installs() {
+        // Active swap on a live ped stays alive right through a cutscene (world_settled=false).
+        assert!(should_tick_native_mesh(false, true, true));
+        // No live ped -> do not tick even if swap exists.
+        assert!(!should_tick_native_mesh(false, false, true));
+        // No active swap during cutscene / pre-settle -> wait for world_settled.
+        assert!(!should_tick_native_mesh(false, true, false));
+        // Settled gameplay -> tick normally to install/maintain swap.
+        assert!(should_tick_native_mesh(true, true, false));
     }
 }

@@ -4415,7 +4415,7 @@ impl ClonedHostDrawable {
 /// refitted `ch0` positions via `sga::CreateBuffer`, keeping original `vcl`, `MeshletData`,
 /// `grmShaderGroup`, `m_BoneIds`, and shared NPC drawables 100% untouched!
 struct ClonedClothingDrawable {
-    _comp_idx: usize,
+    comp_idx: usize,
     _orig_drw: usize,
     drw: alloc::boxed::Box<AlignedBuf<0x100>>,
     _lod0: alloc::boxed::Box<AlignedBuf<0x20>>,
@@ -4638,7 +4638,7 @@ impl ClonedClothingDrawable {
         }
 
         Some(Self {
-            _comp_idx: refit.comp_idx,
+            comp_idx: refit.comp_idx,
             _orig_drw: orig_drw,
             drw,
             _lod0: lod0,
@@ -8802,6 +8802,13 @@ fn install_pack_on_ped(
                     refit.has_cloth,
                 );
                 cloned_clothing_drws.push(ccd);
+            } else {
+                viper::log!(
+                    "body_packs: clothing_fit: FAILED to build ClonedClothingDrawable comp[{}] orig={:#x} ({} geom(s))",
+                    refit.comp_idx,
+                    refit.orig_drw,
+                    refit.geoms.len(),
+                );
             }
         }
     }
@@ -8925,16 +8932,14 @@ fn install_pack_on_ped(
         } else if !pack_mat_targets.is_empty() {
             ped_tex::set_pack_mat_lender(dh, rd_ptr, 0, &pack_mat_targets);
         }
-        if !cloned_drws.is_empty() {
-            let mut host_mask = 0u64;
-            for &h in &hosts_used {
-                if h < 64 {
-                    host_mask |= 1u64 << h;
-                }
-            }
+        if !cloned_drws.is_empty() || !cloned_clothing_drws.is_empty() {
+            let cloth_comps: Vec<usize> = cloned_clothing_drws.iter().map(|c| c.comp_idx).collect();
+            let (host_mask, suppress_comps) =
+                collect_cloned_alt_suppress_comps(&hosts_used, &cloth_comps);
             ped_tex::ALT_HIT_MASK.store(0, core::sync::atomic::Ordering::Relaxed);
             // Pass `&[]` for `host_drws` so we ONLY suppress this ped's per-ped `alt_list` heads
-            // (`*(entry + 0x50)`) and NEVER suppress the shared `orig_drw` on nearby NPCs!
+            // (`*(entry + 0x50)`) for BOTH body hosts AND refitted `ClonedClothingDrawable`s, and
+            // NEVER suppress the shared `orig_drw` on nearby NPCs!
             ped_tex::set_alt_suppress(host_mask, &[]);
             ped_tex::begin_alt_snapshot();
             let mut noted_alt = 0usize;
@@ -8942,7 +8947,7 @@ fn install_pack_on_ped(
                 let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
                 let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
                 if plausible(ep) {
-                    for &h in &hosts_used {
+                    for &h in &suppress_comps {
                         if h < cc {
                             if let Some(head) = try_read::<usize>(
                                 ep + h * nm::COMP_ENTRY_STRIDE + ped_tex::RENDER_ENTRY_ALT_LIST,
@@ -8957,8 +8962,9 @@ fn install_pack_on_ped(
                 }
             }
             viper::log!(
-                "body_packs:   isolated cloned drawables active for hosts={:?} (alt_lists_suppressed={noted_alt}, get_comp={}, alt_drw={})",
+                "body_packs:   isolated cloned drawables active for hosts={:?} clothing={:?} (alt_lists_suppressed={noted_alt}, get_comp={}, alt_drw={})",
                 hosts_used,
+                cloth_comps,
                 ped_tex::get_comp_hook_active(),
                 ped_tex::alt_hook_active(),
             );
@@ -10344,12 +10350,31 @@ pub fn set_tex_debug(no_overlays: Option<bool>, no_spec: Option<bool>) {
     TEX_DEBUG_GEN.fetch_add(1, Relaxed);
 }
 
-/// Zero-syscall per-frame refresh of cloned-drawable host `alt_list` heads (`*(entry + 0x50)`).
-/// Runs unthrottled every frame before the 100 ms upkeep gate so double-buffered / rotating
-/// `CPedRenderData` list heads are captured atomically into `ped_tex::ALT_LIST_BANKS` without
-/// ever flickering back to the vanilla mesh for a frame.
+/// Unions cloned body host indices and refitted `ClonedClothingDrawable` component indices into
+/// a deduplicated list + bitmask for `ped_tex::set_alt_suppress` / `note_alt_list`.
+fn collect_cloned_alt_suppress_comps(hosts: &[usize], clothing: &[usize]) -> (u64, Vec<usize>) {
+    let mut mask = 0u64;
+    let mut comps = Vec::with_capacity(hosts.len() + clothing.len());
+    for &h in hosts.iter().chain(clothing.iter()) {
+        if h < 64 {
+            mask |= 1u64 << h;
+        }
+        if !comps.contains(&h) {
+            comps.push(h);
+        }
+    }
+    (mask, comps)
+}
+
+/// Zero-syscall per-frame refresh of cloned-drawable host & refitted-clothing `alt_list` heads
+/// (`*(entry + 0x50)`). Runs unthrottled every frame before the 100 ms upkeep gate so
+/// double-buffered / rotating `CPedRenderData` list heads are captured atomically into
+/// `ped_tex::ALT_LIST_BANKS` without ever flickering back to the vanilla mesh for a frame.
 fn refresh_swap_alt_lists_fast(swap: &mut PedPackSwap, dh: usize) {
-    if !swap.used_ped_tex_hooks || swap.cloned_drws.is_empty() || !plausible(dh) {
+    if !swap.used_ped_tex_hooks
+        || (swap.cloned_drws.is_empty() && swap.cloned_clothing_drws.is_empty())
+        || !plausible(dh)
+    {
         return;
     }
     ped_tex::begin_alt_snapshot();
@@ -10358,7 +10383,12 @@ fn refresh_swap_alt_lists_fast(swap: &mut PedPackSwap, dh: usize) {
         let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize)
             .min(MAX_PED_COMPS);
         if plausible(ep) {
-            for &h in &swap.hosts {
+            for h in swap
+                .hosts
+                .iter()
+                .copied()
+                .chain(swap.cloned_clothing_drws.iter().map(|c| c.comp_idx))
+            {
                 if h < cc {
                     let head = unsafe {
                         core::ptr::read_unaligned(
@@ -13515,5 +13545,15 @@ mod tests {
         mgr.clear_all();
         assert!(!mgr.has_pending_startup());
         assert!(mgr.snapshot_persistent().is_empty());
+    }
+
+    #[test]
+    fn collect_cloned_alt_suppress_comps_unions_body_and_clothing_slots() {
+        let (mask, comps) = collect_cloned_alt_suppress_comps(&[6, 4, 5], &[10, 19, 20, 5]);
+        assert_eq!(comps, vec![6, 4, 5, 10, 19, 20]);
+        assert_eq!(
+            mask,
+            (1u64 << 6) | (1u64 << 4) | (1u64 << 5) | (1u64 << 10) | (1u64 << 19) | (1u64 << 20)
+        );
     }
 }
