@@ -4410,6 +4410,39 @@ impl ClonedHostDrawable {
     }
 }
 
+/// 16-byte-aligned RAGE9 `grmModel::m_AABBs` entry (`min: Vec4V`, `max: Vec4V`, 32 bytes).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct AlignedAabb {
+    min: [f32; 4],
+    max: [f32; 4],
+}
+
+/// Maximum `grmLod::m_Models` / `grmModel::m_Geometries` counts accepted when cloning a clothing
+/// drawable. Never silently truncate below the live header count (truncating `g_arr` while keeping
+/// the original `MODEL_GEOM_COUNT` causes RAGE9's draw loop to read past the end of `g_arr`!).
+const MAX_CLONED_CLOTHING_MODELS: usize = 64;
+const MAX_CLONED_CLOTHING_GEOMS: usize = 128;
+
+#[inline]
+fn clothing_clone_model_count(raw_count: u16) -> Option<usize> {
+    let n = raw_count as usize;
+    (1..=MAX_CLONED_CLOTHING_MODELS).contains(&n).then_some(n)
+}
+
+#[inline]
+fn clothing_clone_geom_count(raw_count: u16) -> Option<usize> {
+    let n = raw_count as usize;
+    (1..=MAX_CLONED_CLOTHING_GEOMS).contains(&n).then_some(n)
+}
+
+/// RAGE9 stores 1 AABB for single-geometry models and `1 + geom_count` AABBs (aggregate + one per
+/// geometry) for multi-geometry models.
+#[inline]
+fn clothing_clone_aabb_count(geom_count: usize) -> usize {
+    if geom_count > 1 { geom_count + 1 } else { 1 }
+}
+
 /// Isolated per-ped refitted clothing drawable clone (`!has_skin` vanilla garments):
 /// clones only `rmcDrawable -> lod0 -> grmModel(s) -> grmGeometry(s) -> grcVertexBuffer` with
 /// refitted `ch0` positions via `sga::CreateBuffer`, keeping original `vcl`, `MeshletData`,
@@ -4424,7 +4457,7 @@ struct ClonedClothingDrawable {
     _geom_arrs: Vec<alloc::boxed::Box<[usize]>>,
     _geoms: Vec<alloc::boxed::Box<AlignedBuf<0x80>>>,
     _vbs: Vec<alloc::boxed::Box<AlignedBuf<0x80>>>,
-    _aabbs: Vec<alloc::boxed::Box<AlignedBuf<0x120>>>,
+    _aabbs: Vec<alloc::boxed::Box<[AlignedAabb]>>,
     new_vb_sgas: Vec<usize>,
 }
 
@@ -4444,7 +4477,8 @@ impl ClonedClothingDrawable {
             return None;
         }
         let orig_m_arr = try_read::<usize>(orig_lod0 + nm::LOD_MODELS)?;
-        let m_cnt = (try_read::<u16>(orig_lod0 + nm::LOD_COUNT).unwrap_or(1) as usize).clamp(1, 4);
+        let raw_m_cnt = try_read::<u16>(orig_lod0 + nm::LOD_COUNT)?;
+        let m_cnt = clothing_clone_model_count(raw_m_cnt)?;
         if !plausible(orig_m_arr) || !readable(orig_m_arr, m_cnt * 8) {
             return None;
         }
@@ -4454,7 +4488,7 @@ impl ClonedClothingDrawable {
         let mut cloned_geom_arrs: Vec<alloc::boxed::Box<[usize]>> = Vec::new();
         let mut cloned_geoms: Vec<alloc::boxed::Box<AlignedBuf<0x80>>> = Vec::new();
         let mut cloned_vbs: Vec<alloc::boxed::Box<AlignedBuf<0x80>>> = Vec::new();
-        let mut cloned_aabbs: Vec<alloc::boxed::Box<AlignedBuf<0x120>>> = Vec::new();
+        let mut cloned_aabbs: Vec<alloc::boxed::Box<[AlignedAabb]>> = Vec::new();
         let mut new_vb_sgas: Vec<usize> = Vec::new();
 
         let mut drw_lo = [f32::MAX; 3];
@@ -4477,8 +4511,11 @@ impl ClonedClothingDrawable {
                 continue;
             };
             let orig_geoms = try_read::<usize>(orig_mdl + nm::MODEL_GEOMS).unwrap_or(0);
-            let gcnt = (md.geom_count as usize).min(8);
-            if gcnt == 0 || !plausible(orig_geoms) || !readable(orig_geoms, gcnt * 8) {
+            let Some(gcnt) = clothing_clone_geom_count(md.geom_count) else {
+                model_ptrs.push(orig_mdl);
+                continue;
+            };
+            if !plausible(orig_geoms) || !readable(orig_geoms, gcnt * 8) {
                 model_ptrs.push(orig_mdl);
                 continue;
             }
@@ -4555,41 +4592,31 @@ impl ClonedClothingDrawable {
 
             let g_arr = g_ptrs.into_boxed_slice();
             let g_arr_ptr = g_arr.as_ptr() as usize;
+            let g_arr_len = g_arr.len() as u16;
             cloned_geom_arrs.push(g_arr);
 
             let mut model = AlignedBuf::<0x48>::zeroed();
             unsafe {
                 core::ptr::copy_nonoverlapping(orig_mdl as *const u8, model.0.as_mut_ptr(), 0x48);
                 model.write_val(nm::MODEL_GEOMS, g_arr_ptr);
+                model.write_val(nm::MODEL_GEOM_COUNT, g_arr_len);
             }
-            // Clone & expand MODEL_AABBS safely (up to 9 AABBs = 0x120 bytes).
-            let n_aabbs = if gcnt > 1 { (gcnt + 1).min(9) } else { 1 };
+            // Clone & expand ALL MODEL_AABBS entries (`1` for single-geom, `gcnt + 1` for
+            // multi-geom) into a dynamically sized 16-byte-aligned allocation so models with > 8
+            // geometries never read past the end of `m_AABBs`.
+            let n_aabbs = clothing_clone_aabb_count(gcnt);
             if let Some(orig_aabbs_ptr) = try_read::<usize>(orig_mdl + MODEL_AABBS) {
                 if plausible(orig_aabbs_ptr) && readable(orig_aabbs_ptr, n_aabbs * 32) {
-                    let mut aabbs = AlignedBuf::<0x120>::zeroed();
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            orig_aabbs_ptr as *const u8,
-                            aabbs.0.as_mut_ptr(),
-                            n_aabbs * 32,
-                        );
-                    }
+                    let mut aabbs_vec: Vec<AlignedAabb> = Vec::with_capacity(n_aabbs);
                     for ai in 0..n_aabbs {
-                        if let (Some(omin), Some(omax)) = (
-                            try_read::<[f32; 4]>(orig_aabbs_ptr + ai * 32),
-                            try_read::<[f32; 4]>(orig_aabbs_ptr + ai * 32 + 16),
-                        ) {
-                            if let Some((nmin, nmax)) =
-                                compute_expanded_model_aabb(omin, omax, mdl_lo, mdl_hi)
-                            {
-                                unsafe {
-                                    aabbs.write_val(ai * 32, nmin);
-                                    aabbs.write_val(ai * 32 + 16, nmax);
-                                }
-                            }
-                        }
+                        let omin = try_read::<[f32; 4]>(orig_aabbs_ptr + ai * 32).unwrap_or([0.0; 4]);
+                        let omax = try_read::<[f32; 4]>(orig_aabbs_ptr + ai * 32 + 16).unwrap_or([0.0; 4]);
+                        let (min, max) = compute_expanded_model_aabb(omin, omax, mdl_lo, mdl_hi)
+                            .unwrap_or((omin, omax));
+                        aabbs_vec.push(AlignedAabb { min, max });
                     }
-                    unsafe { model.write_val(MODEL_AABBS, aabbs.as_ptr()) };
+                    let aabbs = aabbs_vec.into_boxed_slice();
+                    unsafe { model.write_val(MODEL_AABBS, aabbs.as_ptr() as usize) };
                     cloned_aabbs.push(aabbs);
                 }
             }
@@ -4610,6 +4637,7 @@ impl ClonedClothingDrawable {
         unsafe {
             core::ptr::copy_nonoverlapping(orig_lod0 as *const u8, lod0.0.as_mut_ptr(), 0x20);
             lod0.write_val(nm::LOD_MODELS, model_arr.as_ptr() as usize);
+            lod0.write_val(nm::LOD_COUNT, model_arr.len() as u16);
         }
 
         let mut drw = AlignedBuf::<0x100>::zeroed();
@@ -7161,7 +7189,9 @@ fn install_pack_on_ped(
                 0
             };
             let m_cnt = if plausible(lod0) {
-                (try_read::<u16>(lod0 + nm::LOD_COUNT).unwrap_or(1) as usize).clamp(1, 4)
+                try_read::<u16>(lod0 + nm::LOD_COUNT)
+                    .and_then(clothing_clone_model_count)
+                    .unwrap_or(0)
             } else {
                 0
             };
@@ -7177,7 +7207,9 @@ fn install_pack_on_ped(
                     if !plausible(geoms) {
                         continue;
                     }
-                    let gcnt = (md.geom_count as usize).min(8);
+                    let Some(gcnt) = clothing_clone_geom_count(md.geom_count) else {
+                        continue;
+                    };
                     for gi in 0..gcnt {
                         let gptr = try_read::<usize>(geoms + gi * 8).unwrap_or(0);
                         let Some(ggd) = (plausible(gptr)).then(|| inspect_geometry(gptr)).flatten() else {
@@ -13626,5 +13658,41 @@ mod tests {
             mask,
             (1u64 << 6) | (1u64 << 4) | (1u64 << 5) | (1u64 << 10) | (1u64 << 19) | (1u64 << 20)
         );
+    }
+
+    #[test]
+    fn cloned_clothing_drawable_preserves_full_geom_model_and_aabb_counts() {
+        // Regression test for beta.87 crash at +0x4f4d3a4 (0xc0000005 read 0xffffffffffffffff):
+        // Lucia's comp[20] had 10 geometries (`r11=0xa`), while beta.87 capped `g_arr` at `.min(8)`
+        // and `m_AABBs` at `.min(9)` without updating `MODEL_GEOM_COUNT`, so RAGE9 indexed `gi=9`
+        // (`rcx/rsi/r9=9`) past the end of the 8-element `g_arr` and dereferenced heap garbage.
+        assert_eq!(clothing_clone_geom_count(0), None);
+        assert_eq!(clothing_clone_geom_count(1), Some(1));
+        assert_eq!(clothing_clone_geom_count(8), Some(8));
+        assert_eq!(clothing_clone_geom_count(10), Some(10));
+        assert_eq!(clothing_clone_geom_count(16), Some(16));
+        assert_eq!(clothing_clone_geom_count(MAX_CLONED_CLOTHING_GEOMS as u16), Some(MAX_CLONED_CLOTHING_GEOMS));
+        assert_eq!(clothing_clone_geom_count(MAX_CLONED_CLOTHING_GEOMS as u16 + 1), None);
+
+        assert_eq!(clothing_clone_model_count(0), None);
+        assert_eq!(clothing_clone_model_count(1), Some(1));
+        assert_eq!(clothing_clone_model_count(5), Some(5));
+        assert_eq!(clothing_clone_model_count(MAX_CLONED_CLOTHING_MODELS as u16), Some(MAX_CLONED_CLOTHING_MODELS));
+        assert_eq!(clothing_clone_model_count(MAX_CLONED_CLOTHING_MODELS as u16 + 1), None);
+
+        assert_eq!(clothing_clone_aabb_count(1), 1);
+        assert_eq!(clothing_clone_aabb_count(8), 9);
+        assert_eq!(clothing_clone_aabb_count(10), 11);
+        assert_eq!(clothing_clone_aabb_count(16), 17);
+
+        // Verify `AlignedAabb` matches RAGE9's 32-byte / 16-byte-aligned `Vec4V` pair layout.
+        assert_eq!(core::mem::size_of::<AlignedAabb>(), 32);
+        assert_eq!(core::mem::align_of::<AlignedAabb>(), 16);
+        let aabbs: alloc::boxed::Box<[AlignedAabb]> = (0..clothing_clone_aabb_count(10))
+            .map(|_| AlignedAabb { min: [-1.0, -1.0, -1.0, 0.0], max: [1.0, 1.0, 1.0, 0.0] })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        assert_eq!(aabbs.len(), 11);
+        assert_eq!((aabbs.as_ptr() as usize) % 16, 0);
     }
 }
