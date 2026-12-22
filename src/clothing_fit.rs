@@ -921,10 +921,15 @@ impl BodySurfaceGrid {
                     };
                     for &tidx in list {
                         let t = self.tris[tidx as usize];
+                        let ndot = if has_nrm { dot3(cloth_nrm, t.nrm) } else { 1.0 };
                         // Require clear front-facing agreement (`>= 0.25`, within ~75°) so thin
                         // limbs (sleeves around arms) and curved bra cups NEVER match opposite-side
-                        // body triangles and launch 6–9 cm spikes!
-                        if has_nrm && dot3(cloth_nrm, t.nrm) < 0.25 {
+                        // body triangles and launch 6–9 cm spikes. For downward-sloping convex
+                        // overhangs (lower glutes / under-breasts, `t.nrm[2] < -0.35`), allow a
+                        // tighter `>= 0.05` threshold ONLY when strictly penetrating inside
+                        // (`signed_d < 0.0` and within 2.5 cm lateral) so vertical tube skirts
+                        // buried inside curved lower glutes push cleanly outside!
+                        if has_nrm && ndot < 0.05 {
                             continue;
                         }
                         let q = closest_point_on_triangle(p, t.a, t.b, t.c);
@@ -936,6 +941,12 @@ impl BodySurfaceGrid {
                         let d2 = dot3(d, d);
                         let lat2 = (d2 - signed_d * signed_d).max(0.0);
                         if lat2 > max_lat2 {
+                            continue;
+                        }
+                        if has_nrm
+                            && ndot < 0.25
+                            && !(t.nrm[2] < -0.35 && signed_d < 0.0 && lat2 <= 0.025 * 0.025)
+                        {
                             continue;
                         }
                         // Prefer the DEEPEST front-facing penetration (most negative `signed_d`)
@@ -964,8 +975,32 @@ impl BodySurfaceGrid {
 const MIN_FABRIC_CLEARANCE: f32 = 0.011;
 /// Maximum outward garment inflation (`10.5 cm`).
 const MAX_REFIT_OUT: f32 = 0.105;
-/// Maximum inward garment conformance (`4.5 cm`, e.g. pulling loose ERIS waistband onto slim waist).
-const MAX_REFIT_IN: f32 = 0.045;
+/// Maximum inward garment conformance (`2.8 cm`, pulling loose waistbands gently onto a slimmer
+/// waist without creating a sharp V-fold pinch above full glutes).
+const MAX_REFIT_IN: f32 = 0.028;
+
+/// Computes the outward push vector for a garment vertex penetrating a VaM body triangle.
+/// On vertical garments (`|cloth_nrm.z| < 0.45`) hitting a downward-sloping convex body overhang
+/// (lower glutes / under-breasts, `n_vam.z < -0.50`), biases the push radially outward along
+/// `cloth_nrm` so a tube skirt expands around the lower glute instead of sliding downward off it!
+#[inline]
+fn penetration_push_vec(n_vam: [f32; 3], cloth_nrm: [f32; 3], push: f32) -> [f32; 3] {
+    if n_vam[2] < -0.50 && dot3(cloth_nrm, cloth_nrm) > 1e-4 && cloth_nrm[2].abs() < 0.45 {
+        let blended = [
+            n_vam[0] + 0.65 * cloth_nrm[0],
+            n_vam[1] + 0.65 * cloth_nrm[1],
+            n_vam[2] + 0.65 * cloth_nrm[2],
+        ];
+        if let Some(dir) = norm3(blended) {
+            let proj = dot3(dir, n_vam);
+            if proj > 0.35 {
+                let eff_push = (push / proj).min(push * 1.65);
+                return [dir[0] * eff_push, dir[1] * eff_push, dir[2] * eff_push];
+            }
+        }
+    }
+    [n_vam[0] * push, n_vam[1] * push, n_vam[2] * push]
+}
 
 /// Statistics returned by [`refit_clothing_geometry`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -1138,15 +1173,28 @@ pub fn refit_clothing_geometry(
                         let p_target = add3(p_vam, offset_vam);
                         let raw_d = sub3(p_target, p);
                         let mut scaled_d = [raw_d[0] * w, raw_d[1] * w, raw_d[2] * w];
-                        // Clamp normal component to `[-MAX_REFIT_IN, MAX_REFIT_OUT]` and total
-                        // displacement magnitude to `MAX_REFIT_OUT`.
+                        // Clamp normal component to `[-MAX_REFIT_IN, MAX_REFIT_OUT]` AND clamp
+                        // tangential shear (`<= 2.5 cm` outward, `<= 1.5 cm` inward) so slimmer
+                        // lower-back arches right above full glutes NEVER yank a tube skirt
+                        // waistband sideways into a sharp top-back V-fold!
                         let dn = dot3(scaled_d, n_van);
                         let dn_clamped = dn.clamp(-MAX_REFIT_IN, MAX_REFIT_OUT);
-                        if (dn_clamped - dn).abs() > 1e-6 {
-                            let corr = dn_clamped - dn;
-                            scaled_d =
-                                add3(scaled_d, [n_van[0] * corr, n_van[1] * corr, n_van[2] * corr]);
+                        let mut dt = [
+                            scaled_d[0] - n_van[0] * dn,
+                            scaled_d[1] - n_van[1] * dn,
+                            scaled_d[2] - n_van[2] * dn,
+                        ];
+                        let max_tan = if s >= 0.0 { 0.025 } else { 0.015 };
+                        let dt2 = dot3(dt, dt);
+                        if dt2 > max_tan * max_tan {
+                            let inv_t = max_tan / sqrt_f32(dt2);
+                            dt = [dt[0] * inv_t, dt[1] * inv_t, dt[2] * inv_t];
                         }
+                        scaled_d = [
+                            n_van[0] * dn_clamped + dt[0],
+                            n_van[1] * dn_clamped + dt[1],
+                            n_van[2] * dn_clamped + dt[2],
+                        ];
                         let dm2 = dot3(scaled_d, scaled_d);
                         if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
                             let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
@@ -1172,7 +1220,7 @@ pub fn refit_clothing_geometry(
             if push <= 1e-4 {
                 break;
             }
-            d = add3(d, [n_vam[0] * push, n_vam[1] * push, n_vam[2] * push]);
+            d = add3(d, penetration_push_vec(n_vam, n, push));
             let dm2 = dot3(d, d);
             if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
                 let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
@@ -1319,7 +1367,7 @@ pub fn refit_clothing_geometry(
             if push <= 1e-4 {
                 break;
             }
-            let mut nd = add3(cur[c], [n_vam[0] * push, n_vam[1] * push, n_vam[2] * push]);
+            let mut nd = add3(cur[c], penetration_push_vec(n_vam, canon_nrm[c], push));
             let dm2 = dot3(nd, nd);
             if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
                 let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
@@ -1360,27 +1408,33 @@ pub fn refit_clothing_geometry(
             }
             core::mem::swap(&mut cur, &mut next);
         }
-        // Final gentle outward-only safety clearance pass: restores `MIN_FABRIC_CLEARANCE` on
-        // convex glute/bust peaks that the 2 Laplacian passes pulled inward, capped at `2.5 cm`
-        // so it can never reintroduce spikes.
+        // Final gentle outward-only safety clearance pass (2 iterations): restores
+        // `MIN_FABRIC_CLEARANCE` on convex glute/bust peaks that the 2 Laplacian passes pulled
+        // inward, capped at `4.5 cm` per step so lower-glute curves always clear the skin!
         for c in 0..cn {
             if ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
                 continue;
             }
-            let p_cand = add3(canon_pos[c], cur[c]);
-            if let Some((_q, n_vam, signed_d)) =
-                vam_body.query_penetration(p_cand, canon_nrm[c], 0.030, MIN_FABRIC_CLEARANCE)
-            {
-                let push = (MIN_FABRIC_CLEARANCE - signed_d).clamp(0.0, 0.025);
-                if push > 1e-4 {
-                    let mut nd = add3(cur[c], [n_vam[0] * push, n_vam[1] * push, n_vam[2] * push]);
-                    let dm2 = dot3(nd, nd);
-                    if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
-                        let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
-                        nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
-                    }
-                    cur[c] = nd;
+            for _ in 0..2 {
+                let p_cand = add3(canon_pos[c], cur[c]);
+                let Some((_q, n_vam, signed_d)) =
+                    vam_body.query_penetration(p_cand, canon_nrm[c], 0.032, MIN_FABRIC_CLEARANCE)
+                else {
+                    break;
+                };
+                let push = (MIN_FABRIC_CLEARANCE - signed_d).clamp(0.0, 0.045);
+                if push <= 1e-4 {
+                    break;
                 }
+                let mut nd = add3(cur[c], penetration_push_vec(n_vam, canon_nrm[c], push));
+                let dm2 = dot3(nd, nd);
+                if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
+                    let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+                    nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
+                    cur[c] = nd;
+                    break;
+                }
+                cur[c] = nd;
             }
         }
     }
@@ -1999,6 +2053,27 @@ pub fn sga_buf_byte_len(elem_count: u32, raw_stride_u16: u16) -> usize {
 pub fn drawable_is_opaque_for_culling(bmask_lod0: u32) -> bool {
     let low = bmask_lod0 & 0xFF;
     (low & 0x01) != 0 && (low & 0xFE) == 0
+}
+
+/// Per-geometry opaque check for deep-interior VaM body culling:
+/// - Fast path: if the whole drawable is purely opaque (`0x7F01` / `0xFF01`), returns `true`.
+/// - Mixed-bucket drawable (e.g. `white tube skirt 9` with `bmask=0xFF09` = `0x01 OPAQUE` fabric
+///   geom + `0x08 CUTOUT` trim/hem geom): inspects this geometry's own `grmShader::m_DrawBucketMask`
+///   and returns `true` ONLY for geometries whose own shader is purely opaque (`0x01`, no alpha
+///   `0x02`, no decal `0x04`, no cutout `0x08`).
+/// - Sheer tights (`0x02`), fishnets (`0x08`), and lace overlays ALWAYS return `false` so VaM skin
+///   underneath is 100% preserved!
+#[inline]
+pub fn geom_is_opaque_for_culling(bmask_lod0: u32, geom_shader_bmask: Option<u32>) -> bool {
+    if drawable_is_opaque_for_culling(bmask_lod0) {
+        return true;
+    }
+    if (bmask_lod0 & 0x01) != 0 {
+        if let Some(gb) = geom_shader_bmask {
+            return drawable_is_opaque_for_culling(gb);
+        }
+    }
+    false
 }
 
 /// Minimum core vertical span (`34 cm`, measured across the 5th–95th Z percentiles so hanging
@@ -3290,6 +3365,87 @@ mod tests {
             refitted[1][1] >= 0.184,
             "tube skirt buried 8.5 cm inside VaM glute peak must push >= 9mm outside (y >= 0.184), got y={}",
             refitted[1][1]
+        );
+    }
+
+    #[test]
+    fn white_tube_skirt_9_lower_glute_overhang_waist_no_vfold_and_per_geom_bmask_0xff09() {
+        // 1. Per-geometry opaque check on mixed `bmask=0xff09` (white tube skirt 9: opaque fabric
+        //    geom `0xff01` + cutout trim geom `0xff08`): opaque geom participates in deep-cull,
+        //    cutout/alpha geoms and sheer tights NEVER participate!
+        assert!(!drawable_is_opaque_for_culling(0xFF09));
+        assert!(geom_is_opaque_for_culling(0xFF09, Some(0xFF01)));
+        assert!(!geom_is_opaque_for_culling(0xFF09, Some(0xFF08)));
+        assert!(!geom_is_opaque_for_culling(0xFF09, Some(0xFF02)));
+        assert!(!geom_is_opaque_for_culling(0xFF09, None));
+        assert!(!geom_is_opaque_for_culling(0xFF02, Some(0xFF02)));
+        assert!(geom_is_opaque_for_culling(0xFF01, None));
+
+        // 2. Vertical tube skirt (`cloth_nrm = +Y`) buried inside a downward-sloping lower-glute
+        //    overhang (`t.nrm ≈ (0, +0.18, -0.98)`, where `dot(cloth_nrm, t.nrm) = 0.18 < 0.25`!)
+        //    must still be detected and pushed OUTWARD (+Y) instead of skipped or slid downward!
+        let vam_pos = [
+            [-0.18, 0.160, -0.10],
+            [0.18, 0.160, -0.10],
+            [0.18, 0.180, -0.096],
+            [-0.18, 0.180, -0.096],
+        ];
+        // Normal points downward + slightly back: (0, +0.196, -0.980)
+        let vam_nrm = [[0.0, 0.196, -0.980]; 4];
+        let vam_grid = BodySurfaceGrid::build(&vam_pos, &vam_nrm, &[[0, 1, 2], [0, 2, 3]]);
+        let empty_van = BodySurfaceGrid::build(&[], &[], &[]);
+
+        // Skirt vertex sits inside the lower glute overhang at y = 0.155, z = -0.080 (above the
+        // downward-facing lower glute surface, so `signed_d < 0`!).
+        let cloth_pos = [
+            [0.00, 0.155, -0.080],
+            [-0.06, 0.155, -0.080],
+            [0.06, 0.155, -0.080],
+            [0.00, 0.155, -0.020],
+            [0.00, 0.155, -0.120],
+        ];
+        let cloth_nrm = [[0.0, 1.0, 0.0]; 5];
+        let cloth_tris = [[0, 1, 3], [0, 3, 2], [0, 2, 4], [0, 4, 1]];
+        let (refitted, _) = refit_clothing_geometry(
+            &cloth_pos,
+            &cloth_nrm,
+            &cloth_tris,
+            &empty_van,
+            &vam_grid,
+            Some(-0.88),
+        );
+        assert!(
+            refitted[0][1] > cloth_pos[0][1] + 0.010,
+            "vertical tube skirt inside downward-sloping lower glute must push radially outward (+Y), got {:?}",
+            refitted[0]
+        );
+
+        // 3. Inward waist conformance (`s < 0`) must clamp both normal pull (`<= 28 mm`) AND
+        //    tangential drift (`<= 15 mm`) so top-back waistbands never pinch into a V-fold!
+        let van_waist_pos = [
+            [-0.15, 0.12, 0.00],
+            [0.15, 0.12, 0.00],
+            [0.15, 0.12, 0.20],
+            [-0.15, 0.12, 0.20],
+        ];
+        let van_waist_nrm = [[0.0, 1.0, 0.0]; 4];
+        let van_grid = BodySurfaceGrid::build(&van_waist_pos, &van_waist_nrm, &[[0, 1, 2], [0, 2, 3]]);
+        let vam_waist_pos = [
+            [-0.15, 0.07, 0.00],
+            [0.15, 0.07, 0.00],
+            [0.15, 0.07, 0.20],
+            [-0.15, 0.07, 0.20],
+        ];
+        let vam_waist_grid = BodySurfaceGrid::build(&vam_waist_pos, &van_waist_nrm, &[[0, 1, 2], [0, 2, 3]]);
+        let wb_pos = [[0.0, 0.125, 0.10]];
+        let wb_nrm = [[0.0, 1.0, 0.0]];
+        let (wb_refit, wb_stats) =
+            refit_clothing_geometry(&wb_pos, &wb_nrm, &[], &van_grid, &vam_waist_grid, Some(-0.88));
+        assert!(
+            wb_stats.max_in_mm <= 32.5,
+            "inward waist pull must stay clamped <= 32.5mm (no 47-94mm V-fold pinch), got {:.1}mm (y={:.4})",
+            wb_stats.max_in_mm,
+            wb_refit[0][1]
         );
     }
 }

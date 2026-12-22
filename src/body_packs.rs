@@ -5378,6 +5378,7 @@ fn install_pack_on_ped(
     struct ClothingCompInfo {
         idx: usize,
         drw: usize,
+        sg: usize,
         vert_cap: u32,
         stock_pal_hash: u64,
         has_cloth: bool,
@@ -5693,6 +5694,7 @@ fn install_pack_on_ped(
             clothing_comps.push(ClothingCompInfo {
                 idx: i,
                 drw,
+                sg: sgs.first().copied().unwrap_or(0),
                 vert_cap,
                 stock_pal_hash: fnv1a_u32s(&stock_pal),
                 has_cloth,
@@ -7283,14 +7285,37 @@ fn install_pack_on_ped(
             vert_start: usize,
             vn: usize,
             local_tris: Vec<[u32; 3]>,
+            opaque_for_cull: bool,
         }
+
+        let resolve_geom_shader_bmask = |mdl: usize, gi: usize, sg: usize| -> Option<u32> {
+            if !plausible(sg) {
+                return None;
+            }
+            let sh_idx_arr = try_read::<usize>(mdl + nm::MODEL_SHADER_IDX)?;
+            if !plausible(sh_idx_arr) {
+                return None;
+            }
+            let sh_idx = try_read::<u16>(sh_idx_arr + gi * 2)? as usize;
+            let sh_cnt = try_read::<u16>(sg + nm::SG_COUNT)? as usize;
+            let sh_arr = try_read::<usize>(sg + nm::SG_SHADERS)?;
+            if sh_idx >= sh_cnt || !plausible(sh_arr) {
+                return None;
+            }
+            let sh = try_read::<usize>(sh_arr + sh_idx * 8)?;
+            if !plausible(sh) {
+                return None;
+            }
+            crate::emissive::shader_bucket_mask_u32(sh)
+        };
 
         for cc in &clothing_comps {
             if cc.is_toenail {
                 continue;
             }
             let bmask0 = try_read::<u32>(cc.drw + nm::DRAWABLE_BUCKET_MASKS).unwrap_or(0);
-            let opaque_for_cull = crate::clothing_fit::drawable_is_opaque_for_culling(bmask0);
+            let mut opaque_geom_cnt = 0usize;
+            let mut total_geom_cnt = 0usize;
             let mut comp_geoms_refit: Vec<(usize, usize, Vec<u8>, [f32; 3], [f32; 3])> = Vec::new();
             let mut comp_cull_pos: Vec<[f32; 3]> = Vec::new();
             let mut comp_cull_nrm: Vec<[f32; 3]> = Vec::new();
@@ -7461,6 +7486,17 @@ fn install_pack_on_ped(
                         for &[ia, ib, ic] in &local_tris {
                             comp_joint_tris.push([base_u32 + ia, base_u32 + ib, base_u32 + ic]);
                         }
+                        let geom_sh_bmask = if crate::clothing_fit::drawable_is_opaque_for_culling(bmask0) {
+                            None
+                        } else {
+                            resolve_geom_shader_bmask(mdl, gi, cc.sg)
+                        };
+                        let geom_opaque =
+                            crate::clothing_fit::geom_is_opaque_for_culling(bmask0, geom_sh_bmask);
+                        total_geom_cnt += 1;
+                        if geom_opaque {
+                            opaque_geom_cnt += 1;
+                        }
                         decoded_geoms.push(DecodedClothingGeom {
                             mi,
                             gi,
@@ -7482,6 +7518,7 @@ fn install_pack_on_ped(
                             vert_start,
                             vn,
                             local_tris,
+                            opaque_for_cull: geom_opaque,
                         });
                     }
                 }
@@ -7510,6 +7547,17 @@ fn install_pack_on_ped(
                     None
                 };
 
+                // Copy barycentric VaM body bone weights onto tight refitted garments whenever all
+                // geometries of the component share a single bone palette (e.g. tight tube skirts,
+                // tops, leggings, bras — 100% seam-safe across multi-geom boundaries with identical
+                // `mdl_pal`!), while skipping multi-palette high-geom garments so cross-palette
+                // boundaries never diverge during animation.
+                // Note: `COMP_ENTRY_CLOTH_PTR` (+0x50) is `RENDER_ENTRY_ALT_LIST` (non-null on ALL
+                // ped components including bare skin hosts!), so gating on `!cc.has_cloth` disabled
+                // bone-weight transfer on 100% of garments (`w_copy=0/0`).
+                let shared_palette = decoded_geoms
+                    .first()
+                    .is_some_and(|first| decoded_geoms.iter().all(|g| g.mdl_pal == first.mdl_pal));
                 for dg in &decoded_geoms {
                     let orig_slice = &comp_orig_pos[dg.vert_start..dg.vert_start + dg.vn];
                     let orig_nrm_slice = &comp_orig_nrm[dg.vert_start..dg.vert_start + dg.vn];
@@ -7554,10 +7602,7 @@ fn install_pack_on_ped(
                                         refit_slice,
                                     );
                                 }
-                                // Skip overwriting `ch16`/`ch20` bone weights on high-flow cloth
-                                // physics garments (`cc.has_cloth`) so cloth simulation and
-                                // multi-geom boundaries never diverge during motion!
-                                if !cc.has_cloth {
+                                if shared_palette {
                                     let wstats = crate::clothing_fit::copy_bone_weights_into_vb(
                                         &mut new_vb,
                                         dg.off16,
@@ -7594,21 +7639,25 @@ fn install_pack_on_ped(
                         }
                     }
 
-                    // Collect the ACTUALLY DRAWN geometry positions (refitted if cloned, stock
-                    // otherwise) so deep-interior culling never disagrees with what renders!
-                    let active_pos = if geom_was_refitted { refit_slice } else { orig_slice };
-                    let base_idx = comp_cull_pos.len() as u32;
-                    comp_cull_pos.extend_from_slice(active_pos);
-                    comp_cull_nrm.extend_from_slice(orig_nrm_slice);
-                    for &[ia, ib, ic] in &dg.local_tris {
-                        comp_cull_tris.push([base_idx + ia, base_idx + ib, base_idx + ic]);
+                    // Collect ONLY purely opaque geometries' ACTUALLY DRAWN positions (refitted if
+                    // cloned, stock otherwise) so mixed-bucket garments like `white tube skirt 9`
+                    // (`bmask=0xff09`: opaque skirt geom + cutout trim geom) cull skin cleanly under
+                    // the opaque skirt while sheer/cutout/fishnet geoms NEVER cull skin underneath!
+                    if dg.opaque_for_cull {
+                        let active_pos = if geom_was_refitted { refit_slice } else { orig_slice };
+                        let base_idx = comp_cull_pos.len() as u32;
+                        comp_cull_pos.extend_from_slice(active_pos);
+                        comp_cull_nrm.extend_from_slice(orig_nrm_slice);
+                        for &[ia, ib, ic] in &dg.local_tris {
+                            comp_cull_tris.push([base_idx + ia, base_idx + ib, base_idx + ic]);
+                        }
                     }
                 }
             }
 
             if !comp_geoms_refit.is_empty() {
                 viper::log!(
-                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), has_cloth={}, bmask={bmask0:#x}, moved={}v, nrm_upd={}, w_copy={}/{}, out_max={:.1}mm, in_max={:.1}mm)",
+                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), opaque_geoms={opaque_geom_cnt}/{total_geom_cnt}, has_cloth={}, bmask={bmask0:#x}, moved={}v, nrm_upd={}, w_copy={}/{}, out_max={:.1}mm, in_max={:.1}mm)",
                     cc.idx,
                     comp_geoms_refit.len(),
                     cc.has_cloth,
@@ -7633,10 +7682,10 @@ fn install_pack_on_ped(
                 );
             }
 
-            // Only feed large, purely opaque garments into `ClothingSurfaceGrid` for deep-interior
+            // Only feed large, purely opaque geometries into `ClothingSurfaceGrid` for deep-interior
             // triangle culling. Sheer/alpha/cutout tights & small/intimate garments (underwear,
             // bras, bikinis) are still refitted above, but NEVER cull VaM skin underneath!
-            if opaque_for_cull
+            if !comp_cull_tris.is_empty()
                 && crate::clothing_fit::garment_is_large_enough_for_culling_mesh(
                     &comp_cull_pos,
                     &comp_cull_tris,
@@ -7649,9 +7698,9 @@ fn install_pack_on_ped(
                 for [ia, ib, ic] in comp_cull_tris {
                     refitted_cloth_tris.push([base_idx + ia, base_idx + ib, base_idx + ic]);
                 }
-            } else if !comp_cull_tris.is_empty() {
+            } else if total_geom_cnt > 0 {
                 viper::log!(
-                    "body_packs: clothing_fit: skipped deep-cull for comp[{}] (opaque={opaque_for_cull}, bmask={bmask0:#x}, tris={}) — refit-only, skin preserved",
+                    "body_packs: clothing_fit: skipped deep-cull for comp[{}] (opaque_geoms={opaque_geom_cnt}/{total_geom_cnt}, bmask={bmask0:#x}, opaque_tris={}) — refit-only, skin preserved",
                     cc.idx,
                     comp_cull_tris.len(),
                 );
