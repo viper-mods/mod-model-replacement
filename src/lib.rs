@@ -106,7 +106,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.83";
+pub const MOD_VERSION: &str = "0.4.3-beta.84";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -582,12 +582,114 @@ struct VehicleTest {
 /// Consecutive settled in-game frames required before auto-applying external `.glb` / `.vrm`
 /// rules at launch (prevents premature buffer writes and D3D12 overlay submissions while loading).
 const LAUNCH_SETTLE_FRAMES: u32 = 15;
-/// Frames between an outfit change taking the in-game swap off and building it again (the new
-/// pieces stream in over a few frames).
-const NATIVE_REBUILD_WAIT_FRAMES: u32 = 30;
+/// Minimum settled gameplay frames after a cutscene or outfit change before re-installing a
+/// native `.glb`/`.vrm` swap (lets `CPedStreamRenderGfx` finish swapping back to gameplay).
+const NATIVE_REBUILD_MIN_FRAMES: u32 = 3;
+/// Maximum frames to wait for post-cutscene/outfit settle (capped by `NATIVE_REBUILD_MAX_MS` so
+/// low-FPS cutscene fades don't stretch the wait to 6-7 seconds!).
+const NATIVE_REBUILD_MAX_FRAMES: u32 = 12;
+/// Wall-clock cap (ms) for post-cutscene/outfit settle once `NATIVE_REBUILD_MIN_FRAMES` have passed.
+const NATIVE_REBUILD_MAX_MS: u64 = 500;
 /// Frames to let a room outfit stream in before building the custom model again, and how often.
 const ROOM_DRESS_WAIT_FRAMES: u32 = 90;
 const ROOM_DRESS_TRIES: u8 = 4;
+
+/// Bounded frame + wall-clock settle timer for post-cutscene / outfit-change native swap rebuilds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NativeRebuildGate {
+    active: bool,
+    frames_waited: u32,
+    min_frames: u32,
+    max_frames: u32,
+    started_ms: u64,
+    max_ms: u64,
+}
+
+impl NativeRebuildGate {
+    const fn idle() -> Self {
+        Self {
+            active: false,
+            frames_waited: 0,
+            min_frames: 0,
+            max_frames: 0,
+            started_ms: 0,
+            max_ms: 0,
+        }
+    }
+
+    fn arm_cutscene_or_outfit(&mut self, now_ms: u64) {
+        self.active = true;
+        self.frames_waited = 0;
+        self.min_frames = NATIVE_REBUILD_MIN_FRAMES;
+        self.max_frames = NATIVE_REBUILD_MAX_FRAMES;
+        self.started_ms = now_ms;
+        self.max_ms = NATIVE_REBUILD_MAX_MS;
+    }
+
+    fn arm_frames(&mut self, frames: u32, now_ms: u64) {
+        self.active = frames > 0;
+        self.frames_waited = 0;
+        self.min_frames = frames;
+        self.max_frames = frames;
+        self.started_ms = now_ms;
+        self.max_ms = u64::MAX;
+    }
+
+    #[inline]
+    fn is_waiting(&self) -> bool {
+        self.active
+    }
+
+    /// Advances one non-cutscene tick. Returns `true` if still waiting (caller should defer
+    /// rebuilding this frame), or `false` once settled and ready to rebuild.
+    fn tick(&mut self, now_ms: u64) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.frames_waited = self.frames_waited.saturating_add(1);
+        let elapsed = now_ms.saturating_sub(self.started_ms);
+        if self.frames_waited >= self.min_frames
+            && (self.frames_waited >= self.max_frames || elapsed >= self.max_ms)
+        {
+            self.active = false;
+            return false;
+        }
+        true
+    }
+}
+
+/// Returns `true` iff `overlay_hide` is allowed to hide the player's vanilla components.
+///
+/// When native in-game replacement (`prefer_native_mesh`) is enabled and has NOT failed onto the
+/// overlay renderer, we must NEVER hide the protagonist while waiting out a cutscene or outfit
+/// rebuild — otherwise Jason/Lucia renders half-invisible (missing body/clothes while hair/props
+/// remain) during every cutscene transition!
+#[inline]
+fn should_overlay_hide_for_native(
+    prefer_native_mesh: bool,
+    build_failed: bool,
+    waiting_for_rebuild: bool,
+    cutscene_active: bool,
+) -> bool {
+    if cutscene_active {
+        return false;
+    }
+    if prefer_native_mesh && !build_failed && waiting_for_rebuild {
+        return false;
+    }
+    true
+}
+
+/// Cached parsed `.glb`/`.vrm` + pre-baked multi-material UV atlas + morph targets kept across
+/// cutscene pauses and outfit rebuilds so re-applying the same model takes < 0.5 s with zero disk
+/// reads and zero 2048x2048 PNG decodes.
+struct CachedNativeGlb {
+    full_path: String,
+    facing: avatar_swap::FacingMode,
+    is_vrm0: bool,
+    morph_bank: Option<morph_targets::MorphBank>,
+    prebuilt: avatar_swap::PrebuiltAvatarAtlas,
+}
 
 /// Launch-readiness gate for external `.glb` / `.vrm` auto-application and overlay rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -663,8 +765,11 @@ struct FrontendState {
     native_shader_guard: shader_restore::ShaderSlotGuard,
     native_swap_key: Option<(usize, String)>,
     native_swap_failed_ped: Option<usize>,
-    /// Frames to wait before building the in-game swap again after an outfit change took it off.
-    native_rebuild_wait: u32,
+    /// Bounded frame + wall-clock settle gate before rebuilding the in-game swap after a cutscene
+    /// or outfit change took it off.
+    native_rebuild_gate: NativeRebuildGate,
+    /// Cached parsed `.glb`/`.vrm` + baked UV texture atlas kept across cutscene pauses/rebuilds.
+    cached_native_glb: Option<CachedNativeGlb>,
     /// "Hide original entity" for a mesh drawn by the overlay renderer (or while the in-game build
     /// is still pending): every body/clothing/hair piece of the player's ped is kept from drawing,
     /// on top of the entity alpha (which left clothing pieces drawn).
@@ -1831,7 +1936,7 @@ impl FrontendState {
                     "model-replacement: pausing custom mesh for cutscene -> restoring original character drawables"
                 );
                 self.restore_native_swap(g);
-                self.native_rebuild_wait = NATIVE_REBUILD_WAIT_FRAMES;
+                self.native_rebuild_gate.arm_cutscene_or_outfit(viper_rt::sys::now_ms());
             }
             return false;
         }
@@ -1882,12 +1987,11 @@ impl FrontendState {
                     "model-replacement: the character's outfit changed under '{}'; building the custom model again",
                     display_mesh_label(&glb_path),
                 );
-                self.native_rebuild_wait = NATIVE_REBUILD_WAIT_FRAMES;
+                self.native_rebuild_gate.arm_cutscene_or_outfit(viper_rt::sys::now_ms());
             }
             self.restore_native_swap(g);
         }
-        if self.native_rebuild_wait > 0 {
-            self.native_rebuild_wait -= 1;
+        if self.native_rebuild_gate.tick(viper_rt::sys::now_ms()) {
             return false;
         }
         if let Some(ref mut swap) = self.native_swap {
@@ -1904,74 +2008,100 @@ impl FrontendState {
         }
 
         let full = replace::resolve_glb_path(&glb_path);
-        let Ok(bytes) = model_file::read(&full, "native_mesh") else {
-            self.native_swap_failed_ped = Some(ped_ptr);
-            return false;
-        };
-        let mut asset = match model_file::load_mesh_asset(&full, &bytes) {
-            Ok(a) => a,
-            Err(e) => {
-                self.note_overlay(g, &glb_path, glb_error_reason(e));
-                self.native_swap_failed_ped = Some(ped_ptr);
-                return false;
-            }
-        };
-        let blend_hints = model_file::extract_blend_hints(&full, &bytes);
-        let emissive_mats = emissive::extract_glb_emissive_materials(&bytes);
-        let is_vrm0 = model_file::detect_vrm0_forward(&bytes);
-        let mut morph_bank = morph_targets::parse_glb_morph_targets(&bytes);
         let facing = self.glb_opts.facing;
         let match_joints = self.glb_opts.match_joints;
-        if is_vrm0 && facing == avatar_swap::FacingMode::Auto {
-            model_file::rotate_asset_y_180(&mut asset);
-            if let Some(mb) = morph_bank.as_mut() {
-                mb.rotate_y_180();
+        let use_multi = viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed);
+
+        let cache_hit = self
+            .cached_native_glb
+            .as_ref()
+            .is_some_and(|c| c.full_path == full && c.facing == facing);
+        if !cache_hit {
+            let Ok(bytes) = model_file::read(&full, "native_mesh") else {
+                self.native_swap_failed_ped = Some(ped_ptr);
+                return false;
+            };
+            let mut asset = match model_file::load_mesh_asset(&full, &bytes) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.note_overlay(g, &glb_path, glb_error_reason(e));
+                    self.native_swap_failed_ped = Some(ped_ptr);
+                    return false;
+                }
+            };
+            let blend_hints = model_file::extract_blend_hints(&full, &bytes);
+            let emissive_mats = emissive::extract_glb_emissive_materials(&bytes);
+            let is_vrm0 = model_file::detect_vrm0_forward(&bytes);
+            let mut morph_bank = morph_targets::parse_glb_morph_targets(&bytes);
+            if is_vrm0 && facing == avatar_swap::FacingMode::Auto {
+                model_file::rotate_asset_y_180(&mut asset);
+                if let Some(mb) = morph_bank.as_mut() {
+                    mb.rotate_y_180();
+                }
+                viper::log!(
+                    "model-replacement: detected VRM 0.x (-Z forward) on '{}' -> auto-rotated 180 deg to glTF +Z forward",
+                    display_mesh_label(&glb_path),
+                );
             }
+            let virt_jaw = morph_targets::synthesize_jawbone_morph_if_missing(&asset, &mut morph_bank);
+            if virt_jaw > 0 {
+                viper::log!(
+                    "model-replacement: synthesized virtual JawOpen morph from GLB jawbone ({virt_jaw} vert(s)) for '{}'",
+                    display_mesh_label(&glb_path),
+                );
+            }
+            let vrm_mapped = asset.vrm_humanoid_bones.iter().filter(|b| b.is_some()).count();
             viper::log!(
-                "model-replacement: detected VRM 0.x (-Z forward) on '{}' -> auto-rotated 180 deg to glTF +Z forward",
+                "model-replacement: native_mesh parsed '{glb_path}' ({} bytes): verts={} tris={} joints={} vrm_bones={} materials={}",
+                bytes.len(),
+                asset.positions.len(),
+                asset.indices.len() / 3,
+                asset.joint_names.len(),
+                vrm_mapped,
+                asset.materials.len(),
+            );
+            if !asset.has_skin_weights() {
+                asset.auto_skin_humanoid();
+            }
+            // Baked colour texture next to the model: `<stem>.tex` = u32 width, u32 height, RGBA8.
+            let tex_path = match full.rfind('.') {
+                Some(i) => alloc::format!("{}.tex", &full[..i]),
+                None => alloc::format!("{full}.tex"),
+            };
+            let tex_wide: Vec<u16> = tex_path.encode_utf16().collect();
+            let tex_bytes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tex_wide], ""), 4096 * 4096 * 4 + 8);
+            let sidecar_baked = tex_bytes.as_ref().and_then(|b| {
+                if b.len() < 8 {
+                    return None;
+                }
+                let w = u32::from_le_bytes(b[0..4].try_into().ok()?);
+                let h = u32::from_le_bytes(b[4..8].try_into().ok()?);
+                (b.len() == 8 + (w as usize) * (h as usize) * 4).then(|| (w, h, &b[8..]))
+            });
+            let prebuilt = avatar_swap::build_avatar_atlas(&asset, sidecar_baked, &blend_hints, &emissive_mats);
+            self.cached_native_glb = Some(CachedNativeGlb {
+                full_path: full.clone(),
+                facing,
+                is_vrm0,
+                morph_bank,
+                prebuilt,
+            });
+        } else if let Some(ref c) = self.cached_native_glb {
+            viper::log!(
+                "model-replacement: fast-cache hit for '{}' ({}v/{}t, diffuse={}, normal={}, emissive={}) — skipped disk read, VRM parse & PNG atlas bake",
                 display_mesh_label(&glb_path),
+                c.prebuilt.atlas_asset.positions.len(),
+                c.prebuilt.atlas_asset.indices.len() / 3,
+                c.prebuilt.baked_diffuse.is_some(),
+                c.prebuilt.baked_normal.is_some(),
+                c.prebuilt.baked_emissive.is_some(),
             );
         }
-        let virt_jaw = morph_targets::synthesize_jawbone_morph_if_missing(&asset, &mut morph_bank);
-        if virt_jaw > 0 {
-            viper::log!(
-                "model-replacement: synthesized virtual JawOpen morph from GLB jawbone ({virt_jaw} vert(s)) for '{}'",
-                display_mesh_label(&glb_path),
-            );
-        }
-        let vrm_mapped = asset.vrm_humanoid_bones.iter().filter(|b| b.is_some()).count();
-        viper::log!(
-            "model-replacement: native_mesh parsed '{glb_path}' ({} bytes): verts={} tris={} joints={} vrm_bones={} materials={}",
-            bytes.len(),
-            asset.positions.len(),
-            asset.indices.len() / 3,
-            asset.joint_names.len(),
-            vrm_mapped,
-            asset.materials.len(),
-        );
-        if !asset.has_skin_weights() {
-            asset.auto_skin_humanoid();
-        }
+
         self.native_tex_seq = self.native_tex_seq.wrapping_add(1);
         // Unique per load: a dictionary name that is still loaded (e.g. from a previous hot-reload
         // generation) is refused, which would leave the old texture bound.
         let tex_name = format!("viper_nm_{:x}_{}", viper_rt::sys::now_ms() & 0xFFFF_FFFF, self.native_tex_seq);
-        // Baked colour texture next to the model: `<stem>.tex` = u32 width, u32 height, RGBA8.
-        let tex_path = match full.rfind('.') {
-            Some(i) => alloc::format!("{}.tex", &full[..i]),
-            None => alloc::format!("{full}.tex"),
-        };
-        let tex_wide: Vec<u16> = tex_path.encode_utf16().collect();
-        let tex_bytes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tex_wide], ""), 4096 * 4096 * 4 + 8);
-        let sidecar_baked = tex_bytes.as_ref().and_then(|b| {
-            if b.len() < 8 {
-                return None;
-            }
-            let w = u32::from_le_bytes(b[0..4].try_into().ok()?);
-            let h = u32::from_le_bytes(b[4..8].try_into().ok()?);
-            (b.len() == 8 + (w as usize) * (h as usize) * 4).then(|| (w, h, &b[8..]))
-        });
-        let use_multi = viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed);
         // The swap install saves the ped's visibility as "original" and hides what it must
         // itself. It used to get the real originals by showing the character again first, which
         // showed it for the whole build (seconds, CrAcKy). Now the pending-swap hide stays on and
@@ -1989,19 +2119,17 @@ impl FrontendState {
             None
         };
         if use_multi {
-            match avatar_swap::EnhancedAvatarSwap::install(
+            let cached = self.cached_native_glb.as_ref().unwrap();
+            match avatar_swap::EnhancedAvatarSwap::install_prebuilt(
                 g,
                 &me,
-                &asset,
+                &cached.prebuilt,
                 &tex_name,
-                sidecar_baked,
-                &blend_hints,
-                &emissive_mats,
                 facing,
-                is_vrm0,
+                cached.is_vrm0,
                 match_joints,
                 pre_hide.as_ref(),
-                morph_bank.as_ref(),
+                cached.morph_bank.as_ref(),
             ) {
                 Ok(swap) => {
                     if pre_hide.is_some() {
@@ -2039,7 +2167,7 @@ impl FrontendState {
                         self.dress_for_room(g, &me, cur_model, dh);
                     }
                     viper::log!("model-replacement: {why}; dressing the character for room and trying again (try {})", self.room_dress_tries);
-                    self.native_rebuild_wait = ROOM_DRESS_WAIT_FRAMES;
+                    self.native_rebuild_gate.arm_frames(ROOM_DRESS_WAIT_FRAMES, viper_rt::sys::now_ms());
                     return false;
                 }
                 Err(why) => {
@@ -2050,17 +2178,17 @@ impl FrontendState {
                 }
             }
         }
-        let mut embedded_rgba: Option<(u32, u32, Vec<u8>)> = None;
-        if sidecar_baked.is_some() {
-            viper::dlog!("model-replacement: using baked texture {tex_path}");
-        } else if !asset.materials.is_empty() {
-            let atlas = tex_atlas::build_material_atlas(&asset);
-            asset = atlas.asset;
-            embedded_rgba = atlas.diffuse;
-        }
-        let baked = sidecar_baked.or_else(|| embedded_rgba.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice())));
-        let installed =
-            viper::native_mesh::NativePedMeshSwap::install(g, &me, &asset, &tex_name, scale, z_offset, baked);
+        let cached = self.cached_native_glb.as_ref().unwrap();
+        let baked = cached.prebuilt.baked_diffuse.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+        let installed = viper::native_mesh::NativePedMeshSwap::install(
+            g,
+            &me,
+            &cached.prebuilt.atlas_asset,
+            &tex_name,
+            scale,
+            z_offset,
+            baked,
+        );
         match installed {
             Some(swap) => {
                 // Flush EVERY patched vertex & meshlet buffer through our unified write-lock +
@@ -2258,6 +2386,14 @@ impl FrontendState {
             .any(|r| matches!(r.replacement, Replacement::InGame { .. }) && target_hits(&r.target));
         let dh_now = crate::live_ptrs::ped_draw_handler(me);
         let build_failed = dh_now != 0 && self.native_swap_failed_ped == Some(dh_now);
+        if !should_overlay_hide_for_native(
+            self.prefer_native_mesh,
+            build_failed,
+            self.native_rebuild_gate.is_waiting(),
+            g.cutscene_active(),
+        ) {
+            return false;
+        }
         if want.is_none() && !in_game_rule && !build_failed {
             if let Some(ConfigRule::ExternalGlb { target, paths, opts }) = self.config_rules.first() {
                 if !paths.is_empty() && target.targets_peds() && target_hits(target) {
@@ -2542,7 +2678,8 @@ pub fn register(m: &mut Mod) {
         native_shader_guard: shader_restore::ShaderSlotGuard::default(),
         native_swap_key: None,
         native_swap_failed_ped: None,
-        native_rebuild_wait: 0,
+        native_rebuild_gate: NativeRebuildGate::idle(),
+        cached_native_glb: None,
         overlay_hide: hide_original::HideOriginal::new(true),
         overlay_hide_dh: 0,
         room_dress: None,
@@ -2754,7 +2891,7 @@ pub fn register(m: &mut Mod) {
                     "model-replacement: pausing custom mesh for cutscene -> restoring original character drawables"
                 );
                 s.restore_native_swap(g);
-                s.native_rebuild_wait = NATIVE_REBUILD_WAIT_FRAMES;
+                s.native_rebuild_gate.arm_cutscene_or_outfit(viper_rt::sys::now_ms());
             }
             let world_settled = s.launch_gate.tick(
                 probed_native,
@@ -2820,6 +2957,7 @@ pub fn register(m: &mut Mod) {
         s.debug_cam_mode = 0;
         s.tick_debug_camera(g);
         s.restore_native_swap(g);
+        s.cached_native_glb = None;
         s.release_overlay_hide();
         if s.strip_hide.is_active() {
             let d = s.strip_dh;
@@ -8619,5 +8757,41 @@ mod tests {
         // Once settled, a cutscene pauses overlay/auto-apply without losing initial settle.
         assert!(!gate.tick(true, true, true, true));
         assert!(gate.tick(true, false, true, true));
+    }
+
+    #[test]
+    fn native_rebuild_gate_bounds_low_fps_cutscene_wait() {
+        let mut gate = NativeRebuildGate::idle();
+        assert!(!gate.is_waiting());
+        assert!(!gate.tick(1000));
+
+        // At 5 FPS (200 ms/frame), finishes right after min_frames (3) once >= 500 ms elapsed
+        // instead of stalling 30 frames (6+ seconds)!
+        gate.arm_cutscene_or_outfit(1000);
+        assert!(gate.is_waiting());
+        assert!(gate.tick(1200)); // frame 1
+        assert!(gate.tick(1400)); // frame 2
+        assert!(!gate.tick(1600)); // frame 3, elapsed 600ms >= 500ms -> ready!
+        assert!(!gate.is_waiting());
+
+        // At 60 FPS (16 ms/frame), waits max_frames (12) = ~192 ms so outfit settles cleanly.
+        gate.arm_cutscene_or_outfit(5000);
+        for f in 1..NATIVE_REBUILD_MAX_FRAMES {
+            assert!(gate.tick(5000 + f as u64 * 16));
+        }
+        assert!(!gate.tick(5000 + NATIVE_REBUILD_MAX_FRAMES as u64 * 16));
+    }
+
+    #[test]
+    fn overlay_hide_never_hides_protagonist_during_cutscene_or_native_rebuild_wait() {
+        // Cutscene active -> never hide!
+        assert!(!should_overlay_hide_for_native(true, false, false, true));
+        assert!(!should_overlay_hide_for_native(false, false, false, true));
+        // Native mesh waiting to rebuild after cutscene/outfit change -> never hide (no half-invisible Jason)!
+        assert!(!should_overlay_hide_for_native(true, false, true, false));
+        // Native mesh failed onto overlay renderer -> overlay hide allowed!
+        assert!(should_overlay_hide_for_native(true, true, true, false));
+        // Overlay-only mode (prefer_native_mesh == false) -> overlay hide allowed!
+        assert!(should_overlay_hide_for_native(false, false, true, false));
     }
 }

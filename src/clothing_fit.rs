@@ -1043,10 +1043,55 @@ pub struct ClothingSurfaceGrid {
     open_rim_cells: BTreeMap<[i32; 3], Vec<u32>>,
 }
 
-/// Minimum distance from any open garment boundary edge (`3.0 cm`) required before a VaM body
+/// Computes the byte length of a RAGE9 `sgaBuffer` from `SGA_BUF_ELEM_COUNT` (`u32`) and
+/// `SGA_BUF_STRIDE` (`u16`, where bits `0..12` store the byte stride and bits `12..16` store
+/// flags). Reading `SGA_BUF_STRIDE` as `u32` pulls adjacent flag/type fields into the stride
+/// and overflows the 16 MiB safety cap!
+#[inline]
+pub fn sga_buf_byte_len(elem_count: u32, raw_stride_u16: u16) -> usize {
+    let stride = (raw_stride_u16 & 0x0FFF) as usize;
+    let stride = if stride == 0 { 4 } else { stride };
+    (elem_count as usize).saturating_mul(stride)
+}
+
+/// Returns `true` iff a RAGE9 `rmcDrawable` LOD0 bucket mask (`DRAWABLE_BUCKET_MASKS[0]`) is
+/// purely opaque (bucket 0 set, no alpha/decal/cutout/sheer buckets `0xFE` set).
+///
+/// Sheer tights, stockings, fishnets, lace, and cutout garments return `false` so VaM body
+/// triangles underneath are NEVER culled (the garment itself is still refitted cleanly!).
+#[inline]
+pub fn drawable_is_opaque_for_culling(bmask_lod0: u32) -> bool {
+    let low = bmask_lod0 & 0xFF;
+    (low & 0x01) != 0 && (low & 0xFE) == 0
+}
+
+/// Minimum vertical span (`28 cm`) and triangle count (`400`) required before an opaque garment
+/// participates in deep-interior VaM body culling.
+///
+/// Small / intimate garments (thongs, briefs, underwear, bras, bikini tops, straps, belts) are
+/// fully refitted outward onto the VaM body, so skipping culling under them eliminates edge holes
+/// with zero clipping!
+pub fn garment_is_large_enough_for_culling(pos: &[[f32; 3]], tri_count: usize) -> bool {
+    if tri_count < 400 || pos.is_empty() {
+        return false;
+    }
+    let mut z_min = f32::MAX;
+    let mut z_max = f32::MIN;
+    let mut any = false;
+    for p in pos {
+        if p[2].is_finite() {
+            z_min = z_min.min(p[2]);
+            z_max = z_max.max(p[2]);
+            any = true;
+        }
+    }
+    any && (z_max - z_min) >= 0.28
+}
+
+/// Minimum distance from any open or folded garment rim (`4.0 cm`) required before a VaM body
 /// triangle is eligible for deep-interior culling. Automatically excludes spaghetti straps,
-/// bikini cup rims, necklines, waistbands, cuffs, and hems!
-const DEEP_CULL_RIM_MARGIN: f32 = 0.030;
+/// bikini cup rims, folded waistbands, necklines, cuffs, and hems!
+const DEEP_CULL_RIM_MARGIN: f32 = 0.040;
 
 impl ClothingSurfaceGrid {
     pub fn build(samples: Vec<ClothingSample>) -> Self {
@@ -1078,7 +1123,10 @@ impl ClothingSurfaceGrid {
                 sample_weld[i] = wid;
             }
 
-            let mut edge_counts: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+            // Track `(count, first_face_nrm, folded_rim)` per welded edge so BOTH topological open
+            // boundary edges (`count == 1`) AND solidified / folded-over waistband, collar, cuff,
+            // and underwear hems (`count == 2 && dot(n1, n2) < -0.25`) are detected as rims!
+            let mut edge_info: BTreeMap<(u32, u32), (u32, [f32; 3], bool)> = BTreeMap::new();
             let mut valid_tris: Vec<[u32; 3]> = Vec::with_capacity(raw_tris.len());
             for &[ia, ib, ic] in raw_tris {
                 let (a_i, b_i, c_i) = (ia as usize, ib as usize, ic as usize);
@@ -1130,7 +1178,11 @@ impl ClothingSurfaceGrid {
                 for (u, v) in [(wa, wb), (wb, wc), (wc, wa)] {
                     if u != v {
                         let key = if u < v { (u, v) } else { (v, u) };
-                        *edge_counts.entry(key).or_insert(0) += 1;
+                        let entry = edge_info.entry(key).or_insert((0, fnrm, false));
+                        if entry.0 >= 1 && dot3(entry.1, fnrm) < -0.25 {
+                            entry.2 = true;
+                        }
+                        entry.0 += 1;
                     }
                 }
             }
@@ -1143,7 +1195,10 @@ impl ClothingSurfaceGrid {
                         continue;
                     }
                     let key = if wu < wv { (wu, wv) } else { (wv, wu) };
-                    if edge_counts.get(&key).copied().unwrap_or(0) == 1 {
+                    let is_rim = edge_info
+                        .get(&key)
+                        .is_some_and(|&(cnt, _, folded)| cnt == 1 || folded);
+                    if is_rim {
                         let pu = samples[u_i].pos;
                         let pv = samples[v_i].pos;
                         let mid = [
@@ -1238,10 +1293,11 @@ impl ClothingSurfaceGrid {
                         }
                         let q = closest_point_on_triangle(p, t.a, t.b, t.c);
                         let d = sub3(p, q);
-                        // pen = dot(p - q, t.nrm): <= +0.025 (under or within minor cloth-sim sway)
-                        // and >= -0.045 (not across the torso on the opposite side).
+                        // pen = dot(p - q, t.nrm): <= +0.004 (strictly underneath the refitted
+                        // garment, never culling skin exposed in front of fabric!) and >= -0.045
+                        // (not across the torso on the opposite side).
                         let pen = dot3(d, t.nrm);
-                        if pen > 0.025 || pen < -0.045 {
+                        if pen > 0.004 || pen < -0.045 {
                             continue;
                         }
                         let d2 = dot3(d, d);
@@ -1580,5 +1636,75 @@ mod tests {
         // Dedicated vanilla feet component detection:
         assert!(is_vanilla_feet_component([-0.15, -0.20, -1.03], [0.15, 0.05, -0.82], -0.88));
         assert!(!is_vanilla_feet_component([-0.20, -0.20, -1.03], [0.20, 0.15, 0.05], -0.88));
+    }
+
+    #[test]
+    fn sga_buf_byte_len_masks_upper_flag_bits() {
+        // Upper 4 bits of SGA_BUF_STRIDE hold flags (e.g. 0x8004 -> stride 4, NOT 32772!).
+        assert_eq!(sga_buf_byte_len(65_536, 0x8004), 262_144);
+        assert_eq!(sga_buf_byte_len(10_000, 0xF000), 40_000); // masked 0 -> fallback stride 4
+        assert_eq!(sga_buf_byte_len(12_000, 0x0008), 96_000);
+    }
+
+    #[test]
+    fn drawable_opaque_and_small_garment_cull_guards() {
+        // Pure opaque ped drawable (bucket 0 + sub-bucket mask 0x7F00):
+        assert!(drawable_is_opaque_for_culling(0x7F01));
+        assert!(drawable_is_opaque_for_culling(0x0001));
+        // Sheer / alpha / decal / cutout garments (tights, lace, fishnets) must NOT cull skin:
+        assert!(!drawable_is_opaque_for_culling(0x7F02));
+        assert!(!drawable_is_opaque_for_culling(0x7F03));
+        assert!(!drawable_is_opaque_for_culling(0x7F05));
+        assert!(!drawable_is_opaque_for_culling(0x7F08));
+        assert!(!drawable_is_opaque_for_culling(0x0000));
+
+        // Tiny thong / bikini (z_span = 12 cm): never eligible for deep culling
+        let small_pos = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.12]];
+        assert!(!garment_is_large_enough_for_culling(&small_pos, 1500));
+        // Full pants / shirt (z_span = 60 cm, 2000 tris): eligible
+        let large_pos = [[0.0, 0.0, -0.50], [0.0, 0.0, 0.10]];
+        assert!(garment_is_large_enough_for_culling(&large_pos, 2000));
+        assert!(!garment_is_large_enough_for_culling(&large_pos, 150));
+    }
+
+    #[test]
+    fn deep_interior_culling_respects_folded_waistband_hem_and_exposed_skin() {
+        // Folded waistband: outer panel (+Y normal) folds at top edge z=0.20 into inner lining (-Y normal),
+        // so the top edge has edge_count == 2 (no topological boundary!) but dot(n1, n2) == -1.0!
+        let cloth = vec![
+            // Outer front panel (y = +0.12, nrm = +Y)
+            ClothingSample { pos: [-0.15, 0.12, 0.00], nrm: [0.0, 1.0, 0.0] },
+            ClothingSample { pos: [0.15, 0.12, 0.00], nrm: [0.0, 1.0, 0.0] },
+            ClothingSample { pos: [0.15, 0.12, 0.20], nrm: [0.0, 1.0, 0.0] },
+            ClothingSample { pos: [-0.15, 0.12, 0.20], nrm: [0.0, 1.0, 0.0] },
+            // Folded inner lining sharing the top edge z=0.20 (nrm = -Y)
+            ClothingSample { pos: [-0.15, 0.12, 0.20], nrm: [0.0, -1.0, 0.0] },
+            ClothingSample { pos: [0.15, 0.12, 0.20], nrm: [0.0, -1.0, 0.0] },
+            ClothingSample { pos: [0.15, 0.115, 0.15], nrm: [0.0, -1.0, 0.0] },
+            ClothingSample { pos: [-0.15, 0.115, 0.15], nrm: [0.0, -1.0, 0.0] },
+        ];
+        let cloth_tris = [[0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6]];
+        let grid = ClothingSurfaceGrid::build_with_tris(cloth, &cloth_tris);
+
+        // Tri 0: near folded waistband rim (z = 0.175..0.195, within 2.5 cm of folded top edge) -> KEPT!
+        // Tri 1: exposed skin 15 mm OUTSIDE the garment (y = +0.135 > +0.12) -> KEPT!
+        // Tri 2: deep interior (z = 0.07..0.11, y = +0.115 strictly inside, >= 7 cm from all rims) -> CULLED!
+        let pos = [
+            [-0.02, 0.115, 0.175],
+            [0.02, 0.115, 0.175],
+            [0.00, 0.115, 0.195],
+            [-0.02, 0.135, 0.08],
+            [0.02, 0.135, 0.08],
+            [0.00, 0.135, 0.11],
+            [-0.02, 0.115, 0.08],
+            [0.02, 0.115, 0.08],
+            [0.00, 0.115, 0.11],
+        ];
+        let nrm = [[0.0, 1.0, 0.0]; 9];
+        let idx = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let (kept, stats) = cull_deep_interior_triangles(&pos, &nrm, &idx, &grid, Some(-0.88));
+        assert_eq!(stats.culled_tris, 1, "only deep-interior tri should be culled");
+        assert_eq!(stats.kept_tris, 2, "folded-waistband rim and exposed skin must be kept");
+        assert_eq!(kept, vec![0, 1, 2, 3, 4, 5]);
     }
 }

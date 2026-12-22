@@ -2615,12 +2615,91 @@ pub(crate) fn apply_bind_yaw_deg(
     }
 }
 
+fn md_per_tri(a: &GlbAsset) -> f32 {
+    let tris = (a.indices.len() / 3).max(1);
+    let pack = NativeMeshPack::from_glb(a, |_| 0);
+    build_rage_meshlet_buf(&pack).map_or(6.2, |(w, _)| (w.len() * 4) as f32 / tris as f32)
+}
+
+/// Cached CPU-built multi-material UV atlas + opaque-alpha diffuse + normal/emissive maps +
+/// meshlet density (`md_per_tri`) for a `.glb`/`.vrm` avatar so cutscene pauses and outfit
+/// rebuilds re-install in-game without re-reading the file or re-decoding 2048x2048 PNGs!
+pub struct PrebuiltAvatarAtlas {
+    pub atlas_asset: GlbAsset,
+    pub baked_diffuse: Option<(u32, u32, Vec<u8>)>,
+    pub baked_normal: Option<(u32, u32, Vec<u8>)>,
+    pub baked_emissive: Option<(u32, u32, Vec<u8>)>,
+    pub cached_mpt0: f32,
+}
+
+/// Builds a reusable [`PrebuiltAvatarAtlas`] (multi-material UV atlas, PNG decode, opaque diffuse
+/// alpha fix, and meshlet density estimate) once per `.glb`/`.vrm` file.
+pub fn build_avatar_atlas(
+    raw_asset: &GlbAsset,
+    sidecar_baked: Option<(u32, u32, &[u8])>,
+    blend_hints: &[bool],
+    emissive_mats: &[crate::emissive::GlbEmissiveMat],
+) -> PrebuiltAvatarAtlas {
+    let (atlas_asset, mut baked_diffuse, baked_normal, baked_emissive) = if let Some((w, h, px)) = sidecar_baked {
+        (raw_asset.clone(), Some((w, h, px.to_vec())), None, None)
+    } else {
+        let atlas = tex_atlas::build_material_atlas_with_blend_and_emissive(raw_asset, blend_hints, emissive_mats);
+        if atlas.skipped_overlay_materials > 0 {
+            viper::log!(
+                "model-replacement: skipped {} transparent overlay material(s) ({} tris: {:?}) so cornea/glass shells don't occlude eyes",
+                atlas.skipped_overlay_materials,
+                atlas.skipped_overlay_tris,
+                atlas.skipped_overlay_names,
+            );
+        }
+        for note in &atlas.material_notes {
+            viper::log!("model-replacement:   material {note}");
+        }
+        if atlas.material_count > 1 {
+            if let Some((w, h, _)) = atlas.diffuse {
+                viper::log!(
+                    "model-replacement: built multi-material UV atlas {w}x{h} ({} materials, {} decoded textures, {}x{} grid, +{} seam verts, normal_atlas={}, emissive_atlas={})",
+                    atlas.material_count,
+                    atlas.decoded_textures,
+                    atlas.grid_side,
+                    atlas.grid_side,
+                    atlas.split_verts,
+                    atlas.normal.is_some(),
+                    atlas.emissive.is_some(),
+                );
+            }
+        } else if let Some((w, h, _)) = atlas.diffuse {
+            viper::log!(
+                "model-replacement: decoded single-material texture {w}x{h} (normal={}, emissive={})",
+                atlas.normal.is_some(),
+                atlas.emissive.is_some(),
+            );
+        }
+        (atlas.asset, atlas.diffuse, atlas.normal, atlas.emissive)
+    };
+    if let Some((w, h, ref mut px)) = baked_diffuse {
+        let raised = force_opaque_rgba8_alpha(px);
+        if raised > 0 {
+            viper::log!("model-replacement: forced opaque diffuse alpha on {raised} pixel(s) ({w}x{h})");
+        }
+    }
+    let cached_mpt0 = md_per_tri(&atlas_asset);
+    PrebuiltAvatarAtlas {
+        atlas_asset,
+        baked_diffuse,
+        baked_normal,
+        baked_emissive,
+        cached_mpt0,
+    }
+}
+
 impl EnhancedAvatarSwap {
     /// Installs `raw_asset` onto `ped` with multi-material UV atlas, T-pose->A-pose rest-pose
     /// retargeting, per-host Rockstar-sorted `own_palette` skinning (`cost = 0.0`), 4-layer
     /// `sga_flush`, and full 12-sampler ped shader overlay neutralization.
     ///
     /// Returns `Err(reason)` if no compatible host components fit so the caller can fall back.
+    #[allow(dead_code)]
     pub fn install(
         g: &Game<'_>,
         ped: &Ped<'_>,
@@ -2635,50 +2714,33 @@ impl EnhancedAvatarSwap {
         pre_hide: Option<&crate::hide_original::PreHide>,
         morph_bank: Option<&crate::morph_targets::MorphBank>,
     ) -> Result<Self, String> {
+        let prebuilt = build_avatar_atlas(raw_asset, sidecar_baked, blend_hints, emissive_mats);
+        Self::install_prebuilt(g, ped, &prebuilt, tex_name, facing, is_vrm0, match_joints, pre_hide, morph_bank)
+    }
+
+    /// Installs a cached [`PrebuiltAvatarAtlas`] onto `ped` without re-decoding PNGs, re-baking
+    /// UV texture atlases, or recomputing `md_per_tri`.
+    pub fn install_prebuilt(
+        g: &Game<'_>,
+        ped: &Ped<'_>,
+        prebuilt: &PrebuiltAvatarAtlas,
+        tex_name: &str,
+        facing: FacingMode,
+        is_vrm0: bool,
+        match_joints: bool,
+        pre_hide: Option<&crate::hide_original::PreHide>,
+        morph_bank: Option<&crate::morph_targets::MorphBank>,
+    ) -> Result<Self, String> {
         let dh = ped_draw_handler(ped);
         let skel = ped_skeleton(ped);
         if !plausible(dh) || !plausible(skel) {
             return Err(format!("the character has no drawable or skeleton yet (dh={dh:#x} skel={skel:#x})"));
         }
 
-        // 1. Build multi-material UV atlas (unless caller provided an explicit `<stem>.tex` sidecar).
-        let (atlas_asset, mut baked_diffuse, baked_normal, baked_emissive) = if let Some((w, h, px)) = sidecar_baked {
-            (raw_asset.clone(), Some((w, h, px.to_vec())), None, None)
-        } else {
-            let atlas = tex_atlas::build_material_atlas_with_blend_and_emissive(raw_asset, blend_hints, emissive_mats);
-            if atlas.skipped_overlay_materials > 0 {
-                viper::log!(
-                    "model-replacement: skipped {} transparent overlay material(s) ({} tris: {:?}) so cornea/glass shells don't occlude eyes",
-                    atlas.skipped_overlay_materials,
-                    atlas.skipped_overlay_tris,
-                    atlas.skipped_overlay_names,
-                );
-            }
-            for note in &atlas.material_notes {
-                viper::log!("model-replacement:   material {note}");
-            }
-            if atlas.material_count > 1 {
-                if let Some((w, h, _)) = atlas.diffuse {
-                    viper::log!(
-                        "model-replacement: built multi-material UV atlas {w}x{h} ({} materials, {} decoded textures, {}x{} grid, +{} seam verts, normal_atlas={}, emissive_atlas={})",
-                        atlas.material_count,
-                        atlas.decoded_textures,
-                        atlas.grid_side,
-                        atlas.grid_side,
-                        atlas.split_verts,
-                        atlas.normal.is_some(),
-                        atlas.emissive.is_some(),
-                    );
-                }
-            } else if let Some((w, h, _)) = atlas.diffuse {
-                viper::log!(
-                    "model-replacement: decoded single-material texture {w}x{h} (normal={}, emissive={})",
-                    atlas.normal.is_some(),
-                    atlas.emissive.is_some(),
-                );
-            }
-            (atlas.asset, atlas.diffuse, atlas.normal, atlas.emissive)
-        };
+        let atlas_asset = &prebuilt.atlas_asset;
+        let baked_diffuse = prebuilt.baked_diffuse.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+        let baked_normal = prebuilt.baked_normal.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+        let baked_emissive = prebuilt.baked_emissive.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
 
         // 2. Resolve GLB joints -> GTA VI skeleton bone IDs, collapse `FACIAL_*` onto `SKEL_Head`
         //    (preventing tongue/jaw/eye lever-arm detachment!), and fit rigid `GlbToBind`.
@@ -2979,11 +3041,6 @@ impl EnhancedAvatarSwap {
                 && !(skip_weak.get() && is_weak_host(cands[ci].has_diff, cands[ci].tex_cnt))
         };
 
-        let md_per_tri = |a: &GlbAsset| -> f32 {
-            let tris = (a.indices.len() / 3).max(1);
-            let pack = NativeMeshPack::from_glb(a, |_| 0);
-            build_rage_meshlet_buf(&pack).map_or(6.2, |(w, _)| (w.len() * 4) as f32 / tris as f32)
-        };
         let budgets = |mpt: f32, vpt: f32, scale: &[f32]| -> Vec<usize> {
             (0..cands.len())
                 .map(|ci| {
@@ -3000,7 +3057,7 @@ impl EnhancedAvatarSwap {
 
         // 4. Simplify only if the avatar exceeds total available room across all host components.
         let total_tris = atlas_asset.indices.len() / 3;
-        let mpt0 = md_per_tri(&atlas_asset);
+        let mpt0 = prebuilt.cached_mpt0;
         let vpt0 = atlas_asset.positions.len() as f32 / total_tris.max(1) as f32;
         let all_room: usize = budgets(mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
         skip_weak.set(true);
@@ -3309,7 +3366,11 @@ impl EnhancedAvatarSwap {
             comps: Vec<usize>,
         }
 
-        let mpt = md_per_tri(work_asset);
+        let mpt = if install_note.is_empty() {
+            prebuilt.cached_mpt0
+        } else {
+            md_per_tri(work_asset)
+        };
         let vpt = n as f32 / tri_count.max(1) as f32;
         let mut scale = vec![1.0f32; cands.len()];
         let mut built_parts: Vec<BuiltPart> = Vec::new();
@@ -4451,11 +4512,7 @@ impl EnhancedAvatarSwap {
             }
             g.create_texture(name, 4, 4, &v).ok()
         };
-        let pending_diffuse = if let Some((w, h, ref mut px)) = baked_diffuse {
-            let raised = force_opaque_rgba8_alpha(px);
-            if raised > 0 {
-                viper::log!("model-replacement: forced opaque diffuse alpha on {raised} pixel(s) ({w}x{h})");
-            }
+        let pending_diffuse = if let Some((w, h, px)) = baked_diffuse {
             g.create_texture(tex_name, w, h, px).ok()
         } else if let Some((ref pal, _)) = palette {
             let mut px = Vec::with_capacity(256 * 2 * 4);
@@ -4476,7 +4533,7 @@ impl EnhancedAvatarSwap {
             viper::log!(
                 "model-replacement: uploading custom RAGE9 normal map {w}x{h} (RG+AG dual-packed, DX -Y, UV-aligned octahedral tangents)"
             );
-            g.create_texture(&format!("{tex_name}_n"), w, h, &px)
+            g.create_texture(&format!("{tex_name}_n"), w, h, px)
                 .ok()
                 .or_else(|| solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA))
         } else {
@@ -4484,7 +4541,7 @@ impl EnhancedAvatarSwap {
         };
         let pending_spec = solid(&format!("{tex_name}_s"), [64, 96, 220, 255]);
         let pending_emissive = baked_emissive.and_then(|(w, h, px)| {
-            g.create_texture(&format!("{tex_name}_e"), w, h, &px).ok()
+            g.create_texture(&format!("{tex_name}_e"), w, h, px).ok()
         });
         let pending_neutral = [
             solid(&format!("{tex_name}_nd"), [128, 128, 128, 255]), // 0x7C0055B9 DetailTex + unknown extra

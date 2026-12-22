@@ -7123,8 +7123,14 @@ fn install_pack_on_ped(
             if cc.is_toenail {
                 continue;
             }
+            let bmask0 = try_read::<u32>(cc.drw + nm::DRAWABLE_BUCKET_MASKS).unwrap_or(0);
+            let opaque_for_cull = crate::clothing_fit::drawable_is_opaque_for_culling(bmask0);
             let mut comp_geoms_refit: Vec<(usize, usize, Vec<u8>, [f32; 3], [f32; 3])> = Vec::new();
+            let mut comp_cull_pos: Vec<[f32; 3]> = Vec::new();
+            let mut comp_cull_nrm: Vec<[f32; 3]> = Vec::new();
+            let mut comp_cull_tris: Vec<[u32; 3]> = Vec::new();
             let mut comp_moved = 0usize;
+            let mut comp_attempted_moved = 0usize;
             let mut comp_out_mm = 0.0f32;
             let mut comp_in_mm = 0.0f32;
 
@@ -7273,10 +7279,12 @@ fn install_pack_on_ped(
                             &vam_body_grid,
                             ankle_z,
                         );
+                        comp_attempted_moved += rstats.moved_verts;
+                        let mut geom_was_refitted = false;
                         if can_clone_drawable && rstats.moved_verts > 0 {
-                            let vb_elem = try_read::<u32>(ggd.vb + nm::SGA_BUF_ELEM_COUNT).unwrap_or(0) as usize;
-                            let vb_stride = try_read::<u32>(ggd.vb + nm::SGA_BUF_STRIDE).unwrap_or(1).max(1) as usize;
-                            let vb_len = vb_elem.saturating_mul(vb_stride);
+                            let vb_elem = try_read::<u32>(ggd.vb + nm::SGA_BUF_ELEM_COUNT).unwrap_or(0);
+                            let vb_stride_raw = try_read::<u16>(ggd.vb + nm::SGA_BUF_STRIDE).unwrap_or(0);
+                            let vb_len = crate::clothing_fit::sga_buf_byte_len(vb_elem, vb_stride_raw);
                             if vb_len >= off0 + vn * 8
                                 && vb_len <= 16 * 1024 * 1024
                                 && readable(ggd.vb_gpu_addr, vb_len)
@@ -7295,17 +7303,24 @@ fn install_pack_on_ped(
                                     comp_moved += rstats.moved_verts;
                                     comp_out_mm = comp_out_mm.max(rstats.max_out_mm);
                                     comp_in_mm = comp_in_mm.max(rstats.max_in_mm);
+                                    geom_was_refitted = true;
                                 }
+                            } else {
+                                viper::log!(
+                                    "body_packs: clothing_fit: skipped VB clone comp[{}] m={mi} g={gi} (vb_elem={vb_elem} raw_st={vb_stride_raw:#x} vb_len={vb_len} off0={off0} vn={vn})",
+                                    cc.idx,
+                                );
                             }
                         }
 
-                        // Feed the REFITTED clothing surface into `ClothingSurfaceGrid` for deep-interior culling!
-                        let base_idx = refitted_cloth_samples.len() as u32;
-                        for (p, n) in refitted_pos.iter().zip(orig_nrm.iter()) {
-                            refitted_cloth_samples.push(crate::clothing_fit::ClothingSample { pos: *p, nrm: *n });
-                        }
+                        // Collect the ACTUALLY DRAWN geometry positions (refitted if cloned, stock
+                        // otherwise) so deep-interior culling never disagrees with what renders!
+                        let active_pos = if geom_was_refitted { &refitted_pos } else { &orig_pos };
+                        let base_idx = comp_cull_pos.len() as u32;
+                        comp_cull_pos.extend_from_slice(active_pos);
+                        comp_cull_nrm.extend_from_slice(&orig_nrm);
                         for [ia, ib, ic] in local_tris {
-                            refitted_cloth_tris.push([base_idx + ia, base_idx + ib, base_idx + ic]);
+                            comp_cull_tris.push([base_idx + ia, base_idx + ib, base_idx + ic]);
                         }
                     }
                 }
@@ -7313,7 +7328,7 @@ fn install_pack_on_ped(
 
             if !comp_geoms_refit.is_empty() {
                 viper::log!(
-                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), has_cloth={}, moved={}v, out_max={:.1}mm, in_max={:.1}mm)",
+                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), has_cloth={}, bmask={bmask0:#x}, moved={}v, out_max={:.1}mm, in_max={:.1}mm)",
                     cc.idx,
                     comp_geoms_refit.len(),
                     cc.has_cloth,
@@ -7327,10 +7342,35 @@ fn install_pack_on_ped(
                     has_cloth: cc.has_cloth,
                     geoms: comp_geoms_refit,
                 });
-            } else if cc.has_cloth {
+            } else if comp_attempted_moved > 0 || cc.has_cloth {
                 viper::log!(
-                    "body_packs: clothing_fit: comp[{}] has_cloth=true (0 moved verts / kept stock)",
-                    cc.idx
+                    "body_packs: clothing_fit: comp[{}] kept stock (has_cloth={}, bmask={bmask0:#x}, attempted_moved={comp_attempted_moved}, can_clone={can_clone_drawable})",
+                    cc.idx,
+                    cc.has_cloth,
+                );
+            }
+
+            // Only feed large, purely opaque garments into `ClothingSurfaceGrid` for deep-interior
+            // triangle culling. Sheer/alpha/cutout tights & small/intimate garments (underwear,
+            // bras, bikinis) are still refitted above, but NEVER cull VaM skin underneath!
+            if opaque_for_cull
+                && crate::clothing_fit::garment_is_large_enough_for_culling(
+                    &comp_cull_pos,
+                    comp_cull_tris.len(),
+                )
+            {
+                let base_idx = refitted_cloth_samples.len() as u32;
+                for (p, n) in comp_cull_pos.iter().zip(comp_cull_nrm.iter()) {
+                    refitted_cloth_samples.push(crate::clothing_fit::ClothingSample { pos: *p, nrm: *n });
+                }
+                for [ia, ib, ic] in comp_cull_tris {
+                    refitted_cloth_tris.push([base_idx + ia, base_idx + ib, base_idx + ic]);
+                }
+            } else if !comp_cull_tris.is_empty() {
+                viper::log!(
+                    "body_packs: clothing_fit: skipped deep-cull for comp[{}] (opaque={opaque_for_cull}, bmask={bmask0:#x}, tris={}) — refit-only, skin preserved",
+                    cc.idx,
+                    comp_cull_tris.len(),
                 );
             }
         }
@@ -8722,14 +8762,33 @@ fn install_pack_on_ped(
                 for rdp in render_data_ptrs(dh) {
                     let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
                     let cc_n = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
-                    if plausible(ep) && refit.comp_idx < cc_n {
-                        let e = ep + refit.comp_idx * nm::COMP_ENTRY_STRIDE;
-                        let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
-                        let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
-                        if plausible(r_drw) && plausible(r_sg) {
-                            let tup = (r_drw, r_sg, 0, ccd_ptr);
-                            if !pack_sg_overrides.contains(&tup) {
-                                pack_sg_overrides.push(tup);
+                    if plausible(ep) && cc_n > 0 {
+                        // Match by `orig_drw` first so hair/accessory slot shifts on fast-cache
+                        // reapplies still bind the refitted clothing clone to the right component.
+                        let mut matched = false;
+                        for ci in 0..cc_n {
+                            let e = ep + ci * nm::COMP_ENTRY_STRIDE;
+                            let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
+                            if r_drw == refit.orig_drw {
+                                let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
+                                if plausible(r_sg) {
+                                    let tup = (r_drw, r_sg, 0, ccd_ptr);
+                                    if !pack_sg_overrides.contains(&tup) {
+                                        pack_sg_overrides.push(tup);
+                                    }
+                                    matched = true;
+                                }
+                            }
+                        }
+                        if !matched && refit.comp_idx < cc_n {
+                            let e = ep + refit.comp_idx * nm::COMP_ENTRY_STRIDE;
+                            let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
+                            let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
+                            if plausible(r_drw) && plausible(r_sg) {
+                                let tup = (r_drw, r_sg, 0, ccd_ptr);
+                                if !pack_sg_overrides.contains(&tup) {
+                                    pack_sg_overrides.push(tup);
+                                }
                             }
                         }
                     }
