@@ -115,9 +115,9 @@ fn norm3(v: [f32; 3]) -> Option<[f32; 3]> {
 }
 
 #[inline]
-fn weld_key_half_mm(p: [f32; 3]) -> [i32; 3] {
+fn weld_key_1mm(p: [f32; 3]) -> [i32; 3] {
     let q = |v: f32| {
-        let f = v * 2000.0; // 0.5 mm bins
+        let f = v * 1000.0; // 1.0 mm bins
         let i = f as i32;
         if f < i as f32 { i - 1 } else { i }
     };
@@ -386,10 +386,14 @@ pub fn detect_high_heels(
         return None;
     };
 
-    let measure_side = |ankle: [f32; 3], is_left: bool| -> Option<f32> {
+    let measure_side = |ankle: [f32; 3]| -> Option<f32> {
+        // Derive left/right X half-space directly from `ankle[0]`'s own sign!
+        // In GTA VI bind space, `skel_l_foot` sits at `+X` and `skel_r_foot` sits at `-X`;
+        // checking `ankle[0] >= 0.0` works identically for both GTA VI and mirrored test rigs.
+        let side_is_pos_x = ankle[0] >= 0.0;
         let mut z_vam_sole = f32::MAX;
         for &p in pos_bind {
-            let side_ok = if is_left { p[0] <= 0.01 } else { p[0] >= -0.01 };
+            let side_ok = if side_is_pos_x { p[0] >= -0.01 } else { p[0] <= 0.01 };
             if !side_ok || p[2] >= ankle[2] + 0.01 || (p[0] - ankle[0]).abs() > 0.16 {
                 continue;
             }
@@ -409,7 +413,7 @@ pub fn detect_high_heels(
         let mut toe_zs: Vec<f32> = Vec::new();
         for s in cloth_samples {
             let p = s.pos;
-            let side_ok = if is_left { p[0] <= 0.01 } else { p[0] >= -0.01 };
+            let side_ok = if side_is_pos_x { p[0] >= -0.01 } else { p[0] <= 0.01 };
             if !side_ok || p[2] > ankle[2] + 0.03 || (p[0] - ankle[0]).abs() > 0.14 {
                 continue;
             }
@@ -418,11 +422,11 @@ pub fn detect_high_heels(
                 continue;
             }
             shoe_cnt += 1;
-            if fwd >= 0.055 {
+            if fwd >= 0.045 {
                 toe_zs.push(p[2]);
             }
         }
-        if shoe_cnt < 20 || toe_zs.len() < 8 {
+        if shoe_cnt < 16 || toe_zs.len() < 6 {
             return None;
         }
         toe_zs.sort_by(|a, b| a.total_cmp(b));
@@ -436,8 +440,8 @@ pub fn detect_high_heels(
         }
     };
 
-    let l = measure_side(al, true);
-    let r = measure_side(ar, false);
+    let l = measure_side(al);
+    let r = measure_side(ar);
     if l.is_none() && r.is_none() {
         return None;
     }
@@ -454,7 +458,7 @@ pub fn compute_heel_foot_cull_mask(
     indices: &[u32],
     ankle_z: f32,
 ) -> (Vec<bool>, usize) {
-    let cut_z = ankle_z + 0.005;
+    let cut_z = ankle_z + 0.008;
     let total_tris = indices.len() / 3;
     let mut keep = vec![true; total_tris];
     let mut culled = 0usize;
@@ -827,13 +831,16 @@ impl BodySurfaceGrid {
                     };
                     for &tidx in list {
                         let t = self.tris[tidx as usize];
-                        if has_nrm && dot3(cloth_nrm, t.nrm) < -0.20 {
+                        // Require clear front-facing agreement (`>= 0.25`, within ~75°) so thin
+                        // limbs (sleeves around arms) and curved bra cups NEVER match opposite-side
+                        // body triangles and launch 6–9 cm spikes!
+                        if has_nrm && dot3(cloth_nrm, t.nrm) < 0.25 {
                             continue;
                         }
                         let q = closest_point_on_triangle(p, t.a, t.b, t.c);
                         let d = sub3(p, q);
                         let signed_d = dot3(d, t.nrm);
-                        if signed_d >= clearance || signed_d < -0.095 {
+                        if signed_d >= clearance || signed_d < -0.065 {
                             continue;
                         }
                         let d2 = dot3(d, d);
@@ -841,7 +848,11 @@ impl BodySurfaceGrid {
                         if lat2 > max_lat2 {
                             continue;
                         }
-                        let score = lat2 + signed_d * signed_d * 0.12;
+                        // Prefer the DEEPEST front-facing penetration (most negative `signed_d`)
+                        // with a gentle lateral tie-breaker so garments deeply buried inside full
+                        // glutes or breasts (e.g. tube skirts) push all the way outside instead of
+                        // settling for a shallow side-crease triangle!
+                        let score = signed_d + sqrt_f32(lat2) * 0.45;
                         if score < best_score {
                             best_score = score;
                             best = Some((q, t.nrm, signed_d));
@@ -898,14 +909,15 @@ pub fn refit_clothing_geometry(
         return (cloth_pos.to_vec(), GarmentRefitStats::default());
     }
 
-    // 1. Position-weld garment vertices at 0.5 mm so UV seams, pockets, belt loops, and lace
-    //    panels receive bit-identical displacements (zero seam splits!).
+    // 1. Position-weld garment vertices at 1.0 mm (across 3x3x3 bins) so UV seams, pockets,
+    //    belt loops, lace panels, and multi-geometry boundaries receive bit-identical
+    //    displacements (zero seam splits!).
     let mut weld_buckets: BTreeMap<[i32; 3], Vec<usize>> = BTreeMap::new();
     let mut canon_of: Vec<usize> = vec![0; vn];
     let mut canon_pos: Vec<[f32; 3]> = Vec::with_capacity(vn);
     let mut canon_nrm_sum: Vec<[f32; 3]> = Vec::with_capacity(vn);
     let mut welded_seam_verts = 0usize;
-    let weld_r2 = 0.0005 * 0.0005;
+    let weld_r2 = 0.001 * 0.001;
 
     for i in 0..vn {
         let p = cloth_pos[i];
@@ -917,7 +929,7 @@ pub fn refit_clothing_geometry(
             canon_of[i] = cid;
             continue;
         }
-        let bk = weld_key_half_mm(p);
+        let bk = weld_key_1mm(p);
         let mut found: Option<usize> = None;
         'search: for dx in -1..=1 {
             for dy in -1..=1 {
@@ -936,9 +948,14 @@ pub fn refit_clothing_geometry(
         }
         if let Some(cid) = found {
             canon_of[i] = cid;
-            canon_nrm_sum[cid][0] += n[0];
-            canon_nrm_sum[cid][1] += n[1];
-            canon_nrm_sum[cid][2] += n[2];
+            // Never let an opposing double-sided lining normal (-N) cancel out the outer face (+N)
+            // into [0, 0, 0] (which would disable normal filtering and cause sleeve/bra spikes!).
+            let s = canon_nrm_sum[cid];
+            if dot3(s, s) < 1e-6 || dot3(s, n) >= -0.25 {
+                canon_nrm_sum[cid][0] += n[0];
+                canon_nrm_sum[cid][1] += n[1];
+                canon_nrm_sum[cid][2] += n[2];
+            }
             welded_seam_verts += 1;
         } else {
             let cid = canon_pos.len();
@@ -979,50 +996,80 @@ pub fn refit_clothing_geometry(
                 if let Some((p_vam, n_vam, s)) =
                     vam_body.query_along_normal(p_van, n_van, 0.035, -0.055, 0.095)
                 {
+                    let has_n = dot3(n, n) > 1e-4;
                     let w = if s >= 0.0 {
                         // Outward expansion (breasts, glutes, back): strong transfer up to 9 cm away.
                         1.0 - smoothstep(0.025, 0.090, dist_van)
+                    } else if !has_n || dot3(n, n_van) >= 0.35 {
+                        // Inward conformance (waistbands, leggings): only when facing the same
+                        // direction as vanilla skin directly behind it (prevents pulling a tube
+                        // skirt waistband sideways/upward toward a distant torso rim!).
+                        1.0 - smoothstep(0.015, 0.045, dist_van)
                     } else {
-                        // Inward conformance (waistbands, leggings): strong within 1.5 cm, fades by 6 cm
-                        // so loose jackets/flared hems never collapse inward!
-                        1.0 - smoothstep(0.015, 0.060, dist_van)
+                        0.0
                     };
-                    // Outfit Studio "Conform All" local `(T, B, N)` surface-frame transfer:
-                    // express the garment vertex's offset `(p - p_van)` in the vanilla triangle's
-                    // local `(T, B, N)` frame and reconstruct it in the corresponding VaM triangle's
-                    // rotated `(T', B', N')` frame (`p_vam + R(n_van -> n_vam) * (p - p_van)`),
-                    // preventing pinching on curved breasts, hips, and glutes!
-                    let offset_van = sub3(p, p_van);
-                    let offset_vam = rotate_vec_from_to_clamped(offset_van, n_van, n_vam, 0.70710678);
-                    let p_target = add3(p_vam, offset_vam);
-                    let raw_d = sub3(p_target, p);
-                    let mut scaled_d = [raw_d[0] * w, raw_d[1] * w, raw_d[2] * w];
-                    // Clamp normal component to `[-MAX_REFIT_IN, MAX_REFIT_OUT]` and total
-                    // displacement magnitude to `MAX_REFIT_OUT`.
-                    let dn = dot3(scaled_d, n_van);
-                    let dn_clamped = dn.clamp(-MAX_REFIT_IN, MAX_REFIT_OUT);
-                    if (dn_clamped - dn).abs() > 1e-6 {
-                        let corr = dn_clamped - dn;
-                        scaled_d = add3(scaled_d, [n_van[0] * corr, n_van[1] * corr, n_van[2] * corr]);
+                    if w > 1e-4 {
+                        // Outfit Studio "Conform All" local `(T, B, N)` surface-frame transfer:
+                        // fade the normal rotation to pure translation beyond 2.5..4.5 cm so a
+                        // long `offset_van` vector (e.g. on a tube skirt or loose sleeve) never
+                        // swings into a sharp V-fold!
+                        let offset_van = sub3(p, p_van);
+                        let rot_w = 1.0 - smoothstep(0.025, 0.045, dist_van);
+                        let offset_vam = if rot_w > 1e-4 {
+                            let rotated =
+                                rotate_vec_from_to_clamped(offset_van, n_van, n_vam, 0.70710678);
+                            [
+                                offset_van[0] + (rotated[0] - offset_van[0]) * rot_w,
+                                offset_van[1] + (rotated[1] - offset_van[1]) * rot_w,
+                                offset_van[2] + (rotated[2] - offset_van[2]) * rot_w,
+                            ]
+                        } else {
+                            offset_van
+                        };
+                        let p_target = add3(p_vam, offset_vam);
+                        let raw_d = sub3(p_target, p);
+                        let mut scaled_d = [raw_d[0] * w, raw_d[1] * w, raw_d[2] * w];
+                        // Clamp normal component to `[-MAX_REFIT_IN, MAX_REFIT_OUT]` and total
+                        // displacement magnitude to `MAX_REFIT_OUT`.
+                        let dn = dot3(scaled_d, n_van);
+                        let dn_clamped = dn.clamp(-MAX_REFIT_IN, MAX_REFIT_OUT);
+                        if (dn_clamped - dn).abs() > 1e-6 {
+                            let corr = dn_clamped - dn;
+                            scaled_d =
+                                add3(scaled_d, [n_van[0] * corr, n_van[1] * corr, n_van[2] * corr]);
+                        }
+                        let dm2 = dot3(scaled_d, scaled_d);
+                        if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
+                            let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+                            scaled_d = [scaled_d[0] * inv, scaled_d[1] * inv, scaled_d[2] * inv];
+                        }
+                        d = scaled_d;
                     }
-                    let dm2 = dot3(scaled_d, scaled_d);
-                    if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
-                        let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
-                        scaled_d = [scaled_d[0] * inv, scaled_d[1] * inv, scaled_d[2] * inv];
-                    }
-                    d = scaled_d;
                 }
             }
         }
 
-        // Direct VaM anti-penetration floor: guarantees garment stays >= 11 mm outside VaM body
-        // even where Rockstar omitted vanilla skin under a closed top or pants!
-        let p_cand = add3(p, d);
-        if let Some((_q, n_vam, signed_d)) =
-            vam_body.query_penetration(p_cand, n, 0.035, MIN_FABRIC_CLEARANCE)
-        {
-            let push = (MIN_FABRIC_CLEARANCE - signed_d).clamp(0.0, MAX_REFIT_OUT);
+        // Direct VaM anti-penetration floor (up to 2 iterative steps): guarantees garment stays
+        // >= 11 mm outside VaM body even where Rockstar omitted vanilla skin under a closed top,
+        // pants, or tight tube skirt over full VaM glutes!
+        for _ in 0..2 {
+            let p_cand = add3(p, d);
+            let Some((_q, n_vam, signed_d)) =
+                vam_body.query_penetration(p_cand, n, 0.035, MIN_FABRIC_CLEARANCE)
+            else {
+                break;
+            };
+            let push = (MIN_FABRIC_CLEARANCE - signed_d).clamp(0.0, 0.055);
+            if push <= 1e-4 {
+                break;
+            }
             d = add3(d, [n_vam[0] * push, n_vam[1] * push, n_vam[2] * push]);
+            let dm2 = dot3(d, d);
+            if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
+                let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+                d = [d[0] * inv, d[1] * inv, d[2] * inv];
+                break;
+            }
         }
 
         if dot3(d, d) > 1e-8 {
@@ -1064,7 +1111,52 @@ pub fn refit_clothing_geometry(
 
     let mut cur = delta;
     let mut next = vec![[0.0f32; 3]; cn];
-    for _ in 0..5 {
+
+    // Helper: 1-ring spike/outlier clamp — prevents any isolated sleeve cuff, lace, or hem vertex
+    // from jumping wildly ahead of its immediate 1-ring neighbors (`max_dev` meters).
+    let clamp_1ring_spikes = |src: &[[f32; 3]], dst: &mut [[f32; 3]], max_dev: f32| {
+        let max_dev2 = max_dev * max_dev;
+        for c in 0..cn {
+            if ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
+                dst[c] = [0.0; 3];
+                continue;
+            }
+            let nbrs = &adj[c];
+            if nbrs.len() < 2 {
+                dst[c] = src[c];
+                continue;
+            }
+            let mut sx = 0.0f32;
+            let mut sy = 0.0f32;
+            let mut sz = 0.0f32;
+            for &nb in nbrs {
+                let v = src[nb as usize];
+                sx += v[0];
+                sy += v[1];
+                sz += v[2];
+            }
+            let inv = 1.0 / nbrs.len() as f32;
+            let avg = [sx * inv, sy * inv, sz * inv];
+            let diff = sub3(src[c], avg);
+            let d2 = dot3(diff, diff);
+            if d2 > max_dev2 {
+                let scale = max_dev / sqrt_f32(d2);
+                dst[c] = [
+                    avg[0] + diff[0] * scale,
+                    avg[1] + diff[1] * scale,
+                    avg[2] + diff[2] * scale,
+                ];
+            } else {
+                dst[c] = src[c];
+            }
+        }
+    };
+
+    // Clamp raw single-vertex spikes (1.5 cm max jump over 1-ring) before Laplacian relaxation.
+    clamp_1ring_spikes(&cur, &mut next, 0.015);
+    core::mem::swap(&mut cur, &mut next);
+
+    for _ in 0..6 {
         for c in 0..cn {
             if let Some(az) = ankle_guard_z {
                 if canon_pos[c][2] < az {
@@ -1097,7 +1189,8 @@ pub fn refit_clothing_geometry(
     }
 
     // 4. Final anti-penetration floor after smoothing so Laplacian relaxation never lets a tight
-    //    bra cup or skirt pull back inside a VaM breast/glute peak, followed by 1 gentle blend.
+    //    bra cup or tube skirt pull back inside a VaM breast/glute peak, followed by 1-ring spike
+    //    clamping and 2 gentle Laplacian blends (NO spike-locking override!).
     let mut floor_pushed = false;
     for c in 0..cn {
         if let Some(az) = ankle_guard_z {
@@ -1109,56 +1202,47 @@ pub fn refit_clothing_geometry(
         if let Some((_q, n_vam, signed_d)) =
             vam_body.query_penetration(p_cand, canon_nrm[c], 0.030, MIN_FABRIC_CLEARANCE)
         {
-            let push = (MIN_FABRIC_CLEARANCE - signed_d).clamp(0.0, MAX_REFIT_OUT);
+            let push = (MIN_FABRIC_CLEARANCE - signed_d).clamp(0.0, 0.045);
             if push > 1e-4 {
-                cur[c] = add3(cur[c], [n_vam[0] * push, n_vam[1] * push, n_vam[2] * push]);
+                let mut nd = add3(cur[c], [n_vam[0] * push, n_vam[1] * push, n_vam[2] * push]);
+                let dm2 = dot3(nd, nd);
+                if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
+                    let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+                    nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
+                }
+                cur[c] = nd;
                 floor_pushed = true;
             }
         }
     }
     if floor_pushed {
-        for c in 0..cn {
-            let nbrs = &adj[c];
-            if nbrs.is_empty() || ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
-                next[c] = cur[c];
-                continue;
-            }
-            let mut sx = 0.0f32;
-            let mut sy = 0.0f32;
-            let mut sz = 0.0f32;
-            for &nb in nbrs {
-                let v = cur[nb as usize];
-                sx += v[0];
-                sy += v[1];
-                sz += v[2];
-            }
-            let inv = 1.0 / nbrs.len() as f32;
-            let blended = [
-                0.75 * cur[c][0] + 0.25 * (sx * inv),
-                0.75 * cur[c][1] + 0.25 * (sy * inv),
-                0.75 * cur[c][2] + 0.25 * (sz * inv),
-            ];
-            // Keep at least the floor-pushed magnitude along the current displacement direction.
-            let m2 = dot3(cur[c], cur[c]);
-            if m2 > 1e-8 {
-                let m = sqrt_f32(m2);
-                let dir = [cur[c][0] / m, cur[c][1] / m, cur[c][2] / m];
-                let proj = dot3(blended, dir);
-                if proj < m {
-                    let def = m - proj;
-                    next[c] = [
-                        blended[0] + dir[0] * def,
-                        blended[1] + dir[1] * def,
-                        blended[2] + dir[2] * def,
-                    ];
-                } else {
-                    next[c] = blended;
-                }
-            } else {
-                next[c] = blended;
-            }
-        }
+        clamp_1ring_spikes(&cur, &mut next, 0.012);
         core::mem::swap(&mut cur, &mut next);
+        for _ in 0..2 {
+            for c in 0..cn {
+                let nbrs = &adj[c];
+                if nbrs.is_empty() || ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
+                    next[c] = cur[c];
+                    continue;
+                }
+                let mut sx = 0.0f32;
+                let mut sy = 0.0f32;
+                let mut sz = 0.0f32;
+                for &nb in nbrs {
+                    let v = cur[nb as usize];
+                    sx += v[0];
+                    sy += v[1];
+                    sz += v[2];
+                }
+                let inv = 1.0 / nbrs.len() as f32;
+                next[c] = [
+                    0.70 * cur[c][0] + 0.30 * (sx * inv),
+                    0.70 * cur[c][1] + 0.30 * (sy * inv),
+                    0.70 * cur[c][2] + 0.30 * (sz * inv),
+                ];
+            }
+            core::mem::swap(&mut cur, &mut next);
+        }
     }
 
     // 5. Scatter bit-identical canonical displacements back to every garment vertex.
@@ -1251,6 +1335,165 @@ fn patch_10_10_10_normal_preserve_w(orig_word: u32, n: [f32; 3]) -> u32 {
     (orig_word & 0xC000_0000) | q(n[0]) | (q(n[1]) << 10) | (q(n[2]) << 20)
 }
 
+/// Precomputed component-wide welded surface-normal rotation field (`n_before -> n_after`)
+/// across ALL geometries of a garment component so lighting normals stay 100% seamless across
+/// multi-geometry (`grmGeometry`) and UV-island boundaries!
+pub struct JointNormalField {
+    canon_of: Vec<usize>,
+    n_before: Vec<[f32; 3]>,
+    n_after: Vec<[f32; 3]>,
+}
+
+impl JointNormalField {
+    pub fn build(
+        orig_pos: &[[f32; 3]],
+        refitted_pos: &[[f32; 3]],
+        cloth_tris: &[[u32; 3]],
+    ) -> Self {
+        let vn = orig_pos.len();
+        if vn == 0 || refitted_pos.len() != vn || cloth_tris.is_empty() {
+            return Self {
+                canon_of: Vec::new(),
+                n_before: Vec::new(),
+                n_after: Vec::new(),
+            };
+        }
+        // Weld vertices at 1.0 mm so UV-seam & cross-geometry twins share identical surface normals.
+        let mut weld_buckets: BTreeMap<[i32; 3], Vec<usize>> = BTreeMap::new();
+        let mut canon_of = vec![0usize; vn];
+        let mut canon_pos: Vec<[f32; 3]> = Vec::with_capacity(vn);
+        let weld_r2 = 0.001 * 0.001;
+        for i in 0..vn {
+            let p = orig_pos[i];
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                let cid = canon_pos.len();
+                canon_pos.push([0.0; 3]);
+                canon_of[i] = cid;
+                continue;
+            }
+            let bk = weld_key_1mm(p);
+            let mut found = None;
+            's: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(list) = weld_buckets.get(&[bk[0] + dx, bk[1] + dy, bk[2] + dz]) {
+                            for &cid in list {
+                                let d = sub3(p, canon_pos[cid]);
+                                if dot3(d, d) <= weld_r2 {
+                                    found = Some(cid);
+                                    break 's;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(cid) = found {
+                canon_of[i] = cid;
+            } else {
+                let cid = canon_pos.len();
+                canon_pos.push(p);
+                canon_of[i] = cid;
+                weld_buckets.entry(bk).or_default().push(cid);
+            }
+        }
+
+        let cn = canon_pos.len();
+        let mut n_before = vec![[0.0f32; 3]; cn];
+        let mut n_after = vec![[0.0f32; 3]; cn];
+        for &[ia, ib, ic] in cloth_tris {
+            let (a_i, b_i, c_i) = (ia as usize, ib as usize, ic as usize);
+            if a_i >= vn || b_i >= vn || c_i >= vn {
+                continue;
+            }
+            let (pa0, pb0, pc0) = (orig_pos[a_i], orig_pos[b_i], orig_pos[c_i]);
+            let (pa1, pb1, pc1) = (refitted_pos[a_i], refitted_pos[b_i], refitted_pos[c_i]);
+            if !pa0[0].is_finite() || !pb0[0].is_finite() || !pc0[0].is_finite() {
+                continue;
+            }
+            if !pa1[0].is_finite() || !pb1[0].is_finite() || !pc1[0].is_finite() {
+                continue;
+            }
+            let fn0 = cross3(sub3(pb0, pa0), sub3(pc0, pa0));
+            let fn1 = cross3(sub3(pb1, pa1), sub3(pc1, pa1));
+            for &k in &[a_i, b_i, c_i] {
+                let cid = canon_of[k];
+                n_before[cid][0] += fn0[0];
+                n_before[cid][1] += fn0[1];
+                n_before[cid][2] += fn0[2];
+                n_after[cid][0] += fn1[0];
+                n_after[cid][1] += fn1[1];
+                n_after[cid][2] += fn1[2];
+            }
+        }
+        Self { canon_of, n_before, n_after }
+    }
+
+    /// Applies the precomputed component-wide normal rotation to one geometry slice
+    /// `vert_start..vert_start + vn` in its cloned VB.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_to_vb(
+        &self,
+        vb_bytes: &mut [u8],
+        off4: usize,
+        st4: u8,
+        fmt4: u8,
+        vert_start: usize,
+        orig_pos: &[[f32; 3]],
+        refitted_pos: &[[f32; 3]],
+    ) -> usize {
+        let vn = orig_pos.len();
+        if vn == 0
+            || refitted_pos.len() != vn
+            || vert_start + vn > self.canon_of.len()
+            || st4 != 4
+            || (fmt4 != 41 && fmt4 != 24)
+            || off4 < 128
+            || off4.checked_add(vn * 4).is_none_or(|e| e > vb_bytes.len())
+        {
+            return 0;
+        }
+        let mut updated = 0usize;
+        for vi in 0..vn {
+            let d = sub3(refitted_pos[vi], orig_pos[vi]);
+            if dot3(d, d) <= 1e-8 {
+                continue;
+            }
+            let cid = self.canon_of[vert_start + vi];
+            let (Some(nb), Some(na)) = (norm3(self.n_before[cid]), norm3(self.n_after[cid])) else {
+                continue;
+            };
+            if dot3(nb, na) > 0.9999 {
+                continue;
+            }
+            let at = off4 + vi * 4;
+            let orig_word = u32::from_le_bytes([
+                vb_bytes[at],
+                vb_bytes[at + 1],
+                vb_bytes[at + 2],
+                vb_bytes[at + 3],
+            ]);
+            let Some(n_orig) = crate::body_packs::decode_packed_normal_frame(orig_word, fmt4) else {
+                continue;
+            };
+            let n_rot = rotate_vec_from_to_clamped(n_orig, nb, na, 0.5);
+            let Some(n_new) = norm3(n_rot) else {
+                continue;
+            };
+            let new_word = match fmt4 {
+                41 => patch_oct_normal_preserve_tangent(orig_word, n_new),
+                24 => patch_10_10_10_normal_preserve_w(orig_word, n_new),
+                _ => continue,
+            };
+            if new_word != orig_word {
+                vb_bytes[at..at + 4].copy_from_slice(&new_word.to_le_bytes());
+                updated += 1;
+            }
+        }
+        updated
+    }
+}
+
 /// Re-encodes `ch4` normals in a cloned refitted clothing VB by rotating each moved vertex's
 /// original `ch4` normal by the local surface-normal rotation from `orig_pos` -> `refitted_pos`
 /// (preserving authored hard seams, creases, and `fmt4 == 41` UV tangent bits `20..32`).
@@ -1265,125 +1508,8 @@ pub fn reencode_rage9_normals_into_vb(
     refitted_pos: &[[f32; 3]],
     cloth_tris: &[[u32; 3]],
 ) -> usize {
-    let vn = orig_pos.len();
-    if vn == 0
-        || refitted_pos.len() != vn
-        || cloth_tris.is_empty()
-        || st4 != 4
-        || (fmt4 != 41 && fmt4 != 24)
-        || off4 < 128
-        || off4.checked_add(vn * 4).is_none_or(|e| e > vb_bytes.len())
-    {
-        return 0;
-    }
-
-    // Weld vertices at 0.5 mm so UV-seam twins share identical before/after surface normals.
-    let mut weld_buckets: BTreeMap<[i32; 3], Vec<usize>> = BTreeMap::new();
-    let mut canon_of = vec![0usize; vn];
-    let mut canon_pos: Vec<[f32; 3]> = Vec::with_capacity(vn);
-    let weld_r2 = 0.0005 * 0.0005;
-    for i in 0..vn {
-        let p = orig_pos[i];
-        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
-            let cid = canon_pos.len();
-            canon_pos.push([0.0; 3]);
-            canon_of[i] = cid;
-            continue;
-        }
-        let bk = weld_key_half_mm(p);
-        let mut found = None;
-        's: for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(list) = weld_buckets.get(&[bk[0] + dx, bk[1] + dy, bk[2] + dz]) {
-                        for &cid in list {
-                            let d = sub3(p, canon_pos[cid]);
-                            if dot3(d, d) <= weld_r2 {
-                                found = Some(cid);
-                                break 's;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(cid) = found {
-            canon_of[i] = cid;
-        } else {
-            let cid = canon_pos.len();
-            canon_pos.push(p);
-            canon_of[i] = cid;
-            weld_buckets.entry(bk).or_default().push(cid);
-        }
-    }
-
-    let cn = canon_pos.len();
-    let mut n_before = vec![[0.0f32; 3]; cn];
-    let mut n_after = vec![[0.0f32; 3]; cn];
-    for &[ia, ib, ic] in cloth_tris {
-        let (a_i, b_i, c_i) = (ia as usize, ib as usize, ic as usize);
-        if a_i >= vn || b_i >= vn || c_i >= vn {
-            continue;
-        }
-        let (pa0, pb0, pc0) = (orig_pos[a_i], orig_pos[b_i], orig_pos[c_i]);
-        let (pa1, pb1, pc1) = (refitted_pos[a_i], refitted_pos[b_i], refitted_pos[c_i]);
-        if !pa0[0].is_finite() || !pb0[0].is_finite() || !pc0[0].is_finite() {
-            continue;
-        }
-        if !pa1[0].is_finite() || !pb1[0].is_finite() || !pc1[0].is_finite() {
-            continue;
-        }
-        let fn0 = cross3(sub3(pb0, pa0), sub3(pc0, pa0));
-        let fn1 = cross3(sub3(pb1, pa1), sub3(pc1, pa1));
-        for &k in &[a_i, b_i, c_i] {
-            let cid = canon_of[k];
-            n_before[cid][0] += fn0[0];
-            n_before[cid][1] += fn0[1];
-            n_before[cid][2] += fn0[2];
-            n_after[cid][0] += fn1[0];
-            n_after[cid][1] += fn1[1];
-            n_after[cid][2] += fn1[2];
-        }
-    }
-
-    let mut updated = 0usize;
-    for vi in 0..vn {
-        let d = sub3(refitted_pos[vi], orig_pos[vi]);
-        if dot3(d, d) <= 1e-8 {
-            continue;
-        }
-        let cid = canon_of[vi];
-        let (Some(nb), Some(na)) = (norm3(n_before[cid]), norm3(n_after[cid])) else {
-            continue;
-        };
-        if dot3(nb, na) > 0.9999 {
-            continue;
-        }
-        let at = off4 + vi * 4;
-        let orig_word = u32::from_le_bytes([
-            vb_bytes[at],
-            vb_bytes[at + 1],
-            vb_bytes[at + 2],
-            vb_bytes[at + 3],
-        ]);
-        let Some(n_orig) = crate::body_packs::decode_packed_normal_frame(orig_word, fmt4) else {
-            continue;
-        };
-        let n_rot = rotate_vec_from_to_clamped(n_orig, nb, na, 0.5);
-        let Some(n_new) = norm3(n_rot) else {
-            continue;
-        };
-        let new_word = match fmt4 {
-            41 => patch_oct_normal_preserve_tangent(orig_word, n_new),
-            24 => patch_10_10_10_normal_preserve_w(orig_word, n_new),
-            _ => continue,
-        };
-        if new_word != orig_word {
-            vb_bytes[at..at + 4].copy_from_slice(&new_word.to_le_bytes());
-            updated += 1;
-        }
-    }
-    updated
+    let field = JointNormalField::build(orig_pos, refitted_pos, cloth_tris);
+    field.apply_to_vb(vb_bytes, off4, st4, fmt4, 0, orig_pos, refitted_pos)
 }
 
 // ---------------------------------------------------------------------------
@@ -1492,12 +1618,12 @@ pub fn copy_bone_weights_into_vb(
         return BoneWeightCopyStats::default();
     }
 
-    // Weld garment vertices at 0.5 mm so UV-seam twins receive bit-identical bone weights.
+    // Weld garment vertices at 1.0 mm so UV-seam twins receive bit-identical bone weights.
     let mut weld_buckets: BTreeMap<[i32; 3], Vec<usize>> = BTreeMap::new();
     let mut canon_of = vec![0usize; vn];
     let mut canon_pos: Vec<[f32; 3]> = Vec::with_capacity(vn);
     let mut canon_nrm_sum: Vec<[f32; 3]> = Vec::with_capacity(vn);
-    let weld_r2 = 0.0005 * 0.0005;
+    let weld_r2 = 0.001 * 0.001;
     for i in 0..vn {
         let p = refitted_pos[i];
         let n = refitted_nrm.get(i).copied().unwrap_or([0.0; 3]);
@@ -1508,7 +1634,7 @@ pub fn copy_bone_weights_into_vb(
             canon_of[i] = cid;
             continue;
         }
-        let bk = weld_key_half_mm(p);
+        let bk = weld_key_1mm(p);
         let mut found = None;
         's: for dx in -1..=1 {
             for dy in -1..=1 {
@@ -1527,9 +1653,12 @@ pub fn copy_bone_weights_into_vb(
         }
         if let Some(cid) = found {
             canon_of[i] = cid;
-            canon_nrm_sum[cid][0] += n[0];
-            canon_nrm_sum[cid][1] += n[1];
-            canon_nrm_sum[cid][2] += n[2];
+            let s = canon_nrm_sum[cid];
+            if dot3(s, s) < 1e-6 || dot3(s, n) >= -0.25 {
+                canon_nrm_sum[cid][0] += n[0];
+                canon_nrm_sum[cid][1] += n[1];
+                canon_nrm_sum[cid][2] += n[2];
+            }
         } else {
             let cid = canon_pos.len();
             canon_pos.push(p);
@@ -1732,33 +1861,31 @@ pub fn drawable_is_opaque_for_culling(bmask_lod0: u32) -> bool {
     (low & 0x01) != 0 && (low & 0xFE) == 0
 }
 
-/// Minimum vertical span (`28 cm`) and triangle count (`400`) required before an opaque garment
-/// participates in deep-interior VaM body culling.
+/// Minimum core vertical span (`28 cm`, measured across the 5th–95th Z percentiles so hanging
+/// side drawstrings/tassels on short mini skirts do not inflate the span!) and triangle count
+/// (`400`) required before an opaque garment participates in deep-interior VaM body culling.
 ///
-/// Small / intimate garments (thongs, briefs, underwear, bras, bikini tops, straps, belts) are
-/// fully refitted outward onto the VaM body, so skipping culling under them eliminates edge holes
-/// with zero clipping!
+/// Small / intimate / short garments (thongs, briefs, underwear, bras, bikini tops, mini skirts,
+/// straps, belts) are fully refitted outward onto the VaM body, so skipping culling under them
+/// eliminates edge/hem holes with zero clipping!
 pub fn garment_is_large_enough_for_culling(pos: &[[f32; 3]], tri_count: usize) -> bool {
     if tri_count < 400 || pos.is_empty() {
         return false;
     }
-    let mut z_min = f32::MAX;
-    let mut z_max = f32::MIN;
-    let mut any = false;
-    for p in pos {
-        if p[2].is_finite() {
-            z_min = z_min.min(p[2]);
-            z_max = z_max.max(p[2]);
-            any = true;
-        }
+    let mut zs: Vec<f32> = pos.iter().filter_map(|p| p[2].is_finite().then_some(p[2])).collect();
+    if zs.len() < 2 {
+        return false;
     }
-    any && (z_max - z_min) >= 0.28
+    zs.sort_by(|a, b| a.total_cmp(b));
+    let lo_i = (zs.len() * 5) / 100;
+    let hi_i = zs.len() - 1 - lo_i;
+    (zs[hi_i] - zs[lo_i]) >= 0.28
 }
 
-/// Minimum distance from any open or folded garment rim (`4.0 cm`) required before a VaM body
+/// Minimum distance from any open or folded garment rim (`5.5 cm`) required before a VaM body
 /// triangle is eligible for deep-interior culling. Automatically excludes spaghetti straps,
-/// bikini cup rims, folded waistbands, necklines, cuffs, and hems!
-const DEEP_CULL_RIM_MARGIN: f32 = 0.040;
+/// bikini cup rims, short skirt hems, folded waistbands, necklines, and cuffs!
+const DEEP_CULL_RIM_MARGIN: f32 = 0.055;
 
 impl ClothingSurfaceGrid {
     pub fn build(samples: Vec<ClothingSample>) -> Self {
@@ -2369,24 +2496,24 @@ mod tests {
             // Outer front panel (y = +0.12, nrm = +Y)
             ClothingSample { pos: [-0.15, 0.12, 0.00], nrm: [0.0, 1.0, 0.0] },
             ClothingSample { pos: [0.15, 0.12, 0.00], nrm: [0.0, 1.0, 0.0] },
-            ClothingSample { pos: [0.15, 0.12, 0.20], nrm: [0.0, 1.0, 0.0] },
-            ClothingSample { pos: [-0.15, 0.12, 0.20], nrm: [0.0, 1.0, 0.0] },
-            // Folded inner lining sharing the top edge z=0.20 (nrm = -Y)
-            ClothingSample { pos: [-0.15, 0.12, 0.20], nrm: [0.0, -1.0, 0.0] },
-            ClothingSample { pos: [0.15, 0.12, 0.20], nrm: [0.0, -1.0, 0.0] },
-            ClothingSample { pos: [0.15, 0.115, 0.15], nrm: [0.0, -1.0, 0.0] },
-            ClothingSample { pos: [-0.15, 0.115, 0.15], nrm: [0.0, -1.0, 0.0] },
+            ClothingSample { pos: [0.15, 0.12, 0.24], nrm: [0.0, 1.0, 0.0] },
+            ClothingSample { pos: [-0.15, 0.12, 0.24], nrm: [0.0, 1.0, 0.0] },
+            // Folded inner lining sharing the top edge z=0.24 (nrm = -Y)
+            ClothingSample { pos: [-0.15, 0.12, 0.24], nrm: [0.0, -1.0, 0.0] },
+            ClothingSample { pos: [0.15, 0.12, 0.24], nrm: [0.0, -1.0, 0.0] },
+            ClothingSample { pos: [0.15, 0.115, 0.19], nrm: [0.0, -1.0, 0.0] },
+            ClothingSample { pos: [-0.15, 0.115, 0.19], nrm: [0.0, -1.0, 0.0] },
         ];
         let cloth_tris = [[0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6]];
         let grid = ClothingSurfaceGrid::build_with_tris(cloth, &cloth_tris);
 
-        // Tri 0: near folded waistband rim (z = 0.175..0.195, within 2.5 cm of folded top edge) -> KEPT!
+        // Tri 0: near folded waistband rim (z = 0.215..0.235, within 2.5 cm of folded top edge) -> KEPT!
         // Tri 1: exposed skin 15 mm OUTSIDE the garment (y = +0.135 > +0.12) -> KEPT!
-        // Tri 2: deep interior (z = 0.07..0.11, y = +0.115 strictly inside, >= 7 cm from all rims) -> CULLED!
+        // Tri 2: deep interior (z = 0.08..0.11, y = +0.115 strictly inside, >= 8 cm from all rims) -> CULLED!
         let pos = [
-            [-0.02, 0.115, 0.175],
-            [0.02, 0.115, 0.175],
-            [0.00, 0.115, 0.195],
+            [-0.02, 0.115, 0.215],
+            [0.02, 0.115, 0.215],
+            [0.00, 0.115, 0.235],
             [-0.02, 0.135, 0.08],
             [0.02, 0.135, 0.08],
             [0.00, 0.135, 0.11],
@@ -2608,5 +2735,150 @@ mod tests {
         // v3 (8.0 cm): 100% untouched vanilla SPINE2
         assert_eq!(&vb[off16 + 12..off16 + 16], &[255, 0, 0, 0]);
         assert_eq!(&vb[off20 + 12..off20 + 16], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn high_heel_detection_works_with_gta6_pos_x_left_and_neg_x_right_ankles() {
+        // Real GTA VI bind space: skel_l_foot is +X (+0.10), skel_r_foot is -X (-0.10)!
+        let ankle_l = [0.10, 0.0, -0.88];
+        let ankle_r = [-0.10, 0.0, -0.88];
+        let body = [
+            [0.10, 0.02, -0.95],  // left bare sole
+            [0.10, -0.10, -0.95],
+            [-0.10, 0.02, -0.95], // right bare sole
+            [-0.10, -0.10, -0.95],
+        ];
+        let mut heel_shoe = Vec::new();
+        for &sx in &[0.10f32, -0.10] {
+            for k in 0..24 {
+                let t = k as f32 / 23.0;
+                heel_shoe.push(ClothingSample {
+                    pos: [sx, 0.03 - t * 0.18, -0.95 - t * 0.08],
+                    nrm: [0.0, 0.0, 1.0],
+                });
+            }
+        }
+        let det = detect_high_heels(&body, Some(ankle_l), Some(ankle_r), &heel_shoe)
+            .expect("GTA VI +X left / -X right high heels must be detected");
+        assert!(det.left_drop_mm > 45.0 && det.right_drop_mm > 45.0);
+    }
+
+    #[test]
+    fn query_penetration_rejects_opposite_limb_side_and_pushes_deep_glute_out() {
+        // 1. Thin arm: opposite-side triangle faces -X while sleeve vertex sits on +X side with +X normal.
+        let arm_pos = [
+            [-0.02, -0.05, 0.00],
+            [-0.02, 0.05, 0.00],
+            [-0.02, 0.00, 0.10],
+        ];
+        let arm_nrm = [[-1.0, 0.0, 0.0]; 3];
+        let arm_tris = [[0, 1, 2]];
+        let arm_grid = BodySurfaceGrid::build(&arm_pos, &arm_nrm, &arm_tris);
+        // Sleeve vertex at x = +0.03 (+X normal) is 5 cm behind the -X triangle (signed_d = -0.05),
+        // but dot(+X, -X) = -1.0 < 0.25 -> MUST be rejected (zero sleeve spikes!).
+        assert!(
+            arm_grid
+                .query_penetration([0.03, 0.0, 0.04], [1.0, 0.0, 0.0], 0.035, MIN_FABRIC_CLEARANCE)
+                .is_none(),
+            "opposite-side limb triangle must never trigger a penetration spike"
+        );
+
+        // 2. Full VaM glute (+Y normal): outer glute peak at y = +0.16, plus a shallower crease tri
+        //    at y = +0.125 slightly to the side (x = 0.02). A tube skirt vertex at (0, +0.12, 0.05)
+        //    is 4 cm deep inside the outer glute peak -> MUST pick the outer glute peak (signed_d=-0.04),
+        //    not the shallow crease (signed_d=-0.005)!
+        let glute_pos = [
+            // Shallow crease triangle at y = +0.125 (x = 0.015..0.06)
+            [0.015, 0.125, 0.00],
+            [0.060, 0.125, 0.00],
+            [0.030, 0.125, 0.10],
+            // Outer glute peak triangle at y = +0.16 (x = -0.08..0.08)
+            [-0.08, 0.160, 0.00],
+            [0.08, 0.160, 0.00],
+            [0.00, 0.160, 0.10],
+        ];
+        let glute_nrm = [[0.0, 1.0, 0.0]; 6];
+        let glute_tris = [[0, 1, 2], [3, 4, 5]];
+        let glute_grid = BodySurfaceGrid::build(&glute_pos, &glute_nrm, &glute_tris);
+        let (_, _, sd) = glute_grid
+            .query_penetration([0.0, 0.12, 0.04], [0.0, 1.0, 0.0], 0.035, MIN_FABRIC_CLEARANCE)
+            .expect("deep glute penetration must be detected");
+        assert!(
+            sd < -0.035,
+            "must select deepest glute penetration (-0.04), got signed_d={sd}"
+        );
+    }
+
+    #[test]
+    fn mini_skirt_with_hanging_drawstrings_is_excluded_from_deep_culling() {
+        // 400 skirt vertices spanning z = [-0.20..0.00] (20 cm tall mini skirt),
+        // plus 8 hanging drawstring vertices reaching z = -0.36 (raw span 36 cm, core span 20 cm).
+        let mut pos = Vec::with_capacity(408);
+        for i in 0..400 {
+            let z = -0.20 + (i as f32 / 399.0) * 0.20;
+            pos.push([0.10, 0.10, z]);
+        }
+        for i in 0..8 {
+            pos.push([0.15, 0.0, -0.36 + i as f32 * 0.01]);
+        }
+        assert!(
+            !garment_is_large_enough_for_culling(&pos, 600),
+            "short mini skirt with hanging drawstrings must NOT trigger deep-interior culling"
+        );
+    }
+
+    #[test]
+    fn joint_cross_geom_weld_keeps_sub_mm_boundary_and_double_sided_normals_seamless() {
+        let vam_pos = [
+            [-0.15, 0.15, 0.00],
+            [0.15, 0.15, 0.00],
+            [0.15, 0.15, 0.30],
+            [-0.15, 0.15, 0.30],
+        ];
+        let vam_nrm = [[0.0, 1.0, 0.0]; 4];
+        let vam_grid = BodySurfaceGrid::build(&vam_pos, &vam_nrm, &[[0, 1, 2], [0, 2, 3]]);
+        let empty_van = BodySurfaceGrid::build(&[], &[], &[]);
+
+        // Two geometries meeting at x = 0 with 0.8 mm quantization offset (x = -0.0004 vs +0.0004),
+        // plus an inner-lining vertex at the exact same spot with opposite normal (0, -1, 0).
+        let cloth_pos = [
+            [-0.10, 0.13, 0.10],
+            [-0.0004, 0.13, 0.10], // geom 0 seam vert
+            [-0.0004, 0.13, 0.20],
+            [0.0004, 0.13, 0.10],  // geom 1 seam vert (0.8 mm away -> welded!)
+            [0.10, 0.13, 0.10],
+            [0.0004, 0.13, 0.20],
+            [-0.0004, 0.13, 0.10], // opposing inner lining at same spot
+        ];
+        let cloth_nrm = [
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0], // must NOT cancel outer normal!
+        ];
+        let cloth_tris = [[0, 1, 2], [3, 4, 5]];
+        let (refitted, stats) = refit_clothing_geometry(
+            &cloth_pos,
+            &cloth_nrm,
+            &cloth_tris,
+            &empty_van,
+            &vam_grid,
+            Some(-0.88),
+        );
+        assert!(stats.welded_seam_verts >= 3);
+        let dy_geom0 = refitted[1][1] - cloth_pos[1][1];
+        let dy_geom1 = refitted[3][1] - cloth_pos[3][1];
+        assert!(
+            (dy_geom0 - dy_geom1).abs() < 1e-6,
+            "cross-geometry seam verts must move identically: dy0={dy_geom0} dy1={dy_geom1}"
+        );
+        assert!(
+            refitted[1][1] >= 0.159,
+            "must push cleanly outside VaM body despite opposing lining normal, got y={}",
+            refitted[1][1]
+        );
     }
 }

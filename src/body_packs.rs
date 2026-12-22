@@ -5396,6 +5396,7 @@ fn install_pack_on_ped(
     };
     let mut clothing_comps: Vec<ClothingCompInfo> = Vec::new();
     let mut vanilla_feet_comps: Vec<usize> = Vec::new();
+    let mut vanilla_feet_drws: Vec<usize> = Vec::new();
     let mut roles: Vec<(usize, ComponentRole)> = Vec::with_capacity(comp_count);
     let mut cands: Vec<Cand> = Vec::new();
     let mut slot_diag: Vec<String> = Vec::new();
@@ -5739,6 +5740,7 @@ fn install_pack_on_ped(
                         if any && crate::clothing_fit::is_vanilla_feet_component(bb_min, bb_max, az) {
                             is_feet = true;
                             vanilla_feet_comps.push(i);
+                            vanilla_feet_drws.push(drw);
                             viper::log!(
                                 "body_packs: clothing_fit: detected dedicated vanilla feet comp[{i}] (v={vert_cap}, z={:.3}..{:.3}, ankle_z={az:.3})",
                                 bb_min[2],
@@ -7159,10 +7161,129 @@ fn install_pack_on_ped(
             vam_skin_weights,
         );
 
-        // 2. Decode all kept non-toenail clothing geometries, detect high heels, and refit!
+        // 2. Decode ALL geometries of each kept non-toenail clothing component, refit each
+        //    component JOINTLY across all `(mi, gi)` sub-meshes (eliminating multi-geom &
+        //    high-flow seam cracks!), detect high heels, and upload refitted VBs!
         let mut raw_shoe_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
         let mut refitted_cloth_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
         let mut refitted_cloth_tris: Vec<[u32; 3]> = Vec::new();
+
+        // Also feed dedicated vanilla `has_skin` feet vertices below the ankle into
+        // `raw_shoe_samples` so high heels baked into a combined feet+sandal component still
+        // trigger High-Heel Option A (barefoot/flat feet have ~0 mm drop -> zero false triggers).
+        if let Some(az) = ankle_z {
+            for &drw in &vanilla_feet_drws {
+                let lod0 = if plausible(drw) {
+                    try_read::<usize>(drw + nm::DRAWABLE_LODS).unwrap_or(0)
+                } else {
+                    0
+                };
+                let m_arr = if plausible(lod0) {
+                    try_read::<usize>(lod0 + nm::LOD_MODELS).unwrap_or(0)
+                } else {
+                    0
+                };
+                let m_cnt = if plausible(lod0) {
+                    try_read::<u16>(lod0 + nm::LOD_COUNT)
+                        .and_then(clothing_clone_model_count)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if !plausible(m_arr) || m_cnt == 0 {
+                    continue;
+                }
+                for mi in 0..m_cnt {
+                    let mdl = try_read::<usize>(m_arr + mi * 8).unwrap_or(0);
+                    let Some(md) = (plausible(mdl)).then(|| inspect_model(mdl)).flatten() else {
+                        continue;
+                    };
+                    let geoms = try_read::<usize>(mdl + nm::MODEL_GEOMS).unwrap_or(0);
+                    let Some(gcnt) = clothing_clone_geom_count(md.geom_count) else {
+                        continue;
+                    };
+                    if !plausible(geoms) {
+                        continue;
+                    }
+                    for gi in 0..gcnt {
+                        let gptr = try_read::<usize>(geoms + gi * 8).unwrap_or(0);
+                        let Some(ggd) = (plausible(gptr)).then(|| inspect_geometry(gptr)).flatten() else {
+                            continue;
+                        };
+                        if !plausible(ggd.vb) || !plausible(ggd.vdecl) || !plausible(ggd.vb_gpu_addr) {
+                            continue;
+                        }
+                        let gvcl = try_read::<usize>(ggd.vb + nm::VB_CHANNEL_LAYOUT).unwrap_or(0);
+                        if !plausible(gvcl) {
+                            continue;
+                        }
+                        let Some(tpl) = (unsafe { SoaTemplate::from_live(ggd.vdecl, ggd.vb) }) else {
+                            continue;
+                        };
+                        if tpl.strides[0] != 8 {
+                            continue;
+                        }
+                        let off0 = try_read::<u32>(gvcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+                        let vn = ((try_read::<u32>(gvcl + nm::VCL_VERT_COUNT).unwrap_or(0) >> 10)
+                            as usize)
+                            .min(4096);
+                        if vn == 0 || !readable(ggd.vb_gpu_addr, off0 + vn * 8) {
+                            continue;
+                        }
+                        let axis_sel = tpl.header_u32[27];
+                        let lo = [
+                            f32::from_bits(tpl.header_u32[24]),
+                            f32::from_bits(tpl.header_u32[25]),
+                            f32::from_bits(tpl.header_u32[26]),
+                        ];
+                        let sc = [
+                            f32::from_bits(tpl.header_u32[28]),
+                            f32::from_bits(tpl.header_u32[29]),
+                            f32::from_bits(tpl.header_u32[30]),
+                        ];
+                        for vi in 0..vn {
+                            if let (Some(w0), Some(w1)) = (
+                                try_read::<u32>(ggd.vb_gpu_addr + off0 + vi * 8),
+                                try_read::<u32>(ggd.vb_gpu_addr + off0 + vi * 8 + 4),
+                            ) {
+                                let bp = crate::vanilla_skin::decode_rage9_position_bind(
+                                    w0, w1, lo, sc, axis_sel,
+                                );
+                                if bp[2].is_finite() && bp[2] <= az + 0.03 {
+                                    raw_shoe_samples.push(crate::clothing_fit::ClothingSample {
+                                        pos: bp,
+                                        nrm: [0.0; 3],
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        struct DecodedClothingGeom {
+            mi: usize,
+            gi: usize,
+            vb: usize,
+            vb_gpu_addr: usize,
+            off0: usize,
+            off4: usize,
+            st4: u8,
+            fmt4: u8,
+            off16: usize,
+            st16: u8,
+            fmt16: u8,
+            off20: usize,
+            st20: u8,
+            off17: usize,
+            st17: u8,
+            axis_sel: u32,
+            mdl_pal: Vec<u32>,
+            vert_start: usize,
+            vn: usize,
+            local_tris: Vec<[u32; 3]>,
+        }
 
         for cc in &clothing_comps {
             if cc.is_toenail {
@@ -7195,6 +7316,11 @@ fn install_pack_on_ped(
             } else {
                 0
             };
+
+            let mut decoded_geoms: Vec<DecodedClothingGeom> = Vec::new();
+            let mut comp_orig_pos: Vec<[f32; 3]> = Vec::new();
+            let mut comp_orig_nrm: Vec<[f32; 3]> = Vec::new();
+            let mut comp_joint_tris: Vec<[u32; 3]> = Vec::new();
 
             if plausible(m_arr) && m_cnt > 0 {
                 for mi in 0..m_cnt {
@@ -7240,8 +7366,10 @@ fn install_pack_on_ped(
                         let st20 = tpl.strides[20];
                         let off17 = try_read::<u32>(gvcl + nm::VCL_OFFSETS + 17 * 4).unwrap_or(0) as usize;
                         let st17 = tpl.strides[17];
-                        let vn = (gvc as usize).min(16384);
-                        if vn == 0 || !readable(ggd.vb_gpu_addr, off0 + vn * 8) {
+                        // Never truncate a geometry VB (updating lo/scale for a prefix corrupts
+                        // trailing vertices!); allow up to 65536 vertices (u16 meshlet limit).
+                        let vn = gvc as usize;
+                        if vn == 0 || vn > 65536 || !readable(ggd.vb_gpu_addr, off0 + vn * 8) {
                             continue;
                         }
                         let can_read_nrm = st4 == 4
@@ -7258,8 +7386,7 @@ fn install_pack_on_ped(
                             f32::from_bits(tpl.header_u32[29]),
                             f32::from_bits(tpl.header_u32[30]),
                         ];
-                        let mut orig_pos = Vec::with_capacity(vn);
-                        let mut orig_nrm = Vec::with_capacity(vn);
+                        let vert_start = comp_orig_pos.len();
                         let mut local_nrm_ok = false;
                         for vi in 0..vn {
                             let bp = match (
@@ -7284,8 +7411,8 @@ fn install_pack_on_ped(
                             if ankle_z.is_some_and(|az| bp[2].is_finite() && bp[2] <= az + 0.03) {
                                 raw_shoe_samples.push(crate::clothing_fit::ClothingSample { pos: bp, nrm });
                             }
-                            orig_pos.push(bp);
-                            orig_nrm.push(nrm);
+                            comp_orig_pos.push(bp);
+                            comp_orig_nrm.push(nrm);
                         }
                         let md_cpu = if plausible(ggd.meshlet_buf) {
                             try_read::<usize>(ggd.meshlet_buf + nm::SGA_BUF_CPU_PTR).unwrap_or(0)
@@ -7309,9 +7436,9 @@ fn install_pack_on_ped(
                         };
                         if !local_nrm_ok && !local_tris.is_empty() {
                             for &[ia, ib, ic] in &local_tris {
-                                let pa = orig_pos[ia as usize];
-                                let pb = orig_pos[ib as usize];
-                                let pc = orig_pos[ic as usize];
+                                let pa = comp_orig_pos[vert_start + ia as usize];
+                                let pb = comp_orig_pos[vert_start + ib as usize];
+                                let pc = comp_orig_pos[vert_start + ic as usize];
                                 if !pa[0].is_finite() || !pb[0].is_finite() || !pc[0].is_finite() {
                                     continue;
                                 }
@@ -7323,91 +7450,158 @@ fn install_pack_on_ped(
                                     e1[0] * e2[1] - e1[1] * e2[0],
                                 ];
                                 for &k in &[ia, ib, ic] {
-                                    let s = &mut orig_nrm[k as usize];
+                                    let s = &mut comp_orig_nrm[vert_start + k as usize];
                                     s[0] += fnrm[0];
                                     s[1] += fnrm[1];
                                     s[2] += fnrm[2];
                                 }
                             }
                         }
+                        let base_u32 = vert_start as u32;
+                        for &[ia, ib, ic] in &local_tris {
+                            comp_joint_tris.push([base_u32 + ia, base_u32 + ib, base_u32 + ic]);
+                        }
+                        decoded_geoms.push(DecodedClothingGeom {
+                            mi,
+                            gi,
+                            vb: ggd.vb,
+                            vb_gpu_addr: ggd.vb_gpu_addr,
+                            off0,
+                            off4,
+                            st4,
+                            fmt4,
+                            off16,
+                            st16,
+                            fmt16,
+                            off20,
+                            st20,
+                            off17,
+                            st17,
+                            axis_sel,
+                            mdl_pal: mdl_pal.clone(),
+                            vert_start,
+                            vn,
+                            local_tris,
+                        });
+                    }
+                }
+            }
 
-                        let (refitted_pos, rstats) = crate::clothing_fit::refit_clothing_geometry(
-                            &orig_pos,
-                            &orig_nrm,
-                            &local_tris,
-                            &vanilla_body_grid,
-                            &vam_body_grid,
-                            ankle_z,
-                        );
-                        comp_attempted_moved += rstats.moved_verts;
-                        let mut geom_was_refitted = false;
-                        if can_clone_drawable && rstats.moved_verts > 0 {
-                            let vb_elem = try_read::<u32>(ggd.vb + nm::SGA_BUF_ELEM_COUNT).unwrap_or(0);
-                            let vb_stride_raw = try_read::<u16>(ggd.vb + nm::SGA_BUF_STRIDE).unwrap_or(0);
-                            let vb_len = crate::clothing_fit::sga_buf_byte_len(vb_elem, vb_stride_raw);
-                            if vb_len >= off0 + vn * 8
-                                && vb_len <= 16 * 1024 * 1024
-                                && readable(ggd.vb_gpu_addr, vb_len)
-                            {
-                                let mut new_vb = unsafe {
-                                    core::slice::from_raw_parts(ggd.vb_gpu_addr as *const u8, vb_len)
-                                }
-                                .to_vec();
-                                if let Some((blo, bhi)) = crate::clothing_fit::encode_rage9_positions_into_vb(
-                                    &mut new_vb,
-                                    off0,
-                                    &refitted_pos,
-                                    axis_sel,
-                                ) {
-                                    comp_nrm_upd += crate::clothing_fit::reencode_rage9_normals_into_vb(
+            // Refit ALL geometries of this component JOINTLY so every shared boundary vertex
+            // across `grmGeometry` sub-meshes receives bit-identical displacement, 360-degree
+            // Laplacian smoothing, and seamless lighting normals!
+            if !decoded_geoms.is_empty() {
+                let (comp_refitted_pos, rstats) = crate::clothing_fit::refit_clothing_geometry(
+                    &comp_orig_pos,
+                    &comp_orig_nrm,
+                    &comp_joint_tris,
+                    &vanilla_body_grid,
+                    &vam_body_grid,
+                    ankle_z,
+                );
+                comp_attempted_moved = rstats.moved_verts;
+                let joint_nrm_field = if can_clone_drawable && rstats.moved_verts > 0 {
+                    Some(crate::clothing_fit::JointNormalField::build(
+                        &comp_orig_pos,
+                        &comp_refitted_pos,
+                        &comp_joint_tris,
+                    ))
+                } else {
+                    None
+                };
+
+                for dg in &decoded_geoms {
+                    let orig_slice = &comp_orig_pos[dg.vert_start..dg.vert_start + dg.vn];
+                    let orig_nrm_slice = &comp_orig_nrm[dg.vert_start..dg.vert_start + dg.vn];
+                    let refit_slice = &comp_refitted_pos[dg.vert_start..dg.vert_start + dg.vn];
+                    let geom_moved = orig_slice
+                        .iter()
+                        .zip(refit_slice.iter())
+                        .filter(|(a, b)| {
+                            let dx = b[0] - a[0];
+                            let dy = b[1] - a[1];
+                            let dz = b[2] - a[2];
+                            dx * dx + dy * dy + dz * dz > 1e-8
+                        })
+                        .count();
+                    let mut geom_was_refitted = false;
+                    if can_clone_drawable && geom_moved > 0 {
+                        let vb_elem = try_read::<u32>(dg.vb + nm::SGA_BUF_ELEM_COUNT).unwrap_or(0);
+                        let vb_stride_raw = try_read::<u16>(dg.vb + nm::SGA_BUF_STRIDE).unwrap_or(0);
+                        let vb_len = crate::clothing_fit::sga_buf_byte_len(vb_elem, vb_stride_raw);
+                        if vb_len >= dg.off0 + dg.vn * 8
+                            && vb_len <= 16 * 1024 * 1024
+                            && readable(dg.vb_gpu_addr, vb_len)
+                        {
+                            let mut new_vb = unsafe {
+                                core::slice::from_raw_parts(dg.vb_gpu_addr as *const u8, vb_len)
+                            }
+                            .to_vec();
+                            if let Some((blo, bhi)) = crate::clothing_fit::encode_rage9_positions_into_vb(
+                                &mut new_vb,
+                                dg.off0,
+                                refit_slice,
+                                dg.axis_sel,
+                            ) {
+                                if let Some(ref nf) = joint_nrm_field {
+                                    comp_nrm_upd += nf.apply_to_vb(
                                         &mut new_vb,
-                                        off4,
-                                        st4,
-                                        fmt4,
-                                        &orig_pos,
-                                        &refitted_pos,
-                                        &local_tris,
+                                        dg.off4,
+                                        dg.st4,
+                                        dg.fmt4,
+                                        dg.vert_start,
+                                        orig_slice,
+                                        refit_slice,
                                     );
+                                }
+                                // Skip overwriting `ch16`/`ch20` bone weights on high-flow cloth
+                                // physics garments (`cc.has_cloth`) so cloth simulation and
+                                // multi-geom boundaries never diverge during motion!
+                                if !cc.has_cloth {
                                     let wstats = crate::clothing_fit::copy_bone_weights_into_vb(
                                         &mut new_vb,
-                                        off16,
-                                        st16,
-                                        fmt16,
-                                        off20,
-                                        st20,
-                                        off17,
-                                        st17,
-                                        &mdl_pal,
-                                        &refitted_pos,
-                                        &orig_nrm,
+                                        dg.off16,
+                                        dg.st16,
+                                        dg.fmt16,
+                                        dg.off20,
+                                        dg.st20,
+                                        dg.off17,
+                                        dg.st17,
+                                        &dg.mdl_pal,
+                                        refit_slice,
+                                        orig_nrm_slice,
                                         &vam_body_grid,
                                         ankle_z,
                                     );
                                     comp_w_copied += wstats.copied_verts;
                                     comp_w_blended += wstats.blended_verts;
-                                    comp_geoms_refit.push((mi, gi, new_vb, blo, bhi));
-                                    comp_moved += rstats.moved_verts;
-                                    comp_out_mm = comp_out_mm.max(rstats.max_out_mm);
-                                    comp_in_mm = comp_in_mm.max(rstats.max_in_mm);
-                                    geom_was_refitted = true;
                                 }
-                            } else {
-                                viper::log!(
-                                    "body_packs: clothing_fit: skipped VB clone comp[{}] m={mi} g={gi} (vb_elem={vb_elem} raw_st={vb_stride_raw:#x} vb_len={vb_len} off0={off0} vn={vn})",
-                                    cc.idx,
-                                );
+                                comp_geoms_refit.push((dg.mi, dg.gi, new_vb, blo, bhi));
+                                comp_moved += geom_moved;
+                                comp_out_mm = comp_out_mm.max(rstats.max_out_mm);
+                                comp_in_mm = comp_in_mm.max(rstats.max_in_mm);
+                                geom_was_refitted = true;
                             }
+                        } else {
+                            viper::log!(
+                                "body_packs: clothing_fit: skipped VB clone comp[{}] m={} g={} (vb_elem={vb_elem} raw_st={vb_stride_raw:#x} vb_len={vb_len} off0={} vn={})",
+                                cc.idx,
+                                dg.mi,
+                                dg.gi,
+                                dg.off0,
+                                dg.vn,
+                            );
                         }
+                    }
 
-                        // Collect the ACTUALLY DRAWN geometry positions (refitted if cloned, stock
-                        // otherwise) so deep-interior culling never disagrees with what renders!
-                        let active_pos = if geom_was_refitted { &refitted_pos } else { &orig_pos };
-                        let base_idx = comp_cull_pos.len() as u32;
-                        comp_cull_pos.extend_from_slice(active_pos);
-                        comp_cull_nrm.extend_from_slice(&orig_nrm);
-                        for [ia, ib, ic] in local_tris {
-                            comp_cull_tris.push([base_idx + ia, base_idx + ib, base_idx + ic]);
-                        }
+                    // Collect the ACTUALLY DRAWN geometry positions (refitted if cloned, stock
+                    // otherwise) so deep-interior culling never disagrees with what renders!
+                    let active_pos = if geom_was_refitted { refit_slice } else { orig_slice };
+                    let base_idx = comp_cull_pos.len() as u32;
+                    comp_cull_pos.extend_from_slice(active_pos);
+                    comp_cull_nrm.extend_from_slice(orig_nrm_slice);
+                    for &[ia, ib, ic] in &dg.local_tris {
+                        comp_cull_tris.push([base_idx + ia, base_idx + ib, base_idx + ic]);
                     }
                 }
             }
