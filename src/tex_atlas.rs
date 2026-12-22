@@ -408,6 +408,35 @@ fn blit_tile_with_bleed(
     }
 }
 
+/// Flat RAGE9 tangent-space normal (`[128, 128, 255, 128]`): reads flat under RG (BC5),
+/// AG (DXT5nm, X in alpha), and RGB decoders alike.
+pub const FLAT_NORMAL_RAGE9: [u8; 4] = [128, 128, 255, 128];
+
+/// Converts a decoded glTF 2.0 / VRM tangent-space normal pixel (OpenGL `+Y = up`, `[R, G, B, A]`)
+/// into RAGE9 `BumpSampler` format:
+/// 1. Flips Y from OpenGL `+Y` to DirectX/RAGE9 `-Y` (`+G = +V` downward, matching
+///    `compute_uv_tangents`'s `B = dP/dV` bitangent and GTA VI's ped shader).
+/// 2. Re-normalizes `(nx, ny, nz)` (clamping `nz >= 0.05` so resampled/compressed texels stay
+///    valid unit vectors pointing outward).
+/// 3. Dual-packs X into BOTH `R` and `A` (`[rx, gy, bz, rx]`), so RAGE9 reads the exact same
+///    normal whether the shader unpacks `RG` (BC5 `.xy`), `AG` (DXT5nm `.wy`), or `RGB` (`.xyz`)!
+#[inline]
+pub fn encode_rage9_normal_px(px: [u8; 4]) -> [u8; 4] {
+    // Fast exact path for flat neutral pixels.
+    if (px[0] == 128 || px[0] == 127) && (px[1] == 128 || px[1] == 127) && px[2] >= 250 {
+        return FLAT_NORMAL_RAGE9;
+    }
+    let nx = (px[0] as f32 / 255.0) * 2.0 - 1.0;
+    let ny = -((px[1] as f32 / 255.0) * 2.0 - 1.0);
+    let nz = ((px[2] as f32 / 255.0) * 2.0 - 1.0).max(0.05);
+    let len = viper::glb::sqrt_f32(nx * nx + ny * ny + nz * nz).max(1e-6);
+    let inv = 1.0 / len;
+    let rx = ((nx * inv * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    let gy = ((ny * inv * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    let bz = ((nz * inv * 0.5 + 0.5) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    [rx, gy, bz, rx]
+}
+
 /// Converts an emissive RGB multiplier (which may exceed 1.0 via `KHR_materials_emissive_strength`)
 /// into an opaque RGBA8 color for the emissive atlas.
 #[inline]
@@ -622,7 +651,7 @@ pub fn build_material_atlas_with_blend_and_emissive(
             let dec = tex_decode::decode_image_rgba8_max(&img.bytes, 1024)?;
             let mut rgba = Vec::with_capacity(dec.pixels.len() * 4);
             for px in dec.pixels {
-                rgba.extend_from_slice(&px);
+                rgba.extend_from_slice(&encode_rage9_normal_px(px));
             }
             Some((dec.width, dec.height, rgba))
         });
@@ -694,7 +723,7 @@ pub fn build_material_atlas_with_blend_and_emissive(
     let mut normal_atlas = any_normal.then(|| {
         let mut buf = vec![0u8; (aux_dim as usize) * (aux_dim as usize) * 4];
         for px in buf.chunks_exact_mut(4) {
-            px.copy_from_slice(&[128, 128, 255, 255]);
+            px.copy_from_slice(&FLAT_NORMAL_RAGE9);
         }
         buf
     });
@@ -749,12 +778,16 @@ pub fn build_material_atlas_with_blend_and_emissive(
             let n_cell_y = row * aux_cell_size;
             let n_px = if let Some(ref nimg) = mat.normal_image {
                 if let Some(dec) = tex_decode::decode_image_rgba8_max(&nimg.bytes, aux_inner_size) {
-                    resample_tile(&dec, aux_inner_size, aux_inner_size, None, true)
+                    let mut resampled = resample_tile(&dec, aux_inner_size, aux_inner_size, None, true);
+                    for px in &mut resampled {
+                        *px = encode_rage9_normal_px(*px);
+                    }
+                    resampled
                 } else {
-                    vec![[128u8, 128, 255, 255]; (aux_inner_size * aux_inner_size) as usize]
+                    vec![FLAT_NORMAL_RAGE9; (aux_inner_size * aux_inner_size) as usize]
                 }
             } else {
-                vec![[128u8, 128, 255, 255]; (aux_inner_size * aux_inner_size) as usize]
+                vec![FLAT_NORMAL_RAGE9; (aux_inner_size * aux_inner_size) as usize]
             };
             blit_tile_with_bleed(
                 natlas,
@@ -1272,5 +1305,25 @@ mod fidelity {
         // The remapped UVs (f32 pairs), to match against a live dump of the game's vertex buffers.
         let uv_bytes: Vec<u8> = res.asset.uvs.iter().flat_map(|uv| uv.iter().flat_map(|f| f.to_le_bytes())).collect();
         fs::write(std::format!("{out}/atlas_uvs.f32"), uv_bytes).unwrap();
+    }
+
+    #[test]
+    fn encode_rage9_normal_px_flips_opengl_y_and_dual_packs_x_into_alpha() {
+        // Flat glTF normal (alpha=255) must become FLAT_NORMAL_RAGE9 ([128, 128, 255, 128])
+        // so AG (DXT5nm), RG (BC5), and RGB decoders all see (0, 0, +1).
+        assert_eq!(encode_rage9_normal_px([128, 128, 255, 255]), FLAT_NORMAL_RAGE9);
+        assert_eq!(encode_rage9_normal_px([127, 127, 255, 255]), FLAT_NORMAL_RAGE9);
+
+        // OpenGL +Y normal (G=220, tilting upward) must flip to DirectX -Y (G < 128) and keep A == R.
+        let up = encode_rage9_normal_px([128, 220, 200, 255]);
+        assert_eq!(up[0], up[3], "X must be dual-packed in R and A: {up:?}");
+        assert!(up[1] < 100, "OpenGL +Y must flip to DirectX -Y: {up:?}");
+        assert!(up[2] > 128, "Z must remain outward: {up:?}");
+
+        // Tilted +X normal (R=220) must put +X in BOTH R and A (A == R > 180).
+        let right = encode_rage9_normal_px([220, 128, 200, 255]);
+        assert_eq!(right[0], right[3], "X must be dual-packed in R and A: {right:?}");
+        assert!(right[0] > 180 && right[3] > 180, "expected +X in R and A: {right:?}");
+        assert!((right[1] as i32 - 128).abs() <= 2, "Y should stay ~neutral: {right:?}");
     }
 }

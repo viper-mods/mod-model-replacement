@@ -2061,6 +2061,7 @@ pub struct EnhancedAvatarSwap {
     sg_map_last: Vec<(usize, usize, usize)>,
     lender_block_logged: Option<[u8; 0x80]>,
     saved_bucket_masks: Vec<(usize, [u32; 4])>,
+    saved_model_masks: Vec<(usize, u8)>,
     saved_hidden_masks: Vec<(usize, [u32; 2])>,
     saved_comp_flags: Vec<(usize, u8)>,
     saved_geom_shaders: Vec<(usize, u16)>,
@@ -3489,8 +3490,9 @@ impl EnhancedAvatarSwap {
                     overflow = true;
                     continue;
                 };
-                // NOTE: keep `build_native_vb`'s default tangent frame on `avatar_swap` while
-                // `FLAT_NORMAL_RGBA` is bound so mirrored UV seams never develop dark bands.
+                if baked_normal.is_some() {
+                    patch_vb_uv_tangents(&mut vb, &tpl, &p_vs, &p_n, &p_uv, &local_idx);
+                }
                 if baked_emissive.is_some() {
                     crate::emissive::enable_vb_emissive_ch25_alpha(&mut vb, &tpl, p_vs.len());
                 }
@@ -4467,11 +4469,19 @@ impl EnhancedAvatarSwap {
         } else {
             solid(tex_name, [255, 255, 255, 255])
         };
-        // 11. Queue diffuse atlas, clean flat normal (avoids RAGE9 `BumpSampler` channel/OpenGL-Y
-        //     mismatch and 256px normal-atlas pixelation on multi-material avatars), neutral spec,
+        // 11. Queue diffuse atlas, RAGE9-encoded normal atlas (dual RG+AG packed, DX -Y, linear
+        //     R8G8B8A8_UNORM via `g.create_texture`!) or flat normal fallback, neutral spec,
         //     optional emissive atlas, and 3 overlay-neutralizing maps!
-        let _ = baked_normal;
-        let pending_bump = solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA);
+        let pending_bump = if let Some((w, h, px)) = baked_normal {
+            viper::log!(
+                "model-replacement: uploading custom RAGE9 normal map {w}x{h} (RG+AG dual-packed, DX -Y, UV-aligned octahedral tangents)"
+            );
+            g.create_texture(&format!("{tex_name}_n"), w, h, &px)
+                .ok()
+                .or_else(|| solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA))
+        } else {
+            solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA)
+        };
         let pending_spec = solid(&format!("{tex_name}_s"), [64, 96, 220, 255]);
         let pending_emissive = baked_emissive.and_then(|(w, h, px)| {
             g.create_texture(&format!("{tex_name}_e"), w, h, &px).ok()
@@ -4516,6 +4526,7 @@ impl EnhancedAvatarSwap {
             sg_map_last: pack_sg_overrides.clone(),
             lender_block_logged: None,
             saved_bucket_masks,
+            saved_model_masks: Vec::new(),
             saved_hidden_masks,
             saved_comp_flags,
             saved_geom_shaders,
@@ -5056,6 +5067,50 @@ impl EnhancedAvatarSwap {
                 if let Some(em_sh) = crate::emissive::build_ped_emissive_shader(
                     diff_ptr, bump_ptr, spec_ptr, em_ptr, n_detail, n_bump, n_zero, nits,
                 ) {
+                    // Inherit the host ped shader's / drawable's upper sub-bucket render-pass mask
+                    // (`0x7F00`: CSM directional sun shadows, paraboloid/local shadows, reflections,
+                    // RT passes) onto `em_sh + 0x3C` BEFORE swapping `em_sh` into any shader group!
+                    // `InitFromEffect` leaves `*(u32*)(em_sh + 0x3C)` at `0x0000_0001` (opaque
+                    // bucket 0 only, zero shadow sub-buckets), which broke shadows on emissive VRMs.
+                    let mut orig_sh_bmask: Option<u32> = None;
+                    let mut orig_sh_tail: Option<[u8; 8]> = None;
+                    'find_orig_sh: for &sg in &sgs {
+                        if !plausible(sg) || !crate::live_ptrs::is_readable(sg + nm::SG_COUNT, 2) {
+                            continue;
+                        }
+                        let sh_arr = unsafe { rd::<usize>(sg + nm::SG_SHADERS) };
+                        let sh_cnt = (unsafe { rd::<u16>(sg + nm::SG_COUNT) } as usize).min(64);
+                        if sh_cnt == 0 || !plausible(sh_arr) || !crate::live_ptrs::is_readable(sh_arr, sh_cnt * 8) {
+                            continue;
+                        }
+                        for si in 0..sh_cnt {
+                            let cand_sh = unsafe { rd::<usize>(sh_arr + si * 8) };
+                            if plausible(cand_sh) && cand_sh != em_sh {
+                                if let Some(m) = crate::emissive::shader_bucket_mask_u32(cand_sh) {
+                                    orig_sh_bmask = Some(m);
+                                    orig_sh_tail = crate::emissive::shader_tail_bytes(cand_sh);
+                                    break 'find_orig_sh;
+                                }
+                            }
+                        }
+                    }
+                    let host_drw_bmask: Option<u32> = self.host_drws.iter().find_map(|&(_, d)| {
+                        (plausible(d) && crate::live_ptrs::is_readable(d + nm::DRAWABLE_BUCKET_MASKS, 4))
+                            .then(|| unsafe { rd::<u32>(d + nm::DRAWABLE_BUCKET_MASKS) })
+                            .filter(|&m| m != 0)
+                    });
+                    let em_bmask_before = crate::emissive::shader_bucket_mask_u32(em_sh).unwrap_or(1);
+                    let em_tail_before = crate::emissive::shader_tail_bytes(em_sh);
+                    let merged_bmask = crate::emissive::merge_ped_shader_bucket_mask(
+                        em_bmask_before,
+                        orig_sh_bmask,
+                        host_drw_bmask,
+                    );
+                    if merged_bmask != em_bmask_before {
+                        let _ = crate::emissive::set_shader_bucket_mask_u32(em_sh, merged_bmask);
+                    }
+                    let bucket_mask_lo = (merged_bmask & 0xFF) as u8;
+
                     // Remove host SGs from `ped_tex::PACK_MAP` BEFORE installing `em_sh` so the
                     // render-thread `setter_hook` does not concurrently call `SetTextureByHash`
                     // on our owned `ped_standard_emissive_layer` shader or clobber its zeroed
@@ -5087,13 +5142,12 @@ impl EnhancedAvatarSwap {
                             }
                         }
                     }
-                    let bucket_mask = crate::emissive::shader_bucket_mask(em_sh) as u32;
                     for &(_, d) in &self.host_drws {
                         if plausible(d) && pal_mem_writable(d + nm::DRAWABLE_BUCKET_MASKS, 16) {
                             let masks = unsafe { rd::<[u32; 4]>(d + nm::DRAWABLE_BUCKET_MASKS) };
                             let mut new_masks = masks;
                             for m in new_masks.iter_mut().filter(|m| **m != 0) {
-                                *m |= bucket_mask;
+                                *m |= merged_bmask;
                             }
                             if new_masks != masks {
                                 if !self.saved_bucket_masks.iter().any(|&(dd, _)| dd == d) {
@@ -5102,11 +5156,36 @@ impl EnhancedAvatarSwap {
                                 unsafe { wr::<[u32; 4]>(d + nm::DRAWABLE_BUCKET_MASKS, new_masks) };
                             }
                         }
+                        if plausible(d) && crate::live_ptrs::is_readable(d + nm::DRAWABLE_LODS, 8) {
+                            let lod0 = unsafe { rd::<usize>(d + nm::DRAWABLE_LODS) };
+                            if plausible(lod0) && crate::live_ptrs::is_readable(lod0, 16) {
+                                let models = unsafe { rd::<usize>(lod0 + nm::LOD_MODELS) };
+                                let mcnt = (unsafe { rd::<u16>(lod0 + nm::LOD_COUNT) } as usize).min(16);
+                                if mcnt > 0
+                                    && plausible(models)
+                                    && crate::live_ptrs::is_readable(models, mcnt * 8)
+                                {
+                                    for mi in 0..mcnt {
+                                        let m = unsafe { rd::<usize>(models + mi * 8) };
+                                        if plausible(m) && pal_mem_writable(m + nm::MODEL_MASK, 1) {
+                                            let old_mm = unsafe { rd::<u8>(m + nm::MODEL_MASK) };
+                                            let new_mm = old_mm | bucket_mask_lo;
+                                            if new_mm != old_mm {
+                                                if !self.saved_model_masks.iter().any(|&(mm, _)| mm == m) {
+                                                    self.saved_model_masks.push((m, old_mm));
+                                                }
+                                                unsafe { wr::<u8>(m + nm::MODEL_MASK, new_mm) };
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     self.custom_emissive_shader = Some(em_sh);
                     self.last_emissive_nits = nits;
                     viper::log!(
-                        "model-replacement: emissive shader active (ped_standard_emissive_layer={em_sh:#x}, emissive_tex={em_ptr:#x}, clock={h:02}:{m:02}, nits={nits:.1}, bmask={bucket_mask:#x}, swapped={swapped} slot(s))"
+                        "model-replacement: emissive shader active (ped_standard_emissive_layer={em_sh:#x}, emissive_tex={em_ptr:#x}, clock={h:02}:{m:02}, nits={nits:.1}, bmask={em_bmask_before:#x}->{merged_bmask:#x}, orig_sh_bmask={orig_sh_bmask:#x?}, em_tail={em_tail_before:02x?}, orig_tail={orig_sh_tail:02x?}, swapped={swapped} slot(s))"
                     );
                 } else {
                     viper::log!(
@@ -5474,6 +5553,11 @@ impl EnhancedAvatarSwap {
                     unsafe { wr::<[u32; 4]>(drw + nm::DRAWABLE_BUCKET_MASKS, orig_bm) };
                 }
             }
+            for (model, orig_mm) in self.saved_model_masks.drain(..) {
+                if pal_mem_writable(model + nm::MODEL_MASK, 1) {
+                    unsafe { wr::<u8>(model + nm::MODEL_MASK, orig_mm) };
+                }
+            }
             for p in &self.parts {
                 p.restore();
             }
@@ -5584,6 +5668,7 @@ impl EnhancedAvatarSwap {
         self.glb_fallback_parents.clear();
         self.saved_meta.clear();
         self.saved_bucket_masks.clear();
+        self.saved_model_masks.clear();
         self.saved_hidden_masks.clear();
         self.saved_comp_flags.clear();
         self.sga_bufs.clear();

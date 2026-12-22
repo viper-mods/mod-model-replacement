@@ -150,6 +150,36 @@ pub fn extract_glb_emissive_materials(glb_bytes: &[u8]) -> Vec<GlbEmissiveMat> {
     }
 }
 
+/// Default RAGE9 ped sub-bucket render-pass mask (`0x7F00`: GBuffer, CSM sun shadow cascades,
+/// paraboloid/local shadows, cubemap/mirror/water reflections, and RT passes).
+pub const DEFAULT_PED_SUB_BUCKET_MASK: u32 = 0x7F00;
+
+/// Merges a freshly initialized `ped_standard_emissive_layer` shader's low draw-bucket byte
+/// (`0x0000_00FF`, typically `0x01` = opaque bucket 0) with the host ped's upper sub-bucket
+/// render-pass mask (`0xFFFF_FF00`, typically `0x7F00` on GTA VI peds).
+///
+/// `grmShader::InitFromEffect` initializes `*(u32*)(shader + 0x3C)` from a zeroed 64-byte struct
+/// with only the low draw-bucket bit (`0x0000_0001`), omitting the ped's shadow-cascade / reflection
+/// sub-bucket bits (`0x7F00`). Inheriting those upper bits preserves full shadow casting & receiving
+/// when `ped_standard_emissive_layer` replaces a vanilla ped shader.
+#[inline]
+pub fn merge_ped_shader_bucket_mask(
+    em_mask: u32,
+    host_shader_mask: Option<u32>,
+    host_drawable_mask: Option<u32>,
+) -> u32 {
+    let lo = if (em_mask & 0xFF) != 0 { em_mask & 0xFF } else { 1 };
+    let hi_em = em_mask & 0xFFFF_FF00;
+    let hi_sh = host_shader_mask.unwrap_or(0) & 0xFFFF_FF00;
+    let hi_drw = host_drawable_mask.unwrap_or(0) & 0xFFFF_FF00;
+    let hi = if (hi_em | hi_sh | hi_drw) != 0 {
+        hi_em | hi_sh | hi_drw
+    } else {
+        DEFAULT_PED_SUB_BUCKET_MASK
+    };
+    lo | hi
+}
+
 /// Verified GTA VI RAGE9 `ped_standard_emissive_layer` sampler & constant hashes.
 pub const EMISSIVE_TEX_PRIMARY: u32 = 0xAD65_ABA5;
 pub const EMISSIVE_TEX_ALT: u32 = 0x8E0D_63EE;
@@ -274,9 +304,32 @@ mod r9 {
         ptr(t.checked_add(GRC_TEXTURE_VIEW)?)
     }
 
-    /// Returns `grmShader::m_BucketMask` (`*(shader + 60)`), defaulting to `1`.
+    /// Returns the low byte of `grmShader::m_DrawBucketMask` (`*(u8*)(shader + 0x3C)`), defaulting to `1`.
     pub fn shader_bucket_mask(shader: usize) -> u8 {
         rd::<u8>(shader + SHADER_BUCKET_MASK).unwrap_or(1)
+    }
+
+    /// Returns the full 32-bit `grmShader::m_DrawBucketMask` (`*(u32*)(shader + 0x3C)`),
+    /// containing both the low draw-bucket byte (`0x00..0xFF`) and the upper sub-bucket render-pass
+    /// mask (`0x7F00` on GTA VI peds for CSM/local shadows & reflections).
+    pub fn shader_bucket_mask_u32(shader: usize) -> Option<u32> {
+        rd::<u32>(shader + SHADER_BUCKET_MASK)
+    }
+
+    /// Writes the full 32-bit `grmShader::m_DrawBucketMask` (`*(u32*)(shader + 0x3C)`) on an owned
+    /// shader instance so shadow/reflection passes match the host ped's sub-bucket mask.
+    pub fn set_shader_bucket_mask_u32(shader: usize, mask: u32) -> bool {
+        let dst = shader + SHADER_BUCKET_MASK;
+        if !is_writable(dst, 4) {
+            return false;
+        }
+        unsafe { core::ptr::write_unaligned(dst as *mut u32, mask) };
+        true
+    }
+
+    /// Reads the last 8 bytes (`+0x38..+0x40`) of a `grmShader` for diagnostic logging.
+    pub fn shader_tail_bytes(shader: usize) -> Option<[u8; 8]> {
+        rd::<[u8; 8]>(shader + 0x38)
     }
 
     fn joaat_lower(s: &str) -> u32 {
@@ -392,12 +445,31 @@ mod r9 {
         let tpl = ptr(shader + nm::SHADER_TEMPLATE)?;
         let vars = ptr(tpl)?;
         let n = rd::<u8>(vars + EFFECT_LOCAL_COUNT)? as usize;
+        if n == 0 {
+            return None;
+        }
         let locals = ptr(vars + EFFECT_LOCALS)?;
+        let total_bytes = n.checked_mul(16)?;
+        if !crate::live_ptrs::is_readable(locals, total_bytes) {
+            return None;
+        }
         for i in 0..n {
             let e = locals + i * 16;
-            let (h, h2, t) = (rd::<u32>(e)?, rd::<u32>(e + 4)?, rd::<u8>(e + 12)?);
+            let (h, h2, t) = unsafe {
+                (
+                    core::ptr::read_unaligned(e as *const u32),
+                    core::ptr::read_unaligned((e + 4) as *const u32),
+                    core::ptr::read_unaligned((e + 12) as *const u8),
+                )
+            };
             if t == var_type && (h == hash || h2 == hash) {
-                return Some((rd::<u16>(e + 8)?, rd::<u16>(e + 10)?));
+                let (s0, s1) = unsafe {
+                    (
+                        core::ptr::read_unaligned((e + 8) as *const u16),
+                        core::ptr::read_unaligned((e + 10) as *const u16),
+                    )
+                };
+                return Some((s0, s1));
             }
         }
         None
@@ -438,15 +510,20 @@ mod r9 {
         let Some(locals) = ptr(vars + EFFECT_LOCALS) else {
             return 0;
         };
+        let Some(total_bytes) = n.checked_mul(16) else {
+            return 0;
+        };
+        if total_bytes == 0 || !crate::live_ptrs::is_readable(locals, total_bytes) {
+            return 0;
+        }
         let mut filled = 0usize;
         for i in 0..n {
             let e = locals + i * 16;
-            if rd::<u8>(e + 12) != Some(0) {
+            let t = unsafe { core::ptr::read_unaligned((e + 12) as *const u8) };
+            if t != 0 {
                 continue;
             }
-            let Some(slot) = rd::<u16>(e + 8) else {
-                continue;
-            };
+            let slot = unsafe { core::ptr::read_unaligned((e + 8) as *const u16) };
             if crate::sga_flush::safe_instance_get_texture_view(data, slot) == Some(0) {
                 if unsafe {
                     crate::sga_flush::safe_shader_set_texture_by_slot(shader, slot, 0, fallback_view, 0)
@@ -516,6 +593,15 @@ mod r9 {
     pub fn shader_bucket_mask(_shader: usize) -> u8 {
         1
     }
+    pub fn shader_bucket_mask_u32(_shader: usize) -> Option<u32> {
+        None
+    }
+    pub fn set_shader_bucket_mask_u32(_shader: usize, _mask: u32) -> bool {
+        false
+    }
+    pub fn shader_tail_bytes(_shader: usize) -> Option<[u8; 8]> {
+        None
+    }
     pub fn create_shader_from_effect(_effect_name: &str) -> Option<usize> {
         None
     }
@@ -531,8 +617,9 @@ mod r9 {
 }
 
 pub use r9::{
-    create_shader_from_effect, fill_null_texture_slots, shader_bucket_mask, shader_set_constant,
-    shader_set_texture, texture_view_of, GRC_TEXTURE_VIEW,
+    create_shader_from_effect, fill_null_texture_slots, set_shader_bucket_mask_u32,
+    shader_bucket_mask, shader_bucket_mask_u32, shader_set_constant, shader_set_texture,
+    shader_tail_bytes, texture_view_of, GRC_TEXTURE_VIEW,
 };
 
 /// Cloth-ribbing / detail-layer uniforms on `ped_standard_emissive_layer` that must be zeroed so
@@ -550,6 +637,7 @@ const HASH_DIFFUSE: u32 = 0xC8E8_C282;
 const HASH_BUMP: u32 = 0xD7C3_8241;
 const HASH_SPEC: u32 = 0xC1C0_1CC4;
 const HASH_INDEX_PICTURE: u32 = 0xCDB6_A6B5;
+const HASH_BUMPINESS: u32 = 0xF671_2B81;
 
 /// Instantiates and configures a `ped_standard_emissive_layer` `grmShader*` for an emissive
 /// `.glb`/`.vrm` avatar, binding all PBR + emissive textures, zeroing vanilla cloth-ribbing
@@ -613,6 +701,9 @@ pub fn build_ped_emissive_shader(
     let c_mult = shader_set_constant(sh, EMISSIVE_MULTIPLIER, &[55.0]);
     let c_on = shader_set_constant(sh, EMISSIVE_LAYER_ALWAYS_ON, &[nits]);
     let c_tint = shader_set_constant(sh, EMISSIVE_LAYER_TINT, &[1.0, 1.0, 1.0]);
+    if bump_tex.is_some() {
+        let _ = shader_set_constant(sh, HASH_BUMPINESS, &[1.0]);
+    }
     // Safety pass: guarantee zero NULL texture views on the newly created shader.
     let filled = fill_null_texture_slots(sh, v_zero.unwrap_or(v_diff));
     viper::log!(
@@ -691,5 +782,20 @@ mod tests {
     fn grc_texture_view_offset_matches_rage9_layout() {
         assert_eq!(GRC_TEXTURE_VIEW, 40);
         assert_eq!(texture_view_of(None), None);
+    }
+
+    #[test]
+    fn merge_ped_shader_bucket_mask_preserves_shadow_sub_buckets() {
+        // Fresh InitFromEffect emissive shader has only low draw-bucket bit (0x01);
+        // host ped drawable/shader has 0x7F01 (CSM + paraboloid shadows + reflections).
+        assert_eq!(merge_ped_shader_bucket_mask(0x01, Some(0x7F01), Some(0x7F01)), 0x7F01);
+        // If host shader had 0x01 but host drawable has 0x7F01, inherit from drawable.
+        assert_eq!(merge_ped_shader_bucket_mask(0x01, Some(0x01), Some(0x7F01)), 0x7F01);
+        // If neither host shader nor drawable supplied upper bits, fall back to DEFAULT_PED_SUB_BUCKET_MASK.
+        assert_eq!(merge_ped_shader_bucket_mask(0x01, None, None), 0x7F01);
+        // Preserves emissive shader's own low draw-bucket bit when non-zero.
+        assert_eq!(merge_ped_shader_bucket_mask(0x04, Some(0x7F01), Some(0x7F01)), 0x7F04);
+        // Zero low byte defaults to opaque bucket 0 (0x01).
+        assert_eq!(merge_ped_shader_bucket_mask(0x00, Some(0x7F01), None), 0x7F01);
     }
 }
