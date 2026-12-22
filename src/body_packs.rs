@@ -7637,9 +7637,9 @@ fn install_pack_on_ped(
             // triangle culling. Sheer/alpha/cutout tights & small/intimate garments (underwear,
             // bras, bikinis) are still refitted above, but NEVER cull VaM skin underneath!
             if opaque_for_cull
-                && crate::clothing_fit::garment_is_large_enough_for_culling(
+                && crate::clothing_fit::garment_is_large_enough_for_culling_mesh(
                     &comp_cull_pos,
-                    comp_cull_tris.len(),
+                    &comp_cull_tris,
                 )
             {
                 let base_idx = refitted_cloth_samples.len() as u32;
@@ -7658,26 +7658,50 @@ fn install_pack_on_ped(
             }
         }
 
-        // 3. High-Heel Option A: detect high heels and cull VaM foot triangles below the ankle!
+        // 3. High-Heel Handling:
+        //    - If a separate dedicated vanilla `has_skin` feet drawable is actually kept & rendered
+        //      (not empty and not consumed as a VaM body host), use Option A: cull VaM foot
+        //      triangles below the ankle and keep vanilla feet + painted toenails.
+        //    - Otherwise (Lucia's vanilla feet are baked into a replaced lower-body/legs component),
+        //      NEVER cull VaM feet (which would leave invisible feet in strappy heels!) — keep VaM
+        //      feet intact and apply clean rigid ankle-pivot plantar-flexion!
+        let has_kept_vanilla_feet = vanilla_feet_comps
+            .iter()
+            .any(|fi| !cands.iter().any(|c| c.idx == *fi));
         let mut tri_keep = vec![true; work_indices.len() / 3];
         let mut heel_culled = 0usize;
         if let Some(az) = ankle_z {
             if let Some(hdet) =
                 crate::clothing_fit::detect_high_heels(&pos_bind, ankle_l, ankle_r, &raw_shoe_samples)
             {
-                high_heels_active = true;
-                let (hmask, hc) =
-                    crate::clothing_fit::compute_heel_foot_cull_mask(&pos_bind, &work_indices, az);
-                for (k, &hk) in tri_keep.iter_mut().zip(hmask.iter()) {
-                    *k &= hk;
+                if has_kept_vanilla_feet {
+                    high_heels_active = true;
+                    let (hmask, hc) =
+                        crate::clothing_fit::compute_heel_foot_cull_mask(&pos_bind, &work_indices, az);
+                    for (k, &hk) in tri_keep.iter_mut().zip(hmask.iter()) {
+                        *k &= hk;
+                    }
+                    heel_culled = hc;
+                    viper::log!(
+                        "body_packs: clothing_fit: high-heel Option A active (drop L={:.1}mm R={:.1}mm) -> culled {heel_culled} VaM foot tri(s), keeping dedicated vanilla feet {:?} + toenails",
+                        hdet.left_drop_mm,
+                        hdet.right_drop_mm,
+                        vanilla_feet_comps,
+                    );
+                } else {
+                    let posed = crate::clothing_fit::pose_vam_feet_for_high_heels(
+                        &mut pos_bind,
+                        &mut nvs,
+                        ankle_l,
+                        ankle_r,
+                        hdet,
+                    );
+                    viper::log!(
+                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (no dedicated vanilla feet comp; drop L={:.1}mm R={:.1}mm) -> posed {posed} VaM foot vert(s), feet kept visible",
+                        hdet.left_drop_mm,
+                        hdet.right_drop_mm,
+                    );
                 }
-                heel_culled = hc;
-                viper::log!(
-                    "body_packs: clothing_fit: high-heel Option A active (drop L={:.1}mm R={:.1}mm) -> culled {heel_culled} VaM foot tri(s), keeping vanilla feet {:?} + toenails",
-                    hdet.left_drop_mm,
-                    hdet.right_drop_mm,
-                    vanilla_feet_comps,
-                );
             }
         }
 
