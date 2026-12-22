@@ -4549,6 +4549,7 @@ impl EnhancedAvatarSwap {
             solid(&format!("{tex_name}_nz"), crate::body_packs::ZERO_MASK_RGBA),   // SHINE_2 + 6 skin/wrinkle/dirt masks
         ];
 
+        let morph_is_discrete = flush_summary.primary_path == sga_flush::FlushPath::GbufPieces;
         let morph_tracker = crate::morph_targets::FacialBoneTracker::from_skeleton(skel);
         let morph_parts: Vec<crate::morph_targets::PartMorphData> =
             built_parts.into_iter().filter_map(|b| b.morph).collect();
@@ -4557,7 +4558,7 @@ impl EnhancedAvatarSwap {
             let matched = morph_bank.map(|mb| mb.matched_names.as_slice()).unwrap_or(&[]);
             let active_ch = morph_bank.map(|mb| mb.active_channel_count()).unwrap_or(0);
             viper::log!(
-                "model-replacement: facial morph targets active: {active_ch} channel(s) {matched:?} across {} part(s) ({total_aff} vert(s)), tracker=(jaw={}, lip={}, blink={})",
+                "model-replacement: facial morph targets active: {active_ch} channel(s) {matched:?} across {} part(s) ({total_aff} vert(s)), tracker=(jaw={}, lip={}, blink={}), discrete={morph_is_discrete}",
                 morph_parts.len(),
                 morph_tracker.jaw.is_some(),
                 morph_tracker.lip_lower.is_some() || morph_tracker.l_corner.is_some(),
@@ -4620,7 +4621,7 @@ impl EnhancedAvatarSwap {
             morph_tracker,
             morph_last_weights: [0.0; crate::morph_targets::NUM_MORPH_CHANNELS],
             morph_last_ms: 0,
-            morph_is_discrete: false,
+            morph_is_discrete,
             pending_diffuse,
             pending_bump,
             pending_spec,
@@ -4914,7 +4915,7 @@ impl EnhancedAvatarSwap {
         self.morph_last_ms = now_ms;
         for pm in &mut self.morph_parts {
             if unsafe { pm.write_to_vb(&w) } && plausible(pm.vb_sga) {
-                if !sga_flush::flush_buffer_quiet(pm.vb_sga, "morph_vb") {
+                if self.morph_is_discrete || !sga_flush::flush_buffer_quiet(pm.vb_sga, "morph_vb") {
                     self.morph_is_discrete = true;
                     unsafe {
                         let _ = pm.swap_discrete_vb();

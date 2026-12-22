@@ -270,6 +270,38 @@ pub fn should_use_sga_map_lock(d3d_res: usize, cpu_ptr: usize, len: u64, win_a: 
     d3d_res != 0 || is_in_wc_window(cpu_ptr, len, win_a, win_size)
 }
 
+/// Decides whether [`flush_sga_buffer_inplace_only`] should invoke `SGA_IMAGE_MAP` /
+/// `SGA_IMAGE_UNMAP`.
+///
+/// - Real `ID3D12Resource`-backed buffers (`d3d_res != 0`, e.g. `ClonedHostDrawable` VBs created
+///   via `sga::CreateBuffer` for `mr_soft_surface_flush`) ALWAYS use `SGA_IMAGE_MAP` staging
+///   copies so CPU writes reach D3D12 VRAM.
+/// - Streamed `d3d_res == 0` buffers on a discrete-VRAM `gbuf_pieces` runtime (`has_pieces == true`)
+///   render from a separate placed VRAM piece (`gbuf_create_resource`), NOT from the CPU/WC
+///   window. Calling `SGA_IMAGE_MAP` on them returns `true` as a silent no-op (`mapped_ptr ==
+///   cpu_ptr`, `copied == 0`) which falsely masked the discrete-VRAM fallback
+///   (`PartMorphData::swap_discrete_vb`) and froze all facial visemes & eye blinks since beta.67!
+/// - On non-`gbuf_pieces` runtimes (`has_pieces == false`), fall back to [`should_use_sga_map_lock`]
+///   when Layer 1/2 `range_ok` did not refresh the buffer.
+#[inline]
+pub fn should_inplace_use_sga_map(
+    d3d_res: usize,
+    range_ok: bool,
+    has_pieces: bool,
+    cpu_ptr: usize,
+    len: u64,
+    win_a: u64,
+    win_size: u64,
+) -> bool {
+    if d3d_res != 0 {
+        return true;
+    }
+    if has_pieces {
+        return false;
+    }
+    !range_ok && should_use_sga_map_lock(d3d_res, cpu_ptr, len, win_a, win_size)
+}
+
 /// Decides whether Layer 2 (`0x009B_1CC0` `vertexCopy` / `splitCopy`) is eligible for this buffer.
 ///
 /// `0x009B_1CC0` only tracks `d3d_res == 0` streamed / pager-arena buffers. Invoking it on a real
@@ -1861,11 +1893,25 @@ mod win64 {
 
         let range_ok = try_host_range_refresh(cpu_ptr, total_bytes as usize, d3d_res).is_some();
         let base = hooks::game_base();
-        let win_a = if plausible(base) { safe_read_u64(base + ML_RVA_WIN_A).unwrap_or(0) } else { 0 };
-        let win_size = if plausible(base) { safe_read_u64(base + ML_RVA_WIN_SIZE).unwrap_or(0) } else { 0 };
+        let has_pieces = plausible(base) && runtime_has_pieces(base);
+        let (win_a, win_size) = if plausible(base) && d3d_res == 0 && !has_pieces && !range_ok {
+            (
+                safe_read_u64(base + ML_RVA_WIN_A).unwrap_or(0),
+                safe_read_u64(base + ML_RVA_WIN_SIZE).unwrap_or(0),
+            )
+        } else {
+            (0, 0)
+        };
         let need_sga_map = plausible(base)
-            && (d3d_res != 0
-                || (!range_ok && should_use_sga_map_lock(d3d_res, cpu_ptr, total_bytes, win_a, win_size)));
+            && should_inplace_use_sga_map(
+                d3d_res,
+                range_ok,
+                has_pieces,
+                cpu_ptr,
+                total_bytes,
+                win_a,
+                win_size,
+            );
 
         let mut map_ok = false;
         let mut map_ptr = 0usize;
@@ -2293,6 +2339,46 @@ mod tests {
         assert!(should_use_sga_map_lock(0, 0x2004_0000, 16384, win_a, win_sz));
         // Real ID3D12Resource-backed buffer -> allow SGA_IMAGE_MAP.
         assert!(should_use_sga_map_lock(0x7FF0_1234_0000, 0x1818_4000_00, 16384, win_a, win_sz));
+    }
+
+    #[test]
+    fn inplace_flush_skips_sga_map_on_gbuf_pieces_streamed_vb_so_morphs_swap_discrete_vb() {
+        let win_a = 0x2000_0000u64;
+        let win_sz = 0x1000_0000u64;
+
+        // Regression test (beta.67..beta.85 viseme freeze):
+        // On discrete-VRAM `gbuf_pieces` runtimes (`has_pieces = true`), a streamed host VB
+        // (`d3d_res == 0`) whose `cpu_ptr` falls inside the WC window MUST NOT invoke
+        // `SGA_IMAGE_MAP` (which returns `true` as a no-op with `mapped_ptr == cpu_ptr` and
+        // prevented `tick_morphs` from calling `PartMorphData::swap_discrete_vb()`!).
+        assert!(!should_inplace_use_sga_map(0, false, true, 0x2004_0000, 16384, win_a, win_sz));
+
+        // Real `ID3D12Resource`-backed VBs (`d3d_res != 0`, e.g. `ClonedHostDrawable` soft-body
+        // `mr_soft_surface_flush`) MUST still invoke `SGA_IMAGE_MAP` even when `has_pieces = true`.
+        assert!(should_inplace_use_sga_map(
+            0x7FF0_1234_0000,
+            false,
+            true,
+            0x1818_4000_00,
+            16384,
+            win_a,
+            win_sz,
+        ));
+        assert!(should_inplace_use_sga_map(
+            0x7FF0_1234_0000,
+            true,
+            true,
+            0x1818_4000_00,
+            16384,
+            win_a,
+            win_sz,
+        ));
+
+        // Non-`gbuf_pieces` runtimes (`has_pieces = false`) still allow WC-window `SGA_IMAGE_MAP`
+        // when Layer 1/2 `range_ok` was false, and skip it when `range_ok` already succeeded.
+        assert!(should_inplace_use_sga_map(0, false, false, 0x2004_0000, 16384, win_a, win_sz));
+        assert!(!should_inplace_use_sga_map(0, true, false, 0x2004_0000, 16384, win_a, win_sz));
+        assert!(!should_inplace_use_sga_map(0, false, false, 0x1818_4000_00, 16384, win_a, win_sz));
     }
 
     #[test]
