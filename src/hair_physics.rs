@@ -5,21 +5,27 @@
 //! - VRM 1.0 `extensions.VRMC_springBone` (`springs[].joints[]` with `stiffness` / `dragForce` / `gravityPower`)
 //! - VRM 0.x `extensions.VRM.secondaryAnimation.boneGroups` (`bones[]` with `stiffiness` / `dragForce` / `gravityPower`)
 //! - Generic GLB/FBX hair bone chains under `SKEL_Head` (detected by bone hierarchy + hair naming)
+//! - Synthetic scalp-anchored hair-mesh fallback for VaM / generic `.glb` avatars whose hair
+//!   material is skinned directly to `SKEL_Head` with zero hair sub-bones
 //!
 //! When disabled (`experimental_hair_physics == false`), this module is completely bypassed with
 //! zero runtime overhead and zero vertex-buffer mutations.
 //! When enabled, a bounded, sub-stepped semi-implicit Euler 2-axis angular spring-pendulum solver
-//! drives smooth hair swing from the ped's live head linear + angular motion, writing only affected
-//! hair vertices via 64-bit atomic 24/24/16 quantized stores around each chain's bind-space scalp
-//! pivot so hair length is strictly preserved and strands never stretch, detach, or explode.
+//! drives smooth hair swing and gravity drape from the ped's live **`SKEL_Head` world-space bone
+//! position, linear acceleration, angular velocity, and gravity tilt** (so hair moves naturally
+//! both while walking/running AND during stationary/pos-locked intimacy scenes!), writing only
+//! affected hair vertices via 64-bit atomic 24/24/16 quantized stores around each chain's
+//! bind-space scalp pivot so hair length is strictly preserved and strands never stretch, detach,
+//! or explode.
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use viper::facial::{SkeletonBufferView, TransformV, quat_identity, quat_mul, quat_normalize, quat_rotate_vec3};
 use viper::glb::{GlbAsset, JsonVal, parse_json};
-use viper::native_mesh::{GlbToBind, bind_to_vertex_space, plausible};
+use viper::native_mesh::{GlbToBind, bind_to_vertex_space, plausible, skeleton_bone_index};
 
 use crate::fallback_raster::{cos_f32, sin_f32, sqrt_f32};
 use crate::morph_targets::{MorphGrcVb, pack_rage9_pos};
@@ -30,8 +36,8 @@ const MAX_Q: [f32; 3] = [16_777_215.0, 16_777_215.0, 65_535.0];
 
 /// Hard cap on independent hair spring chains per avatar (keeps per-tick CPU cost tiny).
 pub const MAX_HAIR_CHAINS: usize = 32;
-/// Hard angular swing limit in radians (~25.8 deg) so hair never clips wildly or explodes.
-pub const MAX_SWING_RAD: f32 = 0.45;
+/// Hard angular swing limit in radians (~29.8 deg) so hair drapes naturally without clipping wildly.
+pub const MAX_SWING_RAD: f32 = 0.52;
 /// Hard angular velocity limit in rad/s.
 pub const MAX_ANG_VEL: f32 = 10.0;
 /// Maximum single-frame linear jump (metres) before treating motion as a teleport/cutscene cut.
@@ -39,7 +45,7 @@ pub const TELEPORT_RESET_DIST: f32 = 1.5;
 
 const DEFAULT_STIFFNESS: f32 = 28.0;
 const DEFAULT_DAMPING: f32 = 6.5;
-const DEFAULT_GRAVITY_GAIN: f32 = 0.35;
+const DEFAULT_GRAVITY_GAIN: f32 = 0.45;
 
 /// Extracted specification of a single hair spring chain in canonical glTF Y-up space.
 #[derive(Clone, Debug)]
@@ -60,18 +66,71 @@ pub struct HairChainSpec {
     pub from_vrm_spring: bool,
 }
 
-/// Complete hair-bone rig extracted from a `.vrm` / `.glb` / `.fbx` asset.
+/// Synthetic scalp-anchored hair specification for avatars (e.g. VaM `.glb` exports) whose hair
+/// mesh is skinned directly to `Head` with zero hair sub-bones.
+#[derive(Clone, Debug)]
+pub struct SyntheticHairSpec {
+    /// Material indices in `asset.materials` classified as head hair.
+    pub hair_materials: Vec<u16>,
+    /// Scalp crown pivot in glTF Y-up space.
+    pub scalp_pivot_glb: [f32; 3],
+    /// Characteristic hair strand length in glTF metres (`[0.12..=0.75]`).
+    pub strand_length: f32,
+}
+
+/// Complete hair-bone (or synthetic hair-material) rig extracted from a `.vrm` / `.glb` / `.fbx` asset.
 #[derive(Clone, Debug, Default)]
 pub struct HairRig {
     pub chains: Vec<HairChainSpec>,
     /// Lookup from skin joint index -> `(chain_idx, depth_factor in 0.35..=1.0)`.
     pub joint_map: Vec<Option<(u16, f32)>>,
+    /// Non-`None` when no hair bone chains existed and a synthetic scalp-anchored hair rig was
+    /// synthesized from head-hair materials.
+    pub synthetic_hair: Option<SyntheticHairSpec>,
 }
 
 impl HairRig {
     pub fn is_empty(&self) -> bool {
         self.chains.is_empty()
     }
+
+    pub fn is_synthetic(&self) -> bool {
+        self.synthetic_hair.is_some()
+    }
+}
+
+/// Returns `true` if a material name looks like head hair (and NOT eyebrows, eyelashes, beard,
+/// body/pubic hair, skin, or clothing).
+pub fn is_hair_material_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    let s = low.trim();
+    if s.is_empty() {
+        return false;
+    }
+    const REJECT: &[&str] = &[
+        "brow", "lash", "eye", "beard", "mustache", "moustache", "stubble", "goatee",
+        "facial", "pubic", "genital", "groin", "bodyhair", "body_hair", "armpit",
+        "chesthair", "chest_hair", "leghair", "leg_hair", "peachfuzz", "fur",
+        "lip", "mouth", "tongue", "teeth", "tooth", "ear", "skin", "nail",
+        "shoe", "boot", "sock", "pant", "shirt", "dress", "skirt", "bra",
+        "panty", "underwear", "bikini", "hat", "cap", "helmet", "glasses",
+    ];
+    for r in REJECT {
+        if s.contains(r) {
+            return false;
+        }
+    }
+    const ACCEPT: &[&str] = &[
+        "hair", "bang", "ponytail", "twintail", "twin_tail", "pigtail", "braid",
+        "fringe", "tress", "strand", "mane", "wig", "locks", "ahoge", "kami",
+        "maegami", "yokogami", "ushirogami", "kaminoke",
+    ];
+    for a in ACCEPT {
+        if s.contains(a) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns `true` if `name` looks like a canonical `Head` joint.
@@ -291,13 +350,154 @@ fn collect_subtree_bfs(root: u16, joint_parents: &[Option<u16>]) -> Vec<u16> {
     out
 }
 
+/// Synthesizes a scalp-anchored [`HairRig`] from head-hair materials when an avatar (e.g. VaM
+/// `.glb` export) has no dedicated hair bone chains.
+fn extract_synthetic_material_hair(asset: &GlbAsset, head_mask: &[bool]) -> Option<HairRig> {
+    if asset.materials.is_empty() || asset.triangle_materials.is_empty() || asset.positions.is_empty() {
+        return None;
+    }
+    let mut hair_materials: Vec<u16> = Vec::new();
+    for (mi, mat) in asset.materials.iter().enumerate() {
+        if mi <= u16::MAX as usize && is_hair_material_name(&mat.name) {
+            hair_materials.push(mi as u16);
+        }
+    }
+    if hair_materials.is_empty() {
+        return None;
+    }
+
+    let nverts = asset.positions.len();
+    let mut is_hair_vert = vec![false; nverts];
+    for (ti, tri) in asset.indices.chunks_exact(3).enumerate() {
+        let Some(&mi) = asset.triangle_materials.get(ti) else {
+            continue;
+        };
+        if hair_materials.contains(&mi) {
+            for &vi in tri {
+                if let Some(slot) = is_hair_vert.get_mut(vi as usize) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+
+    // Locate the Head joint pivot in glTF Y-up space.
+    let head_joint_idx = head_mask.iter().position(|&h| h);
+    let head_pivot_glb = if let Some(hj) = head_joint_idx {
+        asset
+            .inverse_bind_matrices
+            .get(hj)
+            .and_then(joint_pivot_from_ibm)
+            .unwrap_or_else(|| fallback_joint_pivot(asset, hj as u16))
+    } else {
+        // Fallback: centroid of hair vertices.
+        let mut sum = [0.0f32; 3];
+        let mut cnt = 0u32;
+        for (vi, &flag) in is_hair_vert.iter().enumerate() {
+            if flag {
+                let p = asset.positions[vi];
+                if p.iter().all(|v| v.is_finite()) {
+                    sum[0] += p[0];
+                    sum[1] += p[1];
+                    sum[2] += p[2];
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt < 16 {
+            return None;
+        }
+        let inv = 1.0 / cnt as f32;
+        [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+    };
+
+    // Collect head-region hair vertices (rejecting any far-away stray geometry).
+    let mut hair_count = 0usize;
+    let mut max_y = f32::MIN;
+    let mut sum_x = 0.0f32;
+    let mut sum_z = 0.0f32;
+    for (vi, &flag) in is_hair_vert.iter().enumerate() {
+        if !flag {
+            continue;
+        }
+        let p = asset.positions[vi];
+        if !p.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let dx = p[0] - head_pivot_glb[0];
+        let dy = p[1] - head_pivot_glb[1];
+        let dz = p[2] - head_pivot_glb[2];
+        if dx * dx + dz * dz > 0.65 * 0.65 || dy < -0.85 || dy > 0.55 {
+            continue;
+        }
+        hair_count += 1;
+        max_y = max_y.max(p[1]);
+        sum_x += p[0];
+        sum_z += p[2];
+    }
+    if hair_count < 16 || !max_y.is_finite() {
+        return None;
+    }
+
+    let inv_cnt = 1.0 / hair_count as f32;
+    let scalp_x = if head_joint_idx.is_some() { head_pivot_glb[0] } else { sum_x * inv_cnt };
+    let scalp_z = if head_joint_idx.is_some() { head_pivot_glb[2] } else { sum_z * inv_cnt };
+    let scalp_y = (head_pivot_glb[1] + 0.08).min(max_y);
+    let scalp_pivot_glb = [scalp_x, scalp_y, scalp_z];
+
+    let mut max_eff_dist = 0.0f32;
+    for (vi, &flag) in is_hair_vert.iter().enumerate() {
+        if !flag {
+            continue;
+        }
+        let p = asset.positions[vi];
+        if !p.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let drop = (scalp_pivot_glb[1] - p[1]).max(0.0);
+        let rx = p[0] - scalp_pivot_glb[0];
+        let rz = p[2] - scalp_pivot_glb[2];
+        let radial = sqrt_f32(rx * rx + rz * rz);
+        if drop > 0.85 || radial > 0.65 {
+            continue;
+        }
+        let eff = drop.max((radial - 0.10).max(0.0) * 0.85);
+        if eff > max_eff_dist {
+            max_eff_dist = eff;
+        }
+    }
+    if max_eff_dist < 0.06 {
+        return None;
+    }
+    let strand_length = max_eff_dist.clamp(0.12, 0.75);
+
+    let chain = HairChainSpec {
+        name: String::from("Synthetic_ScalpHair"),
+        joints: Vec::new(),
+        root_pivot_glb: scalp_pivot_glb,
+        stiffness: 24.0,
+        damping: 5.5,
+        gravity_gain: 0.55,
+        from_vrm_spring: false,
+    };
+    Some(HairRig {
+        chains: vec![chain],
+        joint_map: vec![None; asset.joint_names.len()],
+        synthetic_hair: Some(SyntheticHairSpec {
+            hair_materials,
+            scalp_pivot_glb,
+            strand_length,
+        }),
+    })
+}
+
 /// Builds a [`HairRig`] from optional raw `.glb`/`.vrm` bytes and the already-oriented [`GlbAsset`].
 ///
 /// Must be called **after** any VRM 0.x `rotate_asset_y_180(&mut asset)` so that
 /// `asset.inverse_bind_matrices` and `asset.positions` are in canonical glTF Y-up space.
 pub fn extract_hair_rig(bytes: &[u8], asset: &GlbAsset) -> Option<HairRig> {
     let nj = asset.joint_names.len();
-    if nj == 0 {
+    if nj == 0 && asset.materials.is_empty() {
         return None;
     }
 
@@ -534,7 +734,7 @@ pub fn extract_hair_rig(bytes: &[u8], asset: &GlbAsset) -> Option<HairRig> {
     }
 
     if chains.is_empty() {
-        return None;
+        return extract_synthetic_material_hair(asset, &head_mask);
     }
 
     // Build `joint_map`: skin joint index -> (chain_idx, depth_factor in 0.35..=1.0).
@@ -553,7 +753,129 @@ pub fn extract_hair_rig(bytes: &[u8], asset: &GlbAsset) -> Option<HairRig> {
         }
     }
 
-    Some(HairRig { chains, joint_map })
+    Some(HairRig {
+        chains,
+        joint_map,
+        synthetic_hair: None,
+    })
+}
+
+#[inline]
+fn quat_conj(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+/// Composes `bone_idx`'s bind-pose object-space [`TransformV`] from `crBoneData` up the parent chain.
+fn bind_object_transform(view: &SkeletonBufferView, bone_idx: usize, depth: usize) -> Option<TransformV> {
+    if depth > 64 {
+        return None;
+    }
+    let local = view.read_bind_local(bone_idx)?;
+    match view.parent_index(bone_idx) {
+        Some(p) if p != bone_idx => Some(TransformV::compose(
+            bind_object_transform(view, p, depth + 1)?,
+            local,
+        )),
+        _ => Some(local),
+    }
+}
+
+/// Live head pose sampled each tick from the ped's `crSkeleton` (`SKEL_Head`) + world entity pose.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadPose {
+    /// World-space position of `SKEL_Head` (or ped root fallback) in metres.
+    pub world_pos: [f32; 3],
+    /// Ped heading in radians (GTA convention: 0 = +Y north, CCW around +Z).
+    pub yaw_rad: f32,
+    /// Head rotation relative to its upright bind pose in ped object/bind space (`[x, y, z, w]`).
+    /// `None` when skeleton is unavailable.
+    pub head_delta_rot: Option<[f32; 4]>,
+}
+
+/// Tracks `SKEL_Head` inside GTA VI's `crSkeleton` so hair physics responds to live head bobbing,
+/// nodding, shaking, and gravity tilt even when the ped's root position is frozen (e.g. VISF
+/// intimacy scenes, cutscenes, seated poses).
+#[derive(Clone, Copy, Debug)]
+pub struct HeadBoneTracker {
+    pub head_bi: Option<usize>,
+    pub bind_rot_inv: [f32; 4],
+}
+
+impl Default for HeadBoneTracker {
+    fn default() -> Self {
+        Self {
+            head_bi: None,
+            bind_rot_inv: quat_identity(),
+        }
+    }
+}
+
+impl HeadBoneTracker {
+    pub fn from_skeleton(skel: usize) -> Self {
+        let Some(head_bi) =
+            skeleton_bone_index(skel, viper_rt::layout::game::native_mesh::BONE_HEAD).map(|i| i as usize)
+        else {
+            return Self::default();
+        };
+        let bind_rot_inv = (unsafe { SkeletonBufferView::from_skeleton(skel) })
+            .and_then(|view| bind_object_transform(&view, head_bi, 0))
+            .map(|t| quat_conj(quat_normalize(t.rot)))
+            .unwrap_or_else(quat_identity);
+        Self {
+            head_bi: Some(head_bi),
+            bind_rot_inv,
+        }
+    }
+
+    /// Samples the live world-space position and bind-relative orientation of `SKEL_Head`.
+    /// Gracefully falls back to `(ped_pos, yaw_rad, None)` if the skeleton is unavailable.
+    pub fn sample(&self, skel: usize, ped_pos: [f32; 3], yaw_rad: f32) -> HeadPose {
+        let fallback = HeadPose {
+            world_pos: ped_pos,
+            yaw_rad,
+            head_delta_rot: None,
+        };
+        let Some(head_bi) = self.head_bi else {
+            return fallback;
+        };
+        let Some(view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else {
+            return fallback;
+        };
+        let Some(slot) = view.bone_to_slot(head_bi) else {
+            return fallback;
+        };
+        let Some(obj) = view.read_object(slot) else {
+            return fallback;
+        };
+        if !obj.trans[0].is_finite()
+            || !obj.trans[1].is_finite()
+            || !obj.trans[2].is_finite()
+            || !obj.rot.iter().all(|v| v.is_finite())
+        {
+            return fallback;
+        }
+        // Guard against bogus/uninitialized bone offsets (> 10m from ped root).
+        let t2 = obj.trans[0] * obj.trans[0] + obj.trans[1] * obj.trans[1] + obj.trans[2] * obj.trans[2];
+        if t2 > 100.0 {
+            return fallback;
+        }
+
+        // Transform object-space `SKEL_Head` position into world space via ped heading `yaw_rad`
+        // (GTA convention: right = (cos, sin), forward = (-sin, cos), up = (0, 0, 1)).
+        let s = sin_f32(yaw_rad);
+        let c = cos_f32(yaw_rad);
+        let world_pos = [
+            ped_pos[0] + c * obj.trans[0] - s * obj.trans[1],
+            ped_pos[1] + s * obj.trans[0] + c * obj.trans[1],
+            ped_pos[2] + obj.trans[2],
+        ];
+        let q_delta = quat_normalize(quat_mul(quat_normalize(obj.rot), self.bind_rot_inv));
+        HeadPose {
+            world_pos,
+            yaw_rad,
+            head_delta_rot: Some(q_delta),
+        }
+    }
 }
 
 /// Per-chain 2-axis angular damped-spring state.
@@ -568,12 +890,15 @@ pub struct HairChainState {
     pub gravity_gain: f32,
 }
 
-/// Runtime spring-bone pendulum solver driven by head world position & yaw.
+/// Runtime spring-bone pendulum solver driven by live `SKEL_Head` world position, linear
+/// acceleration, angular velocity, and gravity tilt.
 #[derive(Clone, Debug)]
 pub struct HairSpringSolver {
     pub chains: Vec<HairChainState>,
     prev_pos: [f32; 3],
+    prev_vel_w: [f32; 3],
     prev_yaw: f32,
+    prev_head_rot: Option<[f32; 4]>,
     initialized: bool,
     settled: bool,
 }
@@ -594,7 +919,9 @@ impl HairSpringSolver {
         Self {
             chains,
             prev_pos: [0.0; 3],
+            prev_vel_w: [0.0; 3],
             prev_yaw: 0.0,
+            prev_head_rot: None,
             initialized: false,
             settled: true,
         }
@@ -606,6 +933,7 @@ impl HairSpringSolver {
             c.angle = [0.0, 0.0];
             c.vel = [0.0, 0.0];
         }
+        self.prev_vel_w = [0.0; 3];
         self.settled = true;
     }
 
@@ -613,20 +941,41 @@ impl HairSpringSolver {
         self.settled
     }
 
-    /// Advances all hair chains by `dt` seconds given the ped's current world position and heading
-    /// (`yaw_rad` in radians, GTA convention: 0 = +Y north, CCW around +Z).
-    /// Returns `true` if the solver produced non-trivial motion requiring a VB update.
+    /// Legacy convenience wrapper when only ped root `(world_pos, yaw_rad)` is available.
     pub fn step(&mut self, world_pos: [f32; 3], yaw_rad: f32, dt_raw: f32) -> bool {
+        self.step_head(
+            HeadPose {
+                world_pos,
+                yaw_rad,
+                head_delta_rot: None,
+            },
+            dt_raw,
+        )
+    }
+
+    /// Advances all hair chains by `dt_raw` seconds given the live [`HeadPose`] (`SKEL_Head` world
+    /// position, ped heading, and bind-relative head orientation).
+    /// Returns `true` if the solver produced non-trivial motion requiring a VB update.
+    pub fn step_head(&mut self, pose: HeadPose, dt_raw: f32) -> bool {
         if self.chains.is_empty() {
             return false;
         }
+        let world_pos = pose.world_pos;
+        let yaw_rad = pose.yaw_rad;
         if !world_pos.iter().all(|v| v.is_finite()) || !yaw_rad.is_finite() || !dt_raw.is_finite() {
             self.reset_to_rest();
             return false;
         }
+        let head_rot = pose
+            .head_delta_rot
+            .filter(|q| q.iter().all(|v| v.is_finite()))
+            .map(quat_normalize);
+
         if !self.initialized {
             self.prev_pos = world_pos;
+            self.prev_vel_w = [0.0; 3];
             self.prev_yaw = yaw_rad;
+            self.prev_head_rot = head_rot;
             self.initialized = true;
             return false;
         }
@@ -635,6 +984,7 @@ impl HairSpringSolver {
         if dt_raw <= 1e-4 || dt_raw > 0.25 {
             self.prev_pos = world_pos;
             self.prev_yaw = yaw_rad;
+            self.prev_head_rot = head_rot;
             let was_active = !self.settled;
             self.reset_to_rest();
             return was_active;
@@ -649,6 +999,7 @@ impl HairSpringSolver {
         if dist > TELEPORT_RESET_DIST {
             self.prev_pos = world_pos;
             self.prev_yaw = yaw_rad;
+            self.prev_head_rot = head_rot;
             let was_active = !self.settled;
             self.reset_to_rest();
             return was_active;
@@ -659,6 +1010,11 @@ impl HairSpringSolver {
         let vx_w = (dx * inv_dt).clamp(-20.0, 20.0);
         let vy_w = (dy * inv_dt).clamp(-20.0, 20.0);
         let vz_w = (dz * inv_dt).clamp(-15.0, 15.0);
+
+        // Linear acceleration captures rapid head bobbing / thrusting in stationary intimacy scenes!
+        let ax_w = ((vx_w - self.prev_vel_w[0]) * inv_dt).clamp(-30.0, 30.0);
+        let ay_w = ((vy_w - self.prev_vel_w[1]) * inv_dt).clamp(-30.0, 30.0);
+        let az_w = ((vz_w - self.prev_vel_w[2]) * inv_dt).clamp(-30.0, 30.0);
 
         // Shortest wrapped angular delta for heading/yaw.
         let mut dyaw = yaw_rad - self.prev_yaw;
@@ -671,23 +1027,64 @@ impl HairSpringSolver {
         }
         let omega_yaw = (dyaw * inv_dt).clamp(-12.0, 12.0);
 
-        self.prev_pos = world_pos;
-        self.prev_yaw = yaw_rad;
+        // Head-bone angular velocity (nodding, rolling, shaking) in head-bind space.
+        let (omega_pitch_h, omega_roll_h, omega_yaw_h) = match (self.prev_head_rot, head_rot) {
+            (Some(q_prev), Some(q_cur)) => {
+                let mut dq = quat_mul(quat_conj(q_prev), q_cur);
+                if dq[3] < 0.0 {
+                    dq = [-dq[0], -dq[1], -dq[2], -dq[3]];
+                }
+                (
+                    (2.0 * dq[0] * inv_dt).clamp(-12.0, 12.0),
+                    (2.0 * dq[1] * inv_dt).clamp(-12.0, 12.0),
+                    (2.0 * dq[2] * inv_dt).clamp(-12.0, 12.0),
+                )
+            }
+            _ => (0.0, 0.0, 0.0),
+        };
 
-        // Project world velocity into ped-local basis:
-        // GTA heading `yaw_rad`: forward = (-sin(yaw), cos(yaw)), right = (cos(yaw), sin(yaw)).
+        self.prev_pos = world_pos;
+        self.prev_vel_w = [vx_w, vy_w, vz_w];
+        self.prev_yaw = yaw_rad;
+        self.prev_head_rot = head_rot;
+
+        // Project world velocity & acceleration into ped-local basis:
+        // GTA heading `yaw_rad`: right = (cos, sin), forward = (-sin, cos), up = (0, 0, 1).
         let s = sin_f32(yaw_rad);
         let c = cos_f32(yaw_rad);
-        let v_fwd = -s * vx_w + c * vy_w;
-        let v_right = c * vx_w + s * vy_w;
+        let v_ped = [c * vx_w + s * vy_w, -s * vx_w + c * vy_w, vz_w];
+        let a_ped = [c * ax_w + s * ay_w, -s * ax_w + c * ay_w, az_w];
 
-        // Target equilibrium angles driven by aerodynamic/inertial drag + yaw spin + vertical flare.
-        // Forward running (`v_fwd > 0`) trails hair backward; lateral velocity & yaw swing sideways.
-        let target_fb = (-v_fwd * 0.055 + vz_w * 0.025).clamp(-MAX_SWING_RAD, MAX_SWING_RAD);
-        let target_lr = (-v_right * 0.055 - omega_yaw * 0.045).clamp(-MAX_SWING_RAD, MAX_SWING_RAD);
+        // Rotate into head-bind space and compute head-local gravity drape vector `[gx, gy, gz]`.
+        let (v_head, a_head, g_head) = if let Some(q_cur) = head_rot {
+            let q_inv = quat_conj(q_cur);
+            (
+                quat_rotate_vec3(q_inv, v_ped),
+                quat_rotate_vec3(q_inv, a_ped),
+                quat_rotate_vec3(q_inv, [0.0, 0.0, -1.0]),
+            )
+        } else {
+            (v_ped, a_ped, [0.0, 0.0, -1.0])
+        };
 
-        // Early sleep check when already settled and input is negligible.
-        if self.settled && target_fb.abs() < 0.002 && target_lr.abs() < 0.002 {
+        // Base dynamic equilibrium angles (velocity drag + linear acceleration inertia + angular lag):
+        // - `pitch_fb > 0` swings hanging hair (`rz < 0`) toward `+Y` (forward)
+        // - `roll_lr > 0` swings hanging hair (`rz < 0`) toward `-X` (left)
+        let base_fb = -v_head[1] * 0.055 + v_head[2] * 0.025
+            - a_head[1] * 0.018
+            + a_head[2] * 0.010
+            - omega_pitch_h * 0.045;
+        let base_lr = v_head[0] * 0.055 + a_head[0] * 0.018
+            - (omega_yaw + omega_yaw_h) * 0.045
+            - omega_roll_h * 0.040;
+
+        // Early sleep check when already settled and both dynamic & gravity inputs are negligible.
+        if self.settled
+            && base_fb.abs() < 0.002
+            && base_lr.abs() < 0.002
+            && g_head[0].abs() < 0.01
+            && g_head[1].abs() < 0.01
+        {
             return false;
         }
 
@@ -699,6 +1096,11 @@ impl HairSpringSolver {
         for ch in &mut self.chains {
             let k = ch.stiffness;
             let d = ch.damping;
+            // Gravity drape: when head tilts forward (`g_head[1] > 0`), hair drapes forward (`+pitch_fb`);
+            // when head tilts right (`g_head[0] > 0`), hair drapes right (`-roll_lr`).
+            let grav_scale = ch.gravity_gain * 0.65;
+            let target_fb = (base_fb + g_head[1] * grav_scale).clamp(-MAX_SWING_RAD, MAX_SWING_RAD);
+            let target_lr = (base_lr - g_head[0] * grav_scale).clamp(-MAX_SWING_RAD, MAX_SWING_RAD);
             let targets = [target_fb, target_lr];
             for _ in 0..SUBSTEPS {
                 for axis in 0..2 {
@@ -818,8 +1220,7 @@ impl PartHairData {
             || src_indices.is_empty()
             || part_pos_bind.len() != src_indices.len()
             || part_pos_vs.len() != src_indices.len()
-            || asset.joints.is_empty()
-            || asset.weights.is_empty()
+            || (rig.synthetic_hair.is_none() && (asset.joints.is_empty() || asset.weights.is_empty()))
         {
             return None;
         }
@@ -844,38 +1245,87 @@ impl PartHairData {
             .collect();
 
         let mut verts: Vec<HairVert> = Vec::new();
-        for (local_vi, &src_vi) in src_indices.iter().enumerate() {
-            let (Some(&js), Some(&ws)) = (asset.joints.get(src_vi), asset.weights.get(src_vi)) else {
-                continue;
-            };
-            let mut best_chain: Option<u16> = None;
-            let mut best_w = 0.0f32;
-            let mut total_hair_w = 0.0f32;
-            let mut weighted_depth = 0.0f32;
-            for k in 0..4 {
-                let w = ws[k];
-                if w <= 1e-4 {
+        if let Some(syn) = &rig.synthetic_hair {
+            // Synthetic scalp-anchored hair mesh binding (for VaM / generic GLB avatars without
+            // hair sub-bones): smooth quadratic distance ramp below/beyond scalp crown so roots
+            // stay 100% pinned to the skull and mid-lengths/tips swing naturally with zero tearing.
+            let mut is_hair_vert = vec![false; asset.positions.len()];
+            for (ti, tri) in asset.indices.chunks_exact(3).enumerate() {
+                let Some(&mi) = asset.triangle_materials.get(ti) else {
                     continue;
-                }
-                if let Some((ci, depth)) = rig.joint_map.get(js[k] as usize).copied().flatten() {
-                    total_hair_w += w;
-                    weighted_depth += w * depth;
-                    if w > best_w {
-                        best_w = w;
-                        best_chain = Some(ci);
+                };
+                if syn.hair_materials.contains(&mi) {
+                    for &vi in tri {
+                        if let Some(slot) = is_hair_vert.get_mut(vi as usize) {
+                            *slot = true;
+                        }
                     }
                 }
             }
-            if let Some(ci) = best_chain {
-                if total_hair_w >= 0.05 {
-                    let avg_depth = (weighted_depth / total_hair_w).clamp(0.2, 1.0);
-                    let influence = (total_hair_w * avg_depth).clamp(0.0, 1.0);
+            let denom = (syn.strand_length - 0.04).max(0.08);
+            for (local_vi, &src_vi) in src_indices.iter().enumerate() {
+                if !is_hair_vert.get(src_vi).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Some(&p_glb) = asset.positions.get(src_vi) else {
+                    continue;
+                };
+                let drop = (syn.scalp_pivot_glb[1] - p_glb[1]).max(0.0);
+                let rx = p_glb[0] - syn.scalp_pivot_glb[0];
+                let rz = p_glb[2] - syn.scalp_pivot_glb[2];
+                let radial = sqrt_f32(rx * rx + rz * rz);
+                if drop > 0.85 || radial > 0.65 || p_glb[1] < syn.scalp_pivot_glb[1] - 0.85 {
+                    continue;
+                }
+                let eff_dist = drop.max((radial - 0.10).max(0.0) * 0.85);
+                if eff_dist <= 0.04 {
+                    continue;
+                }
+                let t = ((eff_dist - 0.04) / denom).clamp(0.0, 1.0);
+                let influence = (t * t).clamp(0.0, 1.0);
+                if influence >= 0.02 {
                     verts.push(HairVert {
                         vi: local_vi as u32,
                         rest_bind: part_pos_bind[local_vi],
-                        chain_idx: ci,
+                        chain_idx: 0,
                         influence,
                     });
+                }
+            }
+        } else {
+            for (local_vi, &src_vi) in src_indices.iter().enumerate() {
+                let (Some(&js), Some(&ws)) = (asset.joints.get(src_vi), asset.weights.get(src_vi)) else {
+                    continue;
+                };
+                let mut best_chain: Option<u16> = None;
+                let mut best_w = 0.0f32;
+                let mut total_hair_w = 0.0f32;
+                let mut weighted_depth = 0.0f32;
+                for k in 0..4 {
+                    let w = ws[k];
+                    if w <= 1e-4 {
+                        continue;
+                    }
+                    if let Some((ci, depth)) = rig.joint_map.get(js[k] as usize).copied().flatten() {
+                        total_hair_w += w;
+                        weighted_depth += w * depth;
+                        if w > best_w {
+                            best_w = w;
+                            best_chain = Some(ci);
+                        }
+                    }
+                }
+                if let Some(ci) = best_chain {
+                    if total_hair_w >= 0.05 {
+                        let avg_depth = (weighted_depth / total_hair_w).clamp(0.2, 1.0);
+                        let influence = (total_hair_w * avg_depth).clamp(0.0, 1.0);
+                        verts.push(HairVert {
+                            vi: local_vi as u32,
+                            rest_bind: part_pos_bind[local_vi],
+                            chain_idx: ci,
+                            influence,
+                        });
+                    }
                 }
             }
         }
@@ -1197,5 +1647,202 @@ mod tests {
         let dz = moved[2] - pivot[2];
         let new_len = sqrt_f32(dx * dx + dy * dy + dz * dz);
         assert!((new_len - orig_len).abs() < 1e-3, "hair length must be preserved (orig={orig_len}, new={new_len})");
+    }
+
+    #[test]
+    fn hair_material_classifier_accepts_vam_hair_and_rejects_facial_and_body() {
+        assert!(is_hair_material_name("Hair"));
+        assert!(is_hair_material_name("LongHair_01"));
+        assert!(is_hair_material_name("NoStage3_SimHair"));
+        assert!(is_hair_material_name("Ponytail_Strands"));
+        assert!(is_hair_material_name("Bangs_Front"));
+        assert!(!is_hair_material_name("Eyebrow_Mat"));
+        assert!(!is_hair_material_name("Eyelashes"));
+        assert!(!is_hair_material_name("PubicHair"));
+        assert!(!is_hair_material_name("Body_Hair"));
+        assert!(!is_hair_material_name("Beard_Stubble"));
+        assert!(!is_hair_material_name("FaceSkin"));
+        assert!(!is_hair_material_name("BikiniTop"));
+    }
+
+    #[test]
+    fn synthesizes_scalp_hair_rig_for_vam_glb_with_zero_hair_bones() {
+        use viper::glb::GlbMaterial;
+
+        // VaM-style avatar: only Hips + Head joints (0 hair bones), with a `LongHair` material
+        // skinned directly to `Head` and a `BodySkin` material.
+        let mut positions = Vec::new();
+        let mut indices = Vec::new();
+        let mut tri_mats = Vec::new();
+        let mut joints = Vec::new();
+        let mut weights = Vec::new();
+
+        // 24 hair vertices spanning from scalp crown (y=1.70) down to mid-back (y=1.28).
+        for i in 0..24u32 {
+            let frac = i as f32 / 23.0;
+            let y = 1.70 - frac * 0.42;
+            let x = if i % 2 == 0 { -0.06 } else { 0.06 };
+            positions.push([x, y, -0.10]);
+            joints.push([1, 0, 0, 0]); // skinned to Head (joint 1)
+            weights.push([1.0, 0.0, 0.0, 0.0]);
+        }
+        for t in 0..22u32 {
+            indices.extend_from_slice(&[t, t + 1, t + 2]);
+            tri_mats.push(0u16); // LongHair
+        }
+        // 3 non-hair body vertices on material 1 (`BodySkin`).
+        let base_body = positions.len() as u32;
+        positions.push([0.0, 1.10, 0.0]);
+        positions.push([0.1, 1.10, 0.0]);
+        positions.push([0.0, 1.00, 0.0]);
+        for _ in 0..3 {
+            joints.push([0, 0, 0, 0]);
+            weights.push([1.0, 0.0, 0.0, 0.0]);
+        }
+        indices.extend_from_slice(&[base_body, base_body + 1, base_body + 2]);
+        tri_mats.push(1u16); // BodySkin
+
+        let mut hair_mat = GlbMaterial::default();
+        hair_mat.name = String::from("LongHair_Sim");
+        let mut body_mat = GlbMaterial::default();
+        body_mat.name = String::from("BodySkin");
+
+        let nv = positions.len();
+        let asset = GlbAsset {
+            positions,
+            normals: vec![[0.0, 0.0, -1.0]; nv],
+            tangents: Vec::new(),
+            uvs: vec![[0.5, 0.5]; nv],
+            colors: Vec::new(),
+            joints,
+            weights,
+            indices,
+            triangle_materials: tri_mats,
+            joint_names: vec![String::from("Hips"), String::from("Head")],
+            joint_parents: vec![None, Some(0)],
+            vrm_humanoid_bones: vec![
+                Some(viper_rt::layout::game::native_mesh::BONE_PELVIS),
+                Some(viper_rt::layout::game::native_mesh::BONE_HEAD),
+            ],
+            inverse_bind_matrices: vec![ibm_at(0.0, 0.9, 0.0), ibm_at(0.0, 1.60, 0.0)],
+            materials: vec![hair_mat, body_mat],
+            coord_system: CoordSystem::GltfYUp,
+        };
+
+        let rig = extract_hair_rig(&[], &asset).expect("should synthesize hair rig from LongHair material");
+        assert!(rig.is_synthetic());
+        assert_eq!(rig.chains.len(), 1);
+        assert_eq!(rig.chains[0].name, "Synthetic_ScalpHair");
+
+        // Build PartHairData with an identity GlbToBind mapping.
+        let map = GlbToBind {
+            axis: [0, 2, 1],
+            sign: [1.0, 1.0, 1.0],
+            scale: 1.0,
+            t: [0.0; 3],
+            err: 0.0,
+        };
+        let src_indices: Vec<usize> = (0..nv).collect();
+        let pos_bind: Vec<[f32; 3]> = asset.positions.iter().map(|&p| map.apply(p)).collect();
+        let pos_vs: Vec<[f32; 3]> = pos_bind.iter().map(|&p| bind_to_vertex_space(p)).collect();
+
+        let part = PartHairData::build(
+            &rig,
+            &asset,
+            &map,
+            &src_indices,
+            &pos_bind,
+            &pos_vs,
+            0,
+            0,
+            0,
+            nv * 8,
+            0,
+        )
+        .expect("should bind synthetic hair vertices");
+
+        // Scalp crown vertex (vi=0, y=1.70) must be pinned (not moved) and body vertices excluded!
+        assert!(!part.verts.iter().any(|v| v.vi == 0), "scalp root must stay pinned");
+        assert!(
+            !part.verts.iter().any(|v| v.vi >= base_body),
+            "BodySkin vertices must never be moved by hair physics"
+        );
+        // Tip vertex (vi=23) must have much higher influence than mid-strand vertex.
+        let tip = part.verts.iter().find(|v| v.vi == 23).expect("tip vert present");
+        let mid = part.verts.iter().find(|v| v.vi == 10).expect("mid vert present");
+        assert!(tip.influence > mid.influence && mid.influence > 0.0);
+        assert!(tip.influence > 0.9);
+    }
+
+    #[test]
+    fn intimacy_scene_head_bob_and_gravity_tilt_drive_hair_with_frozen_ped_root() {
+        let asset = sample_hair_asset();
+        let rig = extract_hair_rig(&[], &asset).unwrap();
+        let mut solver = HairSpringSolver::from_rig(&rig);
+
+        // Initialize with frozen ped root & head at z=1.65.
+        let init_pose = HeadPose {
+            world_pos: [10.0, 20.0, 1.65],
+            yaw_rad: 0.0,
+            head_delta_rot: Some(quat_identity()),
+        };
+        assert!(!solver.step_head(init_pose, 0.016));
+
+        // 1. Simulate intimacy head bobbing (ped root frozen, SKEL_Head oscillates ±0.12m along Y/Z).
+        let mut max_bob_swing = 0.0f32;
+        for f in 1..=30 {
+            let phase = f as f32 * 0.35;
+            let pose = HeadPose {
+                world_pos: [10.0, 20.0 + 0.12 * sin_f32(phase), 1.65 + 0.06 * cos_f32(phase)],
+                yaw_rad: 0.0,
+                head_delta_rot: Some(quat_identity()),
+            };
+            let moved = solver.step_head(pose, 0.033);
+            assert!(moved);
+            max_bob_swing = max_bob_swing.max(solver.chains[0].angle[0].abs());
+        }
+        assert!(
+            max_bob_swing > 0.08,
+            "head bobbing during frozen-root intimacy scene must swing hair (got {max_bob_swing})"
+        );
+
+        // 2. Simulate static 45-deg forward head pitch (leaning over in intimacy): gravity must drape
+        //    hair forward (+pitch_fb > 0) even with zero linear velocity!
+        solver.reset_to_rest();
+        let half = core::f32::consts::FRAC_PI_4 * 0.5;
+        let q_pitch_fwd = [-sin_f32(half), 0.0, 0.0, cos_f32(half)];
+        let pose_fwd = HeadPose {
+            world_pos: [10.0, 20.0, 1.40],
+            yaw_rad: 0.0,
+            head_delta_rot: Some(q_pitch_fwd),
+        };
+        let _ = solver.step_head(pose_fwd, 0.033);
+        for _ in 0..40 {
+            let _ = solver.step_head(pose_fwd, 0.033);
+        }
+        assert!(
+            solver.chains[0].angle[0] > 0.12,
+            "forward head tilt must drape hair forward with gravity (got {})",
+            solver.chains[0].angle[0]
+        );
+
+        // 3. Simulate static 45-deg right head roll (ear to right shoulder): gravity must drape hair
+        //    toward +X (negative roll_lr < -0.12)!
+        solver.reset_to_rest();
+        let q_roll_right = [0.0, sin_f32(half), 0.0, cos_f32(half)];
+        let pose_right = HeadPose {
+            world_pos: [10.0, 20.0, 1.40],
+            yaw_rad: 0.0,
+            head_delta_rot: Some(q_roll_right),
+        };
+        let _ = solver.step_head(pose_right, 0.033);
+        for _ in 0..40 {
+            let _ = solver.step_head(pose_right, 0.033);
+        }
+        assert!(
+            solver.chains[0].angle[1] < -0.12,
+            "rightward head tilt must drape hair right with gravity (got {})",
+            solver.chains[0].angle[1]
+        );
     }
 }

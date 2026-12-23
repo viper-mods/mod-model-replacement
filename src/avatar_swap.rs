@@ -2198,6 +2198,7 @@ pub struct EnhancedAvatarSwap {
     /// empty with zero runtime overhead when disabled).
     hair_parts: Vec<crate::hair_physics::PartHairData>,
     hair_solver: Option<crate::hair_physics::HairSpringSolver>,
+    hair_head_tracker: crate::hair_physics::HeadBoneTracker,
     hair_last_ms: u64,
     pending_diffuse: Option<RuntimeTexture>,
     pending_bump: Option<RuntimeTexture>,
@@ -4986,6 +4987,7 @@ impl EnhancedAvatarSwap {
                 .first()
                 .is_some_and(|c| sga_flush::is_gbuf_pieces_vb(c.vb_ptr()));
         let morph_tracker = crate::morph_targets::FacialBoneTracker::from_skeleton(skel);
+        let hair_head_tracker = crate::hair_physics::HeadBoneTracker::from_skeleton(skel);
         let mut morph_parts: Vec<crate::morph_targets::PartMorphData> = Vec::new();
         let mut hair_parts: Vec<crate::hair_physics::PartHairData> = Vec::new();
         for b in built_parts {
@@ -5004,9 +5006,15 @@ impl EnhancedAvatarSwap {
         if !hair_parts.is_empty() {
             let total_hair_verts: usize = hair_parts.iter().map(|h| h.verts.len()).sum();
             let chain_count = hair_rig.map(|hr| hr.chains.len()).unwrap_or(0);
+            let mode = if hair_rig.is_some_and(|hr| hr.is_synthetic()) {
+                "synthetic_mesh"
+            } else {
+                "bone_chains"
+            };
             viper::log!(
-                "model-replacement: experimental hair physics active: {chain_count} chain(s) across {} part(s) ({total_hair_verts} vert(s)), discrete={morph_is_discrete}",
+                "model-replacement: experimental hair physics active: {chain_count} chain(s) (mode={mode}) across {} part(s) ({total_hair_verts} vert(s)), head_bone={:?}, discrete={morph_is_discrete}",
                 hair_parts.len(),
+                hair_head_tracker.head_bi,
             );
         }
         if !morph_parts.is_empty() {
@@ -5081,6 +5089,7 @@ impl EnhancedAvatarSwap {
             morph_is_discrete,
             hair_parts,
             hair_solver,
+            hair_head_tracker,
             hair_last_ms: 0,
             pending_diffuse,
             pending_bump,
@@ -5593,7 +5602,11 @@ impl EnhancedAvatarSwap {
             return;
         };
         let yaw_rad = ped.heading().unwrap_or(0.0).to_radians();
-        if !solver.step([pos.x, pos.y, pos.z], yaw_rad, dt) {
+        let skel = ped_skeleton(ped);
+        let head_pose = self
+            .hair_head_tracker
+            .sample(skel, [pos.x, pos.y, pos.z], yaw_rad);
+        if !solver.step_head(head_pose, dt) {
             return;
         }
 
