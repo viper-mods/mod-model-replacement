@@ -471,9 +471,11 @@ pub fn classify_palette_foot_kind_with_skel(
 ///    high-heel pitch, Z-span, padding vertices, or unreadable VBs). Real shoes/sandals/heels
 ///    always skin heel/instep to `SKEL_L_Foot`/`SKEL_R_Foot` (and straps to calves).
 /// 2. Any tiny foot/toe-only component (`PaletteFootKind::FootOrToeOnly`):
-///    - `<= 450` verts and `<= 4` foot/toe bones: tagged if below ankle (`z_span < 11 cm`,
-///      `bbox_max[2] <= ankle_z + 6.0 cm`), OR even when bbox is unavailable (no real GTA VI
-///      shoe/sandal has `<= 450` verts).
+///    - `<= 450` verts and `<= 4` foot/toe bones: tagged whenever `z_span < 11 cm` (without
+///      requiring `bbox_max[2] <= ankle_z + 6 cm`, because stock toenail meshes can sit in a
+///      different local Z frame than `ankle_z`, e.g. bobinson `beta.94` `comp[10]` `v=350, pal=2,
+///      z=-0.157..-0.111, ankle_z=-0.920`), OR when bbox is unavailable. Still rejects tall
+///      `>= 11 cm` heels/booties!
 ///    - `<= 800` verts with bbox below ankle (`z_span < 9.5 cm`, `bbox_max[2] <= ankle_z + 5.0 cm`)
 ///      and either `<= 600` verts or forefoot-only depth (`y_span < 13 cm`; real shoes span
 ///      `22–28 cm` heel-to-toe).
@@ -495,10 +497,10 @@ pub fn is_vanilla_toenail_component_with_skel(
     }
     if pal_kind == PaletteFootKind::FootOrToeOnly {
         if vert_cap <= 450 && pal_len <= 4 {
-            return match (bbox_min, bbox_max, ankle_z) {
-                (Some(bmin), Some(bmax), Some(az)) => {
+            return match (bbox_min, bbox_max) {
+                (Some(bmin), Some(bmax)) => {
                     let z_span = bmax[2] - bmin[2];
-                    z_span.is_finite() && z_span >= 0.0 && z_span < 0.11 && bmax[2] <= az + 0.060
+                    z_span.is_finite() && z_span >= 0.0 && z_span < 0.11
                 }
                 _ => true,
             };
@@ -3740,6 +3742,18 @@ mod tests {
             None,
             None,
             Some(-0.92),
+            kind_foot,
+            2,
+        ));
+
+        // 2b. Foot-only tiny toenails (`v=350`, `pal=2`, `FootOrToeOnly`) whose local/cull bbox Z
+        //     (`-0.157..-0.111`) is not near `ankle_z=-0.920` (bobinson `beta.94` `comp[10]`
+        //     `[3396c2f1, 8d2f1152]`) -> MUST still be tagged unconditionally!
+        assert!(is_vanilla_toenail_component_with_skel(
+            350,
+            Some([-0.14, -0.20, -0.157]),
+            Some([0.14, -0.10, -0.111]),
+            Some(-0.920),
             kind_foot,
             2,
         ));

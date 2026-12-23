@@ -937,6 +937,30 @@ pub(crate) unsafe fn restore_gpu_skin_u32_backup(backup: &mut Vec<(usize, u32)>)
     }
 }
 
+/// Returns `true` when `saved_bufs` still tracks a live native replacement (`new_a8 != 0`) for
+/// `rdp`. A cleared `(rdp, 0, 0)` slot left behind by `absorb_game_skin_rebuild` returns `false`
+/// so `install_native_skin_remap_buffer` can natively replace the game's newly rebuilt remap buffer.
+#[inline]
+pub(crate) fn has_live_native_skin_remap(saved_bufs: &[(usize, usize, usize)], rdp: usize) -> bool {
+    saved_bufs.iter().any(|&(r, _, new_a8)| r == rdp && new_a8 != 0)
+}
+
+/// Records `(rdp, orig_a8, new_a8)` in `saved_bufs`, reusing an existing cleared `(rdp, 0, 0)` slot
+/// if present so repeated game skin-table rebuilds never accumulate duplicate entries.
+#[inline]
+pub(crate) fn record_native_skin_remap(
+    saved_bufs: &mut Vec<(usize, usize, usize)>,
+    rdp: usize,
+    orig_a8: usize,
+    new_a8: usize,
+) {
+    if let Some(slot) = saved_bufs.iter_mut().find(|e| e.0 == rdp) {
+        *slot = (rdp, orig_a8, new_a8);
+    } else {
+        saved_bufs.push((rdp, orig_a8, new_a8));
+    }
+}
+
 /// Replaces `*(rdp + RD_SKIN_REMAP_BUF)` with a freshly allocated native RAGE9 `R16_UINT`
 /// `sgaBuffer*` created by `sga::CreateBuffer` (`0x140AD0AD0`) holding the patched remap table,
 /// updates `*(dh + DH_SKIN_CTX_REMAP_BUF)` if it cached `orig_a8`, and restores `orig_a8`'s CPU
@@ -953,7 +977,7 @@ pub(crate) unsafe fn install_native_skin_remap_buffer(
     if !rd_ptr_readable(rdp, 0xC8) || !sga_u16_writable(rdp + RD_SKIN_REMAP_BUF, 8) {
         return None;
     }
-    if saved_bufs.iter().any(|&(r, _, _)| r == rdp) {
+    if has_live_native_skin_remap(saved_bufs, rdp) {
         return None;
     }
     let orig_a8 = rd::<usize>(rdp + RD_SKIN_REMAP_BUF);
@@ -1001,7 +1025,7 @@ pub(crate) unsafe fn install_native_skin_remap_buffer(
         }
     }
     *u16_backup = keep_bk;
-    saved_bufs.push((rdp, orig_a8, new_a8));
+    record_native_skin_remap(saved_bufs, rdp, orig_a8, new_a8);
     Some((orig_a8, new_a8, elem_cnt * 2))
 }
 
@@ -4848,6 +4872,13 @@ impl EnhancedAvatarSwap {
             && self.parts.iter().all(HostPatch::live)
     }
 
+    /// Guards `refresh_sg_map` against publishing a `lender_sg == 0` draw table while borrowed
+    /// hosts (such as `diff_sh=None` / `tex_cnt=3` components) depend on the lender's shader group.
+    #[inline]
+    fn should_publish_refreshed_sg_map(has_borrowed: bool, lender_sg: usize, map_empty: bool) -> bool {
+        !map_empty && (!has_borrowed || lender_sg != 0)
+    }
+
     /// After an outfit rebuild (a rifle holstered on the back) the game gives the host pieces and
     /// the lender new shader groups. The draw-time table (`ped_tex::set_pack_sg_map_with_drws`) is
     /// keyed on the old ones, so the hosts drew with their new garment groups instead of the
@@ -4859,14 +4890,29 @@ impl EnhancedAvatarSwap {
             return;
         }
         let rds = crate::live_ptrs::render_data_ptrs(dh);
-        let Some(&rdp0) = rds.first() else { return };
-        let ep0 = unsafe { rd::<usize>(rdp0 + nm::RD_COMP_ENTRIES) };
-        let cc0 = (unsafe { rd::<u32>(rdp0 + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
-        if !plausible(ep0) {
+        if rds.is_empty() {
             return;
         }
-        let sg_of0 = |c: usize| unsafe { rd::<usize>(ep0 + c * nm::COMP_ENTRY_STRIDE + nm::COMP_SG_HD) };
-        let lender_sg = self.meta_lender.filter(|&l| l < cc0).map(sg_of0).filter(|&s| plausible(s)).unwrap_or(0);
+        let lender_sg = self
+            .meta_lender
+            .and_then(|l| {
+                rds.iter().find_map(|&rdp| {
+                    let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
+                    let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+                    if !plausible(ep) || l >= cc {
+                        return None;
+                    }
+                    let le = ep + l * nm::COMP_ENTRY_STRIDE;
+                    [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW]
+                        .into_iter()
+                        .map(|off| unsafe { rd::<usize>(le + off) })
+                        .find(|&s| plausible(s))
+                })
+            })
+            .unwrap_or(0);
+        if !Self::should_publish_refreshed_sg_map(!self.meta_borrowed.is_empty(), lender_sg, false) {
+            return;
+        }
         let mut map: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(self.host_drws.len() * 2);
         for &rdp in &rds {
             let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
@@ -4899,7 +4945,9 @@ impl EnhancedAvatarSwap {
                 }
             }
         }
-        if map.is_empty() || map == self.sg_map_last {
+        if !Self::should_publish_refreshed_sg_map(!self.meta_borrowed.is_empty(), lender_sg, map.is_empty())
+            || map == self.sg_map_last
+        {
             return;
         }
         crate::ped_tex::set_owner_pack_sg_drw_entry_map(self.dh, &map);
@@ -5105,7 +5153,7 @@ impl EnhancedAvatarSwap {
     /// grow freed our old array a second time and restore wrote saved values into the freed remap
     /// buffer (crash a few seconds after holstering). Detects that and drops everything of ours
     /// the game took over, so only live arrays are ever freed or written.
-    fn absorb_game_rebuild(&mut self, rdp: usize) {
+    fn absorb_game_rebuild(&mut self, rdp: usize) -> bool {
         if absorb_game_skin_rebuild(
             rdp,
             &mut self.saved_active_bone_bufs,
@@ -5116,6 +5164,9 @@ impl EnhancedAvatarSwap {
             viper::log!(
                 "model-replacement: the game rebuilt the character's skin tables (a piece was added, e.g. a holstered weapon); re-applying the custom model's bones on the new ones"
             );
+            true
+        } else {
+            false
         }
     }
 
@@ -5261,6 +5312,7 @@ impl EnhancedAvatarSwap {
                 self.skin_sync_wrote = false;
             }
             let mut remap_flush: Vec<(usize, &'static str)> = Vec::new();
+            let mut any_skin_rebuilt = false;
             for &rdp in &rds {
                 {
                     unsafe {
@@ -5275,7 +5327,9 @@ impl EnhancedAvatarSwap {
                 }
                 self.keep_host_meta(rdp);
                 if same_rd_now && skin_sync_due && !self.gpu_skin_specs.is_empty() {
-                    self.absorb_game_rebuild(rdp);
+                    if self.absorb_game_rebuild(rdp) {
+                        any_skin_rebuilt = true;
+                    }
                     let _ = unsafe {
                         grow_rd_active_bones_for_specs(
                             rdp,
@@ -5311,7 +5365,43 @@ impl EnhancedAvatarSwap {
             SKIN_TRUST.store(false, core::sync::atomic::Ordering::Relaxed);
             if !remap_flush.is_empty() {
                 self.skin_sync_wrote = true;
-                let _ = sga_flush::flush_buffers(&remap_flush, "avatar_remap_resync");
+                // CRITICAL: NEVER invoke Layer 3 `gbuf_create_resource` (`remade=true`) on a
+                // game-owned `RD_SKIN_REMAP_BUF`! Use native `sga::CreateBuffer` (`0x140AD0AD0`)
+                // replacement (or in-place-only `flush_buffer_quiet`) so RAGE9's deferred-delete
+                // worker and render thread never see an in-place remade game remap buffer
+                // (fixes CrAcKy `mr-0312.log` beta.95 crash immediately after skin-table rebuild).
+                let mut replaced_origs: Vec<usize> = Vec::new();
+                for &rdp in &rds {
+                    let replaced = unsafe {
+                        install_native_skin_remap_buffer(
+                            dh_now,
+                            rdp,
+                            &mut self.gpu_skin_u16_backup,
+                            &mut self.saved_skin_remap_bufs,
+                        )
+                    };
+                    if let Some((orig_a8, new_a8, byte_len)) = replaced {
+                        replaced_origs.push(orig_a8);
+                        viper::log!(
+                            "model-replacement: sga_flush[avatar_remap_resync_native] rd={rdp:#x} orig={orig_a8:#x} -> new={new_a8:#x} len={byte_len} (0x140ad0ad0)"
+                        );
+                    }
+                }
+                for &(buf, _) in &remap_flush {
+                    if !replaced_origs.contains(&buf) {
+                        let _ = sga_flush::flush_buffer_quiet(buf, "avatar_remap_resync");
+                    }
+                }
+            }
+            if any_skin_rebuilt {
+                // RAGE9 just rebuilt skin/component tables in-place: drop cached `(shader, slot)`
+                // entries and defer the shader-group texture walk / initial bind until the rebuild
+                // settles (prevents dereferencing freed/recycled `grcInstanceData` pointers).
+                self.slot_cache = Default::default();
+                self.last_walk_ms = g.now_ms();
+                if !self.tex_bound {
+                    return;
+                }
             }
         }
 
@@ -6974,5 +7064,70 @@ mod tests {
             None,
             "NULL-SG NPC sharing Jason's garment drawable must NOT receive Jason's cloned mesh"
         );
+    }
+
+    #[test]
+    fn cleared_remap_slot_after_game_rebuild_allows_fresh_native_replacement() {
+        // Regression for CrAcKy (`mr-0312.log`, beta.95): when `absorb_game_skin_rebuild` clears
+        // a rebuilt `(rdp, orig_a8, new_a8)` entry to `(rdp, 0, 0)`, `has_live_native_skin_remap`
+        // MUST return `false` so `install_native_skin_remap_buffer` can natively replace the game's
+        // newly rebuilt `RD_SKIN_REMAP_BUF` instead of permanently skipping it, and
+        // `record_native_skin_remap` MUST reuse the cleared slot without duplicating `rdp`.
+        use super::{
+            absorb_game_skin_rebuild, has_live_native_skin_remap, record_native_skin_remap,
+            RD_SKIN_ACTIVE_BONES, RD_SKIN_REMAP_BUF,
+        };
+        let mut fake_rd = [0u8; 0x100];
+        let rdp = fake_rd.as_mut_ptr() as usize;
+        let orig_a8 = 0x12e2_5b3a0usize;
+        let our_a8 = 0x1369_b3a00usize;
+        let fake_a8 = [0u8; 0x40];
+        let game_rebuilt_a8 = fake_a8.as_ptr() as usize;
+        let our_a8_v2 = 0x1390_00800usize;
+
+        let mut saved_remap = vec![(rdp, orig_a8, our_a8)];
+        assert!(has_live_native_skin_remap(&saved_remap, rdp));
+
+        // Game rebuilds `RD_SKIN_REMAP_BUF` to `game_rebuilt_a8`.
+        unsafe {
+            *(rdp.wrapping_add(RD_SKIN_ACTIVE_BONES) as *mut usize) = 0;
+            *(rdp.wrapping_add(RD_SKIN_REMAP_BUF) as *mut usize) = game_rebuilt_a8;
+        }
+        let mut saved_active = [];
+        let mut u32_bk = Vec::new();
+        let mut u16_bk = Vec::new();
+        assert!(absorb_game_skin_rebuild(
+            rdp,
+            &mut saved_active,
+            &mut saved_remap,
+            &mut u32_bk,
+            &mut u16_bk,
+        ));
+        assert_eq!(saved_remap, vec![(rdp, 0, 0)]);
+        assert!(
+            !has_live_native_skin_remap(&saved_remap, rdp),
+            "cleared (rdp, 0, 0) slot must allow fresh native skin-remap replacement"
+        );
+
+        record_native_skin_remap(&mut saved_remap, rdp, game_rebuilt_a8, our_a8_v2);
+        assert_eq!(saved_remap.len(), 1, "reused cleared slot must not duplicate rdp");
+        assert_eq!(saved_remap[0], (rdp, game_rebuilt_a8, our_a8_v2));
+        assert!(has_live_native_skin_remap(&saved_remap, rdp));
+    }
+
+    #[test]
+    fn refresh_sg_map_refuses_zero_lender_when_hosts_borrow_lender() {
+        // Regression for CrAcKy (`mr-0306.log`): during an outfit rebuild when the lender's
+        // shader group transiently reads 0, `refresh_sg_map` MUST NOT publish `lender_sg = 0`
+        // for borrowed hosts (including `diff_sh=None` / `tex_cnt=3` slots).
+        use super::EnhancedAvatarSwap;
+
+        assert!(
+            !EnhancedAvatarSwap::should_publish_refreshed_sg_map(true, 0, false),
+            "must not publish lender_sg=0 when borrowed hosts exist"
+        );
+        assert!(EnhancedAvatarSwap::should_publish_refreshed_sg_map(true, 0x136d_f15c0, false));
+        assert!(EnhancedAvatarSwap::should_publish_refreshed_sg_map(false, 0, false));
+        assert!(!EnhancedAvatarSwap::should_publish_refreshed_sg_map(false, 0x136d_f15c0, true));
     }
 }
