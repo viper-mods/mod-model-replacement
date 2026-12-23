@@ -67,7 +67,7 @@ pub const TARGETED_SLOT_MIN_VERTS: u32 = 64;
 pub const MAX_PACK_TEX_DIM: u32 = 2048;
 
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
-const MAX_ASSET_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
 const MAX_PED_COMPS: usize = 64;
 
 /// GTA VI 32-bit lowercase Jenkins one-at-a-time bone/asset hash (`joaat_lower`).
@@ -1094,16 +1094,18 @@ where
     }
 }
 
-/// Returns `true` if skeleton bone `bi` is `head_bi` or any descendant of `SKEL_Head` in RAGE9's
-/// `parents` array (catches 100% of eyeballs, eyelashes, teeth, tongue, jaw, ears, and hair
-/// without accidentally keeping shirt collars weighted to `SKEL_Neck0`!).
-pub(crate) fn is_skel_head_descendant(
+/// Returns `true` if skeleton bone `bi` is `ancestor_bi` or any descendant of it in RAGE9's
+/// `parents` array.
+pub(crate) fn is_skel_bone_descendant(
     mut bi: usize,
     parents: &[Option<usize>],
-    head_bi: Option<usize>,
+    ancestor_bi: Option<usize>,
 ) -> bool {
+    let Some(target) = ancestor_bi else {
+        return false;
+    };
     for _ in 0..32 {
-        if Some(bi) == head_bi {
+        if bi == target {
             return true;
         }
         let Some(Some(p)) = parents.get(bi).copied() else {
@@ -1115,6 +1117,17 @@ pub(crate) fn is_skel_head_descendant(
         bi = p;
     }
     false
+}
+
+/// Returns `true` if skeleton bone `bi` is `head_bi` or any descendant of `SKEL_Head` in RAGE9's
+/// `parents` array (catches 100% of eyeballs, eyelashes, teeth, tongue, jaw, ears, and hair
+/// without accidentally keeping shirt collars weighted to `SKEL_Neck0`!).
+pub(crate) fn is_skel_head_descendant(
+    bi: usize,
+    parents: &[Option<usize>],
+    head_bi: Option<usize>,
+) -> bool {
+    is_skel_bone_descendant(bi, parents, head_bi)
 }
 
 /// Recomputes area-weighted smooth vertex normals by welding coincident positions (0.1 mm grid)
@@ -5444,6 +5457,10 @@ fn install_pack_on_ped(
     let head_bind_z = head_bi
         .and_then(|bi| binds.get(bi).copied().flatten())
         .map(|p| p[2]);
+    let foot_l_bi = skeleton_bone_index(skel, nm::BONE_L_FOOT).map(|i| i as usize);
+    let foot_r_bi = skeleton_bone_index(skel, nm::BONE_R_FOOT).map(|i| i as usize);
+    let toe_l_bi = skeleton_bone_index(skel, nm::BONE_L_TOE0).map(|i| i as usize);
+    let toe_r_bi = skeleton_bone_index(skel, nm::BONE_R_TOE0).map(|i| i as usize);
 
     for i in 0..comp_count {
         let entry = entries_ptr + i * nm::COMP_ENTRY_STRIDE;
@@ -5659,11 +5676,11 @@ fn install_pack_on_ped(
             && vert_cap >= 16
         {
             let mut is_toenail = false;
-            if vert_cap <= 800 {
+            if vert_cap <= 1600 {
                 let mut bb_opt: Option<([f32; 3], [f32; 3])> = None;
                 if let Some(tpl) = (unsafe { SoaTemplate::from_live(gd.vdecl, gd.vb) }) {
                     let off0 = try_read::<u32>(vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
-                    let vn = (vert_cap as usize).min(800);
+                    let vn = (vert_cap as usize).min(1600);
                     if plausible(gd.vb_gpu_addr) && readable(gd.vb_gpu_addr, off0 + vn * 8) {
                         let axis_sel = tpl.header_u32[27];
                         let lo = [
@@ -5699,25 +5716,75 @@ fn install_pack_on_ped(
                         }
                     }
                 }
-                if crate::clothing_fit::is_vanilla_toenail_component_with_palette(
+                // Fallback to drawable cull sphere when VB CPU staging is unavailable.
+                if bb_opt.is_none() {
+                    if let Some(sp) = try_read::<[f32; 4]>(drw + DRAWABLE_CULL_SPHERE) {
+                        if sp[0].is_finite()
+                            && sp[1].is_finite()
+                            && sp[2].is_finite()
+                            && sp[3].is_finite()
+                            && sp[3] > 0.0
+                            && sp[3] < 0.50
+                        {
+                            bb_opt = Some((
+                                [sp[0] - sp[3], sp[1] - sp[3], sp[2] - sp[3]],
+                                [sp[0] + sp[3], sp[1] + sp[3], sp[2] + sp[3]],
+                            ));
+                        }
+                    }
+                }
+                let pal_kind = crate::clothing_fit::classify_palette_foot_kind_with_skel(
+                    &stock_pal,
+                    |bid| {
+                        skeleton_bone_index(skel, bid)
+                            .map(|bi| {
+                                let bi = bi as usize;
+                                is_skel_bone_descendant(bi, &parents, toe_l_bi)
+                                    || is_skel_bone_descendant(bi, &parents, toe_r_bi)
+                            })
+                            .unwrap_or(false)
+                    },
+                    |bid| {
+                        skeleton_bone_index(skel, bid)
+                            .map(|bi| {
+                                let bi = bi as usize;
+                                if is_skel_bone_descendant(bi, &parents, foot_l_bi)
+                                    || is_skel_bone_descendant(bi, &parents, foot_r_bi)
+                                {
+                                    return true;
+                                }
+                                if let (Some(az), Some(Some(bp))) = (ankle_z, binds.get(bi)) {
+                                    if bp[2].is_finite() && bp[2] <= az + 0.025 {
+                                        return true;
+                                    }
+                                }
+                                false
+                            })
+                            .unwrap_or(false)
+                    },
+                );
+                if crate::clothing_fit::is_vanilla_toenail_component_with_skel(
                     vert_cap,
                     bb_opt.map(|b| b.0),
                     bb_opt.map(|b| b.1),
                     ankle_z,
-                    &stock_pal,
+                    pal_kind,
+                    stock_pal.len(),
                 ) {
                     is_toenail = true;
                     let (z0, z1) = bb_opt.map(|(lo, hi)| (lo[2], hi[2])).unwrap_or((f32::NAN, f32::NAN));
                     viper::log!(
-                        "body_packs: clothing_fit: tagged vanilla toenail comp[{i}] (v={vert_cap}, pal={}, z={z0:.3}..{z1:.3}, ankle_z={:.3})",
+                        "body_packs: clothing_fit: tagged vanilla toenail comp[{i}] (v={vert_cap}, pal={} {:?}, z={z0:.3}..{z1:.3}, ankle_z={:.3})",
                         stock_pal.len(),
+                        pal_kind,
                         ankle_z.unwrap_or(f32::NAN),
                     );
-                } else if vert_cap <= 600 {
+                } else if vert_cap <= 800 {
                     let (z0, z1) = bb_opt.map(|(lo, hi)| (lo[2], hi[2])).unwrap_or((f32::NAN, f32::NAN));
                     viper::log!(
-                        "body_packs: clothing_fit: tiny non-toenail comp[{i}] (v={vert_cap}, pal={} {:08x?}, z={z0:.3}..{z1:.3}, ankle_z={:.3})",
+                        "body_packs: clothing_fit: tiny non-toenail comp[{i}] (v={vert_cap}, pal={} {:?} {:08x?}, z={z0:.3}..{z1:.3}, ankle_z={:.3})",
                         stock_pal.len(),
+                        pal_kind,
                         &stock_pal[..stock_pal.len().min(6)],
                         ankle_z.unwrap_or(f32::NAN),
                     );
@@ -5735,8 +5802,15 @@ fn install_pack_on_ped(
         }
         // Detect dedicated vanilla `has_skin` feet component for High-Heel Option A (keep vanilla
         // Lucia feet + toes inside strappy heels while dropping VaM feet below the ankle).
+        // Require `vert_cap >= 500` so a tiny `has_skin` toenail/ornament can never masquerade as
+        // a full vanilla feet mesh and falsely trigger Option A!
         let mut is_feet = false;
-        if wear_vanilla_clothing && has_skin && role != ComponentRole::HeadOrHair && pos_stride == 8 {
+        if wear_vanilla_clothing
+            && has_skin
+            && role != ComponentRole::HeadOrHair
+            && pos_stride == 8
+            && vert_cap >= 500
+        {
             if let Some(az) = ankle_z {
                 if let Some(tpl) = (unsafe { SoaTemplate::from_live(gd.vdecl, gd.vb) }) {
                     let off0 = try_read::<u32>(vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;

@@ -429,14 +429,103 @@ pub fn is_foot_or_toe_only_palette(stock_pal: &[u32]) -> bool {
         && stock_pal.iter().all(|&b| is_foot_or_toe_bone_hash(b))
 }
 
-/// Palette-aware vanilla toenail detector:
-/// 1. Any non-skin component with `1..=800` verts whose entire bone palette consists solely of toe
-///    bones (`SKEL_L_Toe0`/`SKEL_R_Toe0`, e.g. Lucia `comp[10]` `v=350, pal=2`) is unconditionally
-///    tagged as vanilla toenails (immune to high-heel pitch, Z-span, or padding vertices).
-/// 2. Any tiny foot/toe-only component (`<= 600` verts, `<= 6` foot/toe bones) with Z-span `< 9.5 cm`
-///    and `bbox_max[2] <= ankle_z + 5.0 cm` is also tagged as vanilla toenails (covers foot-skinned
-///    painted nails even when pitched in heels, while rejecting real shoes/sandals/heels).
+/// Classifies a component's bone palette into toe-only, foot/toe-only, or other using BOTH
+/// the live RAGE9 skeleton hierarchy/bind positions and known GTA V/VI bone name hashes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteFootKind {
+    ToeOnly,
+    FootOrToeOnly,
+    Other,
+}
+
+/// Classifies `stock_pal` (`1..=12` bones) using caller-supplied skeleton predicates
+/// (`is_toe_bone`, `is_foot_or_toe_bone`) combined with the static GTA V/VI hash tables.
+/// Using the live RAGE9 `parents` hierarchy + bind-pose Z catches GTA VI's new RAGE9 toe/foot
+/// helper bones (`MH_L_Toe*`, `RB_L_Toe*`, `SKEL_L_Toe00`..`04`, `BM_L_Toe*`, etc.) whose exact
+/// names are not in the GTA V hash list.
+#[inline]
+pub fn classify_palette_foot_kind_with_skel(
+    stock_pal: &[u32],
+    is_toe_bone: impl Fn(u32) -> bool,
+    is_foot_or_toe_bone: impl Fn(u32) -> bool,
+) -> PaletteFootKind {
+    if stock_pal.is_empty() || stock_pal.len() > 12 {
+        return PaletteFootKind::Other;
+    }
+    if stock_pal.iter().all(|&b| is_toe_bone_hash(b) || is_toe_bone(b)) {
+        return PaletteFootKind::ToeOnly;
+    }
+    if stock_pal
+        .iter()
+        .all(|&b| is_foot_or_toe_bone_hash(b) || is_toe_bone(b) || is_foot_or_toe_bone(b))
+    {
+        return PaletteFootKind::FootOrToeOnly;
+    }
+    PaletteFootKind::Other
+}
+
+/// Skeleton- and palette-aware vanilla toenail detector:
+/// 1. Any non-skin component with `1..=1600` verts whose entire bone palette consists solely of
+///    toe bones (`PaletteFootKind::ToeOnly`, including any RAGE9 skeleton descendant of
+///    `SKEL_L_Toe0`/`SKEL_R_Toe0`) is unconditionally tagged as vanilla toenails (immune to
+///    high-heel pitch, Z-span, padding vertices, or unreadable VBs). Real shoes/sandals/heels
+///    always skin heel/instep to `SKEL_L_Foot`/`SKEL_R_Foot` (and straps to calves).
+/// 2. Any tiny foot/toe-only component (`PaletteFootKind::FootOrToeOnly`):
+///    - `<= 450` verts and `<= 4` foot/toe bones: tagged if below ankle (`z_span < 11 cm`,
+///      `bbox_max[2] <= ankle_z + 6.0 cm`), OR even when bbox is unavailable (no real GTA VI
+///      shoe/sandal has `<= 450` verts).
+///    - `<= 800` verts with bbox below ankle (`z_span < 9.5 cm`, `bbox_max[2] <= ankle_z + 5.0 cm`)
+///      and either `<= 600` verts or forefoot-only depth (`y_span < 13 cm`; real shoes span
+///      `22–28 cm` heel-to-toe).
 /// 3. Otherwise falls back to the strict geometric [`is_vanilla_toenail_component`] check.
+#[inline]
+pub fn is_vanilla_toenail_component_with_skel(
+    vert_cap: u32,
+    bbox_min: Option<[f32; 3]>,
+    bbox_max: Option<[f32; 3]>,
+    ankle_z: Option<f32>,
+    pal_kind: PaletteFootKind,
+    pal_len: usize,
+) -> bool {
+    if vert_cap == 0 || vert_cap > 1600 {
+        return false;
+    }
+    if pal_kind == PaletteFootKind::ToeOnly {
+        return true;
+    }
+    if pal_kind == PaletteFootKind::FootOrToeOnly {
+        if vert_cap <= 450 && pal_len <= 4 {
+            return match (bbox_min, bbox_max, ankle_z) {
+                (Some(bmin), Some(bmax), Some(az)) => {
+                    let z_span = bmax[2] - bmin[2];
+                    z_span.is_finite() && z_span >= 0.0 && z_span < 0.11 && bmax[2] <= az + 0.060
+                }
+                _ => true,
+            };
+        }
+        if let (Some(bmin), Some(bmax), Some(az)) = (bbox_min, bbox_max, ankle_z) {
+            if vert_cap <= 800 {
+                let z_span = bmax[2] - bmin[2];
+                let y_span = bmax[1] - bmin[1];
+                if z_span.is_finite()
+                    && z_span >= 0.0
+                    && z_span < 0.095
+                    && bmax[2] <= az + 0.050
+                    && (vert_cap <= 600 || (y_span.is_finite() && y_span < 0.13))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if let (Some(bmin), Some(bmax), Some(az)) = (bbox_min, bbox_max, ankle_z) {
+        return is_vanilla_toenail_component(vert_cap, bmin, bmax, az);
+    }
+    false
+}
+
+/// Palette-aware vanilla toenail detector (static-hash wrapper around
+/// [`is_vanilla_toenail_component_with_skel`]).
 #[inline]
 pub fn is_vanilla_toenail_component_with_palette(
     vert_cap: u32,
@@ -445,22 +534,15 @@ pub fn is_vanilla_toenail_component_with_palette(
     ankle_z: Option<f32>,
     stock_pal: &[u32],
 ) -> bool {
-    if vert_cap == 0 || vert_cap > 800 {
-        return false;
-    }
-    if is_toe_only_palette(stock_pal) {
-        return true;
-    }
-    if let (Some(bmin), Some(bmax), Some(az)) = (bbox_min, bbox_max, ankle_z) {
-        if vert_cap <= 600 && is_foot_or_toe_only_palette(stock_pal) {
-            let z_span = bmax[2] - bmin[2];
-            if z_span.is_finite() && z_span >= 0.0 && z_span < 0.095 && bmax[2] <= az + 0.050 {
-                return true;
-            }
-        }
-        return is_vanilla_toenail_component(vert_cap, bmin, bmax, az);
-    }
-    false
+    let pal_kind = classify_palette_foot_kind_with_skel(stock_pal, |_| false, |_| false);
+    is_vanilla_toenail_component_with_skel(
+        vert_cap,
+        bbox_min,
+        bbox_max,
+        ankle_z,
+        pal_kind,
+        stock_pal.len(),
+    )
 }
 
 /// Returns `true` if a `has_skin == true` vanilla component is a dedicated feet/lower-ankle
@@ -3606,6 +3688,95 @@ mod tests {
             Some([0.38, 0.05, 0.08]),
             Some(-0.92),
             &[l_hand],
+        ));
+    }
+
+    #[test]
+    fn vanilla_toenail_detector_handles_gta6_skel_descendants_and_unreadable_vb() {
+        // Regression test for bobinson (`v0.4.3-beta.92` -> `beta.94`): GTA VI RAGE9 toe/foot
+        // helper bones (`MH_L_Toe*`, `RB_L_Toe*`, `SKEL_L_Toe00`, etc.) are not in the static
+        // GTA V hash list, and discrete-VRAM/unreadable VBs can yield `bbox = None`.
+        let unknown_l_toe = 0x1122_3344u32;
+        let unknown_r_toe = 0x5566_7788u32;
+        let unknown_l_foot_helper = 0x99AA_BBCCu32;
+        let unknown_r_foot_helper = 0xDDEE_FF00u32;
+        let l_calf = joaat_lower_const("skel_l_calf");
+
+        // 1. Unknown GTA VI toe bone hashes resolved via live skeleton hierarchy -> `ToeOnly` -> tagged!
+        let kind_toe = classify_palette_foot_kind_with_skel(
+            &[unknown_l_toe, unknown_r_toe],
+            |b| b == unknown_l_toe || b == unknown_r_toe,
+            |_| false,
+        );
+        assert_eq!(kind_toe, PaletteFootKind::ToeOnly);
+        assert!(is_vanilla_toenail_component_with_skel(
+            350,
+            None,
+            None,
+            None,
+            kind_toe,
+            2,
+        ));
+        // High-poly sculpted toe-only nails (`v=950`) -> still tagged!
+        assert!(is_vanilla_toenail_component_with_skel(
+            950,
+            None,
+            None,
+            None,
+            kind_toe,
+            2,
+        ));
+
+        // 2. Foot-only tiny toenails (`v=350`, `pal=2`) with unknown foot helper hashes AND
+        //    unreadable VB (`bbox = None`) -> MUST still be tagged as toenails!
+        let kind_foot = classify_palette_foot_kind_with_skel(
+            &[unknown_l_foot_helper, unknown_r_foot_helper],
+            |_| false,
+            |b| b == unknown_l_foot_helper || b == unknown_r_foot_helper,
+        );
+        assert_eq!(kind_foot, PaletteFootKind::FootOrToeOnly);
+        assert!(is_vanilla_toenail_component_with_skel(
+            350,
+            None,
+            None,
+            Some(-0.92),
+            kind_foot,
+            2,
+        ));
+
+        // 3. Forefoot-only medium toenails (`v=700`, `y_span = 6 cm` at toe tips) -> tagged,
+        //    whereas a full-length flat shoe/sandal (`v=700`, `y_span = 24 cm` heel-to-toe) -> NOT tagged!
+        assert!(is_vanilla_toenail_component_with_skel(
+            700,
+            Some([-0.14, -0.22, -0.99]),
+            Some([0.14, -0.16, -0.93]), // y_span = 6 cm (toe tips only)
+            Some(-0.92),
+            kind_foot,
+            2,
+        ));
+        assert!(!is_vanilla_toenail_component_with_skel(
+            700,
+            Some([-0.15, -0.22, -1.00]),
+            Some([0.15, 0.02, -0.93]), // y_span = 24 cm (full heel-to-toe sandal)
+            Some(-0.92),
+            kind_foot,
+            2,
+        ));
+
+        // 4. Calf-attached strap/bootie -> `Other`, NEVER tagged as toenails!
+        let kind_calf = classify_palette_foot_kind_with_skel(
+            &[unknown_l_foot_helper, l_calf],
+            |_| false,
+            |b| b == unknown_l_foot_helper,
+        );
+        assert_eq!(kind_calf, PaletteFootKind::Other);
+        assert!(!is_vanilla_toenail_component_with_skel(
+            350,
+            Some([-0.15, -0.22, -1.00]),
+            Some([0.15, 0.05, -0.88]),
+            Some(-0.92),
+            kind_calf,
+            2,
         ));
     }
 }

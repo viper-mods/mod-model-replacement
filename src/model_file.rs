@@ -1,14 +1,17 @@
-//! Reading `.glb` / `.vrm` / `.fbx` model files: the whole file up to the framework's model limit
-//! (`replace::MAX_GLB_BYTES`), unified parsing into `viper::glb::GlbAsset` (with automatic
-//! `<stem>/` external texture resolution for `.fbx`), and player-facing size limit notices.
+//! Reading `.glb` / `.vrm` / `.fbx` model files: the whole file up to [`MAX_MODEL_BYTES`]
+//! (512 MB), unified parsing into `viper::glb::GlbAsset` (with automatic `<stem>/` external
+//! texture resolution for `.fbx`), and player-facing size limit notices.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use viper::glb::{parse_json, CoordSystem, GlbAsset, GlbError, JsonVal};
-use viper::replace;
-use viper_rt::sys::ReadError;
+use viper_rt::sys::{ReadError, WidePath};
+
+/// Maximum `.glb` / `.vrm` / `.fbx` model file size accepted by Model Replacement (512 MB).
+/// High-resolution VRM avatars with 4K/8K textures commonly land in the 260–400 MB range.
+pub const MAX_MODEL_BYTES: usize = 512 * 1024 * 1024;
 
 const GLB_MAGIC: u32 = 0x4654_6C67;
 const GLB_CHUNK_JSON: u32 = 0x4E4F_534A;
@@ -43,10 +46,13 @@ pub fn too_big_text(full: &str, size: u64, max: usize) -> String {
     )
 }
 
-/// Reads the model file at `full` (a full path, see `replace::resolve_glb_path`). `what` names
-/// the caller in the log. A file over the limit is logged and queued for [`take_notes`].
+/// Reads the model file at `full` (a full path, see `replace::resolve_glb_path`) up to
+/// [`MAX_MODEL_BYTES`] (512 MB). `what` names the caller in the log. A file over the limit is
+/// logged and queued for [`take_notes`].
 pub fn read(full: &str, what: &str) -> Result<Vec<u8>, ReadError> {
-    let r = replace::read_glb(full);
+    let wide: Vec<u16> = full.encode_utf16().collect();
+    let path = WidePath::join(&[&wide], "");
+    let r = viper_rt::sys::read_file_checked(&path, MAX_MODEL_BYTES);
     match r {
         Ok(_) => {}
         Err(ReadError::NotFound) => viper::log!("model-replacement: {what}: '{full}' not found"),
@@ -164,8 +170,14 @@ mod tests {
 
     #[test]
     fn too_big_message_names_the_file_and_sizes() {
-        let t = too_big_text("C:\\Games\\GTA6\\mods\\models\\Nardoragon.glb", 74 * 1024 * 1024 + 5, 256 << 20);
-        assert_eq!(t, "Nardoragon.glb is 75 MB; the limit is 256 MB");
+        assert_eq!(MAX_MODEL_BYTES, 512 * 1024 * 1024);
+        assert!(314 * 1024 * 1024 <= MAX_MODEL_BYTES);
+        let t = too_big_text(
+            "C:\\Games\\GTA6\\mods\\models\\Nardoragon.glb",
+            520 * 1024 * 1024 + 5,
+            MAX_MODEL_BYTES,
+        );
+        assert_eq!(t, "Nardoragon.glb is 521 MB; the limit is 512 MB");
         assert_eq!(file_name("a/b/x.vrm"), "x.vrm");
     }
 
