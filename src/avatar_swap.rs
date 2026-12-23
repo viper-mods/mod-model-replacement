@@ -1170,12 +1170,25 @@ pub(crate) fn is_sparse_outfit(room_tris: usize, total_tris: usize) -> bool {
     room_tris < SPARSE_ROOM_TRIS && room_tris * 100 < total_tris * MIN_ROOM_PERCENT
 }
 
-/// A part whose shader has no DiffuseTex: it draws the custom model with the garment's own colour
-/// texture (white on Lucia's head accessories, white on Jason's body), so it is only used when the
-/// other parts can't hold the model. `tex_cnt` is kept for the log.
+/// A part whose shader has no DiffuseTex: hair/groom/cloth-overlay accessories (Lucia's
+/// `comp[15, 17, 19, 20, 21]`, `tex_cnt=3`, `bmask=0xff01..0xff0b`, `meta_ab=[*, 0xd0]`,
+/// `mask=0x2f7330211`, `cloth != 0`) are never safe avatar hosts. `tex_cnt` is kept for the log.
 pub(crate) fn is_weak_host(has_diff: bool, tex_cnt: usize) -> bool {
     let _ = tex_cnt;
     !has_diff
+}
+
+/// Returns `true` whenever `diff_sh=None` (weak) components must be excluded from avatar host
+/// selection. Previously we fell back to weak hosts whenever `strong_room * 4 < total_tris * 3`,
+/// which caused dense 59k-tri models (`FemNardoV3.vrm`) on Lucia (`strong_room ≈ 38k`) to pull in
+/// `comp[15, 17, 19, 20, 21]` (`diff_sh=None`, `bmask=0xff01..0xff0b`, `meta_ab=[*, 0xd0/0xd6]`,
+/// `mask=0x2f7330211`, `cloth != 0`) and crash RAGE9's renderer on the very first draw frame!
+/// Always exclude `diff_sh=None` hosts unless an explicit debug `NATIVE_HOSTS_MASK` override is
+/// active — dense models simplify cleanly onto the valid `DiffuseTex` (`0x7f01`) hosts instead,
+/// and truly bare outfits (`strong_room < 8000`) trigger `ROOM_TOO_SMALL` so the ped is dressed.
+#[inline]
+pub(crate) fn should_skip_weak_hosts(weak_non_empty: bool, allowed_mask: u64) -> bool {
+    weak_non_empty && allowed_mask == 0
 }
 
 /// Bit `i` set for every host component `i` below 64.
@@ -3092,9 +3105,9 @@ impl EnhancedAvatarSwap {
         skip_weak.set(true);
         let strong_room: usize = budgets(mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
         let weak: Vec<usize> = cands.iter().filter(|c| is_weak_host(c.has_diff, c.tex_cnt)).map(|c| c.idx).collect();
-        let room_tris = if !weak.is_empty() && strong_room * 4 >= total_tris * 3 {
+        let room_tris = if should_skip_weak_hosts(!weak.is_empty(), allowed) {
             viper::log!(
-                "model-replacement: not using part(s) comp{weak:?} as hosts (no DiffuseTex shader; they drew the model with their garment texture)"
+                "model-replacement: not using part(s) comp{weak:?} as hosts (no DiffuseTex shader; hair/overlay components are excluded so dense models simplify onto valid DiffuseTex hosts)"
             );
             strong_room
         } else {
@@ -5518,7 +5531,10 @@ impl EnhancedAvatarSwap {
                     }
                     let mut swapped = 0usize;
                     for &sg in &sgs {
-                        if !plausible(sg) || !crate::live_ptrs::is_readable(sg + nm::SG_COUNT, 2) {
+                        if !plausible(sg)
+                            || !crate::live_ptrs::is_readable(sg + nm::SG_COUNT, 2)
+                            || sg_diffuse_shader(sg).is_none()
+                        {
                             continue;
                         }
                         let sh_arr = unsafe { rd::<usize>(sg + nm::SG_SHADERS) };
@@ -6853,6 +6869,12 @@ mod tests {
         assert!(!super::is_weak_host(true, 3));
         // Any part without a DiffuseTex shader (Jason's white body hosts too).
         assert!(super::is_weak_host(false, 9));
+        // Never fall back to diff_sh=None hair/overlay hosts in normal installs (allowed == 0),
+        // even when a dense 59k-tri model (FemNardoV3.vrm) exceeds Lucia's ~38k strong_room!
+        assert!(super::should_skip_weak_hosts(true, 0));
+        assert!(!super::should_skip_weak_hosts(false, 0));
+        // Explicit NATIVE_HOSTS_MASK debug override preserves manual host pinning.
+        assert!(!super::should_skip_weak_hosts(true, 1u64 << 15));
     }
 
     #[test]

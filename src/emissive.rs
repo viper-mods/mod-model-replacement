@@ -169,9 +169,9 @@ pub fn merge_ped_shader_bucket_mask(
     host_drawable_mask: Option<u32>,
 ) -> u32 {
     let lo = if (em_mask & 0xFF) != 0 { em_mask & 0xFF } else { 1 };
-    let hi_em = em_mask & 0xFFFF_FF00;
-    let hi_sh = host_shader_mask.unwrap_or(0) & 0xFFFF_FF00;
-    let hi_drw = host_drawable_mask.unwrap_or(0) & 0xFFFF_FF00;
+    let hi_em = em_mask & DEFAULT_PED_SUB_BUCKET_MASK;
+    let hi_sh = host_shader_mask.unwrap_or(0) & DEFAULT_PED_SUB_BUCKET_MASK;
+    let hi_drw = host_drawable_mask.unwrap_or(0) & DEFAULT_PED_SUB_BUCKET_MASK;
     let hi = if (hi_em | hi_sh | hi_drw) != 0 {
         hi_em | hi_sh | hi_drw
     } else {
@@ -797,5 +797,7 @@ mod tests {
         assert_eq!(merge_ped_shader_bucket_mask(0x04, Some(0x7F01), Some(0x7F01)), 0x7F04);
         // Zero low byte defaults to opaque bucket 0 (0x01).
         assert_eq!(merge_ped_shader_bucket_mask(0x00, Some(0x7F01), None), 0x7F01);
+        // Hair/overlay bit 0x8000 (0xFF0B / 0xFF09) must never leak onto ped_standard_emissive_layer.
+        assert_eq!(merge_ped_shader_bucket_mask(0x01, Some(0xFF0B), Some(0xFF09)), 0x7F01);
     }
 }
