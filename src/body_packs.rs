@@ -4187,8 +4187,8 @@ impl<const N: usize> AlignedBuf<N> {
 /// Returned exclusively for the target ped inside `ped_tex::get_comp_hook` (`*out_drw = drw_ptr`)
 /// so the game's shared streamed `rmcDrawable` / `grcVertexBuffer` / `MeshletData` / `m_BoneIds`
 /// remain 100% untouched for all nearby NPCs!
-struct ClonedHostDrawable {
-    comp_idx: usize,
+pub(crate) struct ClonedHostDrawable {
+    pub(crate) comp_idx: usize,
     drw: alloc::boxed::Box<AlignedBuf<0x100>>,
     _lod0: alloc::boxed::Box<AlignedBuf<0x20>>,
     _model_arr: alloc::boxed::Box<[usize; 1]>,
@@ -4201,25 +4201,40 @@ struct ClonedHostDrawable {
     _aabbs: alloc::boxed::Box<AlignedBuf<0x40>>,
     shader_idx: alloc::boxed::Box<[u16; 1]>,
     _bone_ids: alloc::boxed::Box<[u32]>,
-    new_vb_sga: usize,
-    new_md_sga: usize,
+    pub(crate) new_vb_sga: usize,
+    pub(crate) new_md_sga: usize,
 }
 
 impl ClonedHostDrawable {
     #[inline]
-    fn drw_ptr(&self) -> usize {
+    pub(crate) fn drw_ptr(&self) -> usize {
         self.drw.as_ptr()
     }
 
-    fn set_shader_idx(&mut self, sh: u16) {
+    #[inline]
+    pub(crate) fn geom_ptr(&self) -> usize {
+        self._geom.as_ptr()
+    }
+
+    #[inline]
+    pub(crate) fn vb_ptr(&self) -> usize {
+        self._vb.as_ptr()
+    }
+
+    #[inline]
+    pub(crate) fn vb_cpu_ptr(&self) -> usize {
+        try_read::<usize>(self.new_vb_sga + nm::VB_GPU_ADDR).unwrap_or(0)
+    }
+
+    pub(crate) fn set_shader_idx(&mut self, sh: u16) {
         self.shader_idx[0] = sh;
     }
 
-    fn set_bucket_masks(&mut self, bmask: [u32; 4]) {
+    pub(crate) fn set_bucket_masks(&mut self, bmask: [u32; 4]) {
         unsafe { self.drw.write_val(nm::DRAWABLE_BUCKET_MASKS, bmask) };
     }
 
-    fn set_shader_group(&mut self, sg: usize) {
+    pub(crate) fn set_shader_group(&mut self, sg: usize) {
         if plausible(sg) {
             unsafe { self.drw.write_val(nm::DRAWABLE_SHADER_GROUP, sg) };
         }
@@ -4228,7 +4243,7 @@ impl ClonedHostDrawable {
     /// Attempts to build a fully isolated per-ped drawable clone for `cand`.
     /// Returns `None` (without mutating anything) if `sga::CreateBuffer` is unavailable or fails.
     #[allow(clippy::too_many_arguments)]
-    fn build(
+    pub(crate) fn build(
         comp_idx: usize,
         orig_drw: usize,
         orig_model: usize,
@@ -5644,51 +5659,68 @@ fn install_pack_on_ped(
             && vert_cap >= 16
         {
             let mut is_toenail = false;
-            if vert_cap <= 450 {
-                if let Some(az) = ankle_z {
-                    if let Some(tpl) = (unsafe { SoaTemplate::from_live(gd.vdecl, gd.vb) }) {
-                        let off0 = try_read::<u32>(vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
-                        let vn = (vert_cap as usize).min(450);
-                        if plausible(gd.vb_gpu_addr) && readable(gd.vb_gpu_addr, off0 + vn * 8) {
-                            let axis_sel = tpl.header_u32[27];
-                            let lo = [
-                                f32::from_bits(tpl.header_u32[24]),
-                                f32::from_bits(tpl.header_u32[25]),
-                                f32::from_bits(tpl.header_u32[26]),
-                            ];
-                            let sc = [
-                                f32::from_bits(tpl.header_u32[28]),
-                                f32::from_bits(tpl.header_u32[29]),
-                                f32::from_bits(tpl.header_u32[30]),
-                            ];
-                            let mut bb_min = [f32::MAX; 3];
-                            let mut bb_max = [f32::MIN; 3];
-                            let mut any = false;
-                            for vi in 0..vn {
-                                if let (Some(w0), Some(w1)) = (
-                                    try_read::<u32>(gd.vb_gpu_addr + off0 + vi * 8),
-                                    try_read::<u32>(gd.vb_gpu_addr + off0 + vi * 8 + 4),
-                                ) {
-                                    let bp = crate::vanilla_skin::decode_rage9_position_bind(w0, w1, lo, sc, axis_sel);
-                                    if bp[0].is_finite() && bp[1].is_finite() && bp[2].is_finite() {
-                                        for a in 0..3 {
-                                            bb_min[a] = bb_min[a].min(bp[a]);
-                                            bb_max[a] = bb_max[a].max(bp[a]);
-                                        }
-                                        any = true;
+            if vert_cap <= 800 {
+                let mut bb_opt: Option<([f32; 3], [f32; 3])> = None;
+                if let Some(tpl) = (unsafe { SoaTemplate::from_live(gd.vdecl, gd.vb) }) {
+                    let off0 = try_read::<u32>(vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+                    let vn = (vert_cap as usize).min(800);
+                    if plausible(gd.vb_gpu_addr) && readable(gd.vb_gpu_addr, off0 + vn * 8) {
+                        let axis_sel = tpl.header_u32[27];
+                        let lo = [
+                            f32::from_bits(tpl.header_u32[24]),
+                            f32::from_bits(tpl.header_u32[25]),
+                            f32::from_bits(tpl.header_u32[26]),
+                        ];
+                        let sc = [
+                            f32::from_bits(tpl.header_u32[28]),
+                            f32::from_bits(tpl.header_u32[29]),
+                            f32::from_bits(tpl.header_u32[30]),
+                        ];
+                        let mut bb_min = [f32::MAX; 3];
+                        let mut bb_max = [f32::MIN; 3];
+                        let mut any = false;
+                        for vi in 0..vn {
+                            if let (Some(w0), Some(w1)) = (
+                                try_read::<u32>(gd.vb_gpu_addr + off0 + vi * 8),
+                                try_read::<u32>(gd.vb_gpu_addr + off0 + vi * 8 + 4),
+                            ) {
+                                let bp = crate::vanilla_skin::decode_rage9_position_bind(w0, w1, lo, sc, axis_sel);
+                                if bp[0].is_finite() && bp[1].is_finite() && bp[2].is_finite() {
+                                    for a in 0..3 {
+                                        bb_min[a] = bb_min[a].min(bp[a]);
+                                        bb_max[a] = bb_max[a].max(bp[a]);
                                     }
+                                    any = true;
                                 }
                             }
-                            if any && crate::clothing_fit::is_vanilla_toenail_component(vert_cap, bb_min, bb_max, az) {
-                                is_toenail = true;
-                                viper::log!(
-                                    "body_packs: clothing_fit: tagged vanilla toenail comp[{i}] (v={vert_cap}, z={:.3}..{:.3}, ankle_z={az:.3})",
-                                    bb_min[2],
-                                    bb_max[2],
-                                );
-                            }
+                        }
+                        if any {
+                            bb_opt = Some((bb_min, bb_max));
                         }
                     }
+                }
+                if crate::clothing_fit::is_vanilla_toenail_component_with_palette(
+                    vert_cap,
+                    bb_opt.map(|b| b.0),
+                    bb_opt.map(|b| b.1),
+                    ankle_z,
+                    &stock_pal,
+                ) {
+                    is_toenail = true;
+                    let (z0, z1) = bb_opt.map(|(lo, hi)| (lo[2], hi[2])).unwrap_or((f32::NAN, f32::NAN));
+                    viper::log!(
+                        "body_packs: clothing_fit: tagged vanilla toenail comp[{i}] (v={vert_cap}, pal={}, z={z0:.3}..{z1:.3}, ankle_z={:.3})",
+                        stock_pal.len(),
+                        ankle_z.unwrap_or(f32::NAN),
+                    );
+                } else if vert_cap <= 600 {
+                    let (z0, z1) = bb_opt.map(|(lo, hi)| (lo[2], hi[2])).unwrap_or((f32::NAN, f32::NAN));
+                    viper::log!(
+                        "body_packs: clothing_fit: tiny non-toenail comp[{i}] (v={vert_cap}, pal={} {:08x?}, z={z0:.3}..{z1:.3}, ankle_z={:.3})",
+                        stock_pal.len(),
+                        &stock_pal[..stock_pal.len().min(6)],
+                        ankle_z.unwrap_or(f32::NAN),
+                    );
                 }
             }
             clothing_comps.push(ClothingCompInfo {

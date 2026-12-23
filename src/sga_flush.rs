@@ -1284,6 +1284,18 @@ mod win64 {
         is_pieces_prologue_hooked(&prologue)
     }
 
+    pub(super) fn is_gbuf_pieces_vb(vb_sga: usize) -> bool {
+        if !plausible(vb_sga) || !crate::live_ptrs::is_readable(vb_sga, 0x40) {
+            return false;
+        }
+        let base = hooks::game_base();
+        if base == 0 || !runtime_has_pieces(base) {
+            return false;
+        }
+        let d3d_res = unsafe { *(vb_sga as *const usize) };
+        d3d_res == 0
+    }
+
     #[repr(C)]
     struct CallCreateSkinBufArg {
         create_addr: usize,
@@ -2245,6 +2257,21 @@ pub fn collect_ped_buffers(ped: &Ped<'_>, comps: &[usize]) -> Vec<(usize, &'stat
 /// (used by live facial morph & soft-body updates).
 pub fn flush_buffer_quiet(buf: usize, label: &str) -> bool {
     unsafe { flush_sga_buffer_inplace_only(buf, label) }
+}
+
+/// Returns `true` when `vb_sga` is a discrete-VRAM `gbuf_pieces` buffer (`runtime_has_pieces`
+/// and `d3d_res == 0`), used by `avatar_swap` to enable double-buffered morph uploads even when
+/// all host VBs are isolated `ClonedHostDrawable` buffers (so `flush_buffers` had 0 in-place VBs).
+pub fn is_gbuf_pieces_vb(vb_sga: usize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win64::is_gbuf_pieces_vb(vb_sga)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = vb_sga;
+        false
+    }
 }
 
 pub fn flush_buffers(bufs: &[(usize, &str)], phase: &str) -> FlushSummary {

@@ -376,6 +376,93 @@ pub fn is_vanilla_toenail_component(
     bbox_max[2] <= ankle_z + 0.025
 }
 
+#[inline]
+fn joaat_lower_const(s: &str) -> u32 {
+    let mut h = 0u32;
+    for b in s.as_bytes() {
+        let c = if *b >= b'A' && *b <= b'Z' { *b + 32 } else { *b };
+        h = h.wrapping_add(c as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h = h.wrapping_add(h << 15);
+    h
+}
+
+#[inline]
+fn is_toe_bone_hash(bid: u32) -> bool {
+    bid == joaat_lower_const("skel_l_toe0")
+        || bid == joaat_lower_const("skel_r_toe0")
+        || bid == joaat_lower_const("skel_l_toe1")
+        || bid == joaat_lower_const("skel_r_toe1")
+        || bid == joaat_lower_const("skel_l_toe")
+        || bid == joaat_lower_const("skel_r_toe")
+}
+
+#[inline]
+fn is_foot_or_toe_bone_hash(bid: u32) -> bool {
+    is_toe_bone_hash(bid)
+        || bid == joaat_lower_const("skel_l_foot")
+        || bid == joaat_lower_const("skel_r_foot")
+        || bid == joaat_lower_const("ph_l_foot")
+        || bid == joaat_lower_const("ph_r_foot")
+        || bid == joaat_lower_const("ik_l_foot")
+        || bid == joaat_lower_const("ik_r_foot")
+}
+
+/// Returns `true` when `stock_pal` is a non-empty toe-only bone palette (`SKEL_L_Toe0` /
+/// `SKEL_R_Toe0`, `1..=6` bones, zero ankle/calf/hand/torso bones). Real shoes/sandals/heels
+/// always skin the heel & instep to `SKEL_L_Foot`/`SKEL_R_Foot` (and straps to calves), whereas
+/// vanilla Lucia's 10 painted toenails (`comp[10]`, `v=350`, `pal=2`) skin exclusively to toe bones!
+#[inline]
+pub fn is_toe_only_palette(stock_pal: &[u32]) -> bool {
+    !stock_pal.is_empty() && stock_pal.len() <= 6 && stock_pal.iter().all(|&b| is_toe_bone_hash(b))
+}
+
+/// Returns `true` when `stock_pal` contains only foot and/or toe bones (`1..=6` bones).
+#[inline]
+pub fn is_foot_or_toe_only_palette(stock_pal: &[u32]) -> bool {
+    !stock_pal.is_empty()
+        && stock_pal.len() <= 6
+        && stock_pal.iter().all(|&b| is_foot_or_toe_bone_hash(b))
+}
+
+/// Palette-aware vanilla toenail detector:
+/// 1. Any non-skin component with `1..=800` verts whose entire bone palette consists solely of toe
+///    bones (`SKEL_L_Toe0`/`SKEL_R_Toe0`, e.g. Lucia `comp[10]` `v=350, pal=2`) is unconditionally
+///    tagged as vanilla toenails (immune to high-heel pitch, Z-span, or padding vertices).
+/// 2. Any tiny foot/toe-only component (`<= 600` verts, `<= 6` foot/toe bones) with Z-span `< 9.5 cm`
+///    and `bbox_max[2] <= ankle_z + 5.0 cm` is also tagged as vanilla toenails (covers foot-skinned
+///    painted nails even when pitched in heels, while rejecting real shoes/sandals/heels).
+/// 3. Otherwise falls back to the strict geometric [`is_vanilla_toenail_component`] check.
+#[inline]
+pub fn is_vanilla_toenail_component_with_palette(
+    vert_cap: u32,
+    bbox_min: Option<[f32; 3]>,
+    bbox_max: Option<[f32; 3]>,
+    ankle_z: Option<f32>,
+    stock_pal: &[u32],
+) -> bool {
+    if vert_cap == 0 || vert_cap > 800 {
+        return false;
+    }
+    if is_toe_only_palette(stock_pal) {
+        return true;
+    }
+    if let (Some(bmin), Some(bmax), Some(az)) = (bbox_min, bbox_max, ankle_z) {
+        if vert_cap <= 600 && is_foot_or_toe_only_palette(stock_pal) {
+            let z_span = bmax[2] - bmin[2];
+            if z_span.is_finite() && z_span >= 0.0 && z_span < 0.095 && bmax[2] <= az + 0.050 {
+                return true;
+            }
+        }
+        return is_vanilla_toenail_component(vert_cap, bmin, bmax, az);
+    }
+    false
+}
+
 /// Returns `true` if a `has_skin == true` vanilla component is a dedicated feet/lower-ankle
 /// component (extends below the ankle and terminates well below the knee), suitable for keeping
 /// intact under high heels (Option A) instead of overwriting with VaM feet.
@@ -3447,5 +3534,78 @@ mod tests {
             wb_stats.max_in_mm,
             wb_refit[0][1]
         );
+    }
+
+    #[test]
+    fn vanilla_toenail_component_with_palette_catches_lucia_comp10_and_rejects_shoes() {
+        // Regression test for bobinson (`v0.4.3-beta.91`): Lucia's `comp[10]` (`v=350`, `tris=520`,
+        // `pal=2`, `Body parts / Nails / Toenails`) slipped past the strict 4.5cm Z-span check and
+        // rendered floating detached vanilla toenails next to VaM's toes!
+        let l_toe = joaat_lower_const("skel_l_toe0");
+        let r_toe = joaat_lower_const("skel_r_toe0");
+        let l_foot = joaat_lower_const("skel_l_foot");
+        let r_foot = joaat_lower_const("skel_r_foot");
+        let l_calf = joaat_lower_const("skel_l_calf");
+        let l_hand = joaat_lower_const("skel_l_hand");
+
+        // 1. Toe-only palette (`pal=2`: `SKEL_L_Toe0`, `SKEL_R_Toe0`) -> MUST tag as toenails even
+        //    with >4.5cm Z-span (high-heel pitch / padding verts) or unavailable bbox!
+        assert!(is_vanilla_toenail_component_with_palette(
+            350,
+            Some([-0.14, -0.22, -0.99]),
+            Some([0.14, -0.14, -0.92]), // 7.0cm Z-span (would have failed old 4.5cm check!)
+            Some(-0.92),
+            &[l_toe, r_toe],
+        ));
+        assert!(is_vanilla_toenail_component_with_palette(
+            350,
+            None,
+            None,
+            None,
+            &[l_toe, r_toe],
+        ));
+
+        // 2. Foot-only tiny palette (`v=350`, `pal=[SKEL_L_Foot, SKEL_R_Foot]`, 6.5cm Z-span below
+        //    ankle) -> MUST also tag as toenails!
+        assert!(is_vanilla_toenail_component_with_palette(
+            350,
+            Some([-0.14, -0.22, -0.99]),
+            Some([0.14, -0.14, -0.925]),
+            Some(-0.92),
+            &[l_foot, r_foot],
+        ));
+
+        // 3. Real shoes / sandals / heels (higher vert count OR taller Z-span OR calf straps) ->
+        //    MUST NEVER be tagged as toenails!
+        assert!(!is_vanilla_toenail_component_with_palette(
+            1800,
+            Some([-0.15, -0.22, -1.01]),
+            Some([0.15, 0.08, -0.88]),
+            Some(-0.92),
+            &[l_foot, r_foot, l_toe, r_toe],
+        ));
+        assert!(!is_vanilla_toenail_component_with_palette(
+            400,
+            Some([-0.15, -0.22, -1.01]),
+            Some([0.15, 0.08, -0.85]), // 16cm tall heel/bootie
+            Some(-0.92),
+            &[l_foot, r_foot],
+        ));
+        assert!(!is_vanilla_toenail_component_with_palette(
+            350,
+            Some([-0.15, -0.22, -1.01]),
+            Some([0.15, 0.08, -0.88]),
+            Some(-0.92),
+            &[l_foot, l_calf], // strap/boot/anklet touching calf
+        ));
+
+        // 4. Tiny non-foot accessory (e.g. hand/wrist bracelet) -> MUST NOT be tagged as toenails!
+        assert!(!is_vanilla_toenail_component_with_palette(
+            200,
+            Some([0.30, -0.05, 0.05]),
+            Some([0.38, 0.05, 0.08]),
+            Some(-0.92),
+            &[l_hand],
+        ));
     }
 }
