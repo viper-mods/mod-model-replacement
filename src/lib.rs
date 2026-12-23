@@ -54,6 +54,7 @@ mod draw_spy;
 #[allow(dead_code)]
 mod drawable_guard;
 mod emissive;
+mod hair_physics;
 mod hide_original;
 mod live_ptrs;
 mod fallback_d3d12;
@@ -107,7 +108,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.99";
+pub const MOD_VERSION: &str = "0.4.3-beta.100";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -277,6 +278,8 @@ struct GlbDefaults {
     match_joints: bool,
     /// Drive the mesh with the ped's live skeleton (`rig = "skeleton"`), bone by bone.
     skeleton: bool,
+    /// Opt-in experimental spring-bone hair physics on custom VRM/GLB avatars (default `false`).
+    experimental_hair_physics: bool,
 }
 
 /// How an external mesh on the player is drawn.
@@ -304,6 +307,7 @@ impl Default for GlbDefaults {
             max_distance: None,
             match_joints: true,
             skeleton: false,
+            experimental_hair_physics: false,
         }
     }
 }
@@ -689,6 +693,7 @@ struct CachedNativeGlb {
     facing: avatar_swap::FacingMode,
     is_vrm0: bool,
     morph_bank: Option<morph_targets::MorphBank>,
+    hair_rig: Option<hair_physics::HairRig>,
     prebuilt: avatar_swap::PrebuiltAvatarAtlas,
 }
 
@@ -2195,6 +2200,7 @@ impl FrontendState {
                 display_mesh_label(glb_path),
             );
         }
+        let hair_rig = hair_physics::extract_hair_rig(&bytes, &asset);
         let vrm_mapped = asset.vrm_humanoid_bones.iter().filter(|b| b.is_some()).count();
         viper::log!(
             "model-replacement: native_mesh parsed '{glb_path}' ({} bytes): verts={} tris={} joints={} vrm_bones={} materials={}",
@@ -2235,6 +2241,7 @@ impl FrontendState {
             facing,
             is_vrm0,
             morph_bank,
+            hair_rig,
             prebuilt,
         });
         Some(self.cached_native_glbs.len() - 1)
@@ -2352,6 +2359,7 @@ impl FrontendState {
 
         let facing = self.glb_opts.facing;
         let match_joints = self.glb_opts.match_joints;
+        let hair_physics_on = self.glb_opts.experimental_hair_physics;
         let Some(cache_idx) = self.ensure_cached_native_glb(g, &assign.glb_path, facing, false) else {
             self.avatar_slots[idx].failed_ped = Some(dh);
             return;
@@ -2374,6 +2382,7 @@ impl FrontendState {
             match_joints,
             None,
             cached.morph_bank.as_ref(),
+            if hair_physics_on { cached.hair_rig.as_ref() } else { None },
         ) {
             Ok(swap) => {
                 let _ = partner_ped.reset_alpha();
@@ -2527,6 +2536,7 @@ impl FrontendState {
 
         let facing = self.glb_opts.facing;
         let match_joints = self.glb_opts.match_joints;
+        let hair_physics_on = self.glb_opts.experimental_hair_physics;
         let use_multi = viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed);
 
         let Some(cache_idx) = self.ensure_cached_native_glb(g, &glb_path, facing, true) else {
@@ -2567,6 +2577,7 @@ impl FrontendState {
                 match_joints,
                 pre_hide.as_ref(),
                 cached.morph_bank.as_ref(),
+                if hair_physics_on { cached.hair_rig.as_ref() } else { None },
             ) {
                 Ok(swap) => {
                     if pre_hide.is_some() {
@@ -3191,8 +3202,20 @@ pub fn register(m: &mut Mod) {
     m.on_start(move |g| {
         {
             let mut s = st.borrow_mut();
+            let mut toml_has_hair_physics = false;
             if let Some(text) = read_config_toml().and_then(|b| String::from_utf8(b).ok()) {
                 s.remember = toml_remember(&text);
+                toml_has_hair_physics = text.lines().any(|l| {
+                    let t = l.trim();
+                    !t.starts_with('#')
+                        && t.split_once('=')
+                            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(saved::EXPERIMENTAL_HAIR_PHYSICS_KEY))
+                });
+            }
+            if !toml_has_hair_physics && s.remember {
+                if let Some(b) = g.store().get_bool(saved::STORE_HAIR_PHYSICS_KEY) {
+                    s.glb_opts.experimental_hair_physics = b;
+                }
             }
             if migrate_saved(g) {
                 let _ = g.notify(&TR.t("notify.legacy_preset_removed"));
@@ -4649,6 +4672,7 @@ fn save_body_packs_state(g: &Game<'_>, bp: &body_packs::BodyPackManager) {
 /// says who saved it ("save", "copy_nearest"); only those two ever save.
 fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()> {
     let store = g.store();
+    let _ = store.set(saved::STORE_HAIR_PHYSICS_KEY, s.glb_opts.experimental_hair_physics);
     let has_bp = write_saved_body_packs_to_store(&store, &s.body_packs)?;
     if let Some(m) = s.protagonist.desired() {
         store.set(protagonist_swap::STORE_SWAP_KEY, format!("0x{:016X}", m.hash()))?;
@@ -5090,6 +5114,9 @@ fn parse_glb_defaults(m: &mut Mod) -> GlbDefaults {
     }
     if let Some(b) = m.setting_bool("occlusion_cull") {
         opts.occlusion_cull = b;
+    }
+    if let Some(b) = m.setting_bool(saved::EXPERIMENTAL_HAIR_PHYSICS_KEY) {
+        opts.experimental_hair_physics = b;
     }
     if let Some(v) = m.setting("max_distance").and_then(parse_f32) {
         opts.max_distance = Some(v.clamp(5.0, 500.0));
@@ -5689,6 +5716,9 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     }
     if let Some(b) = get_bool("occlusion_cull") {
         opts.occlusion_cull = b;
+    }
+    if let Some(b) = get_bool(saved::EXPERIMENTAL_HAIR_PHYSICS_KEY) {
+        opts.experimental_hair_physics = b;
     }
     if let Some(v) = get("max_distance").and_then(parse_f32) {
         opts.max_distance = Some(v.clamp(5.0, 500.0));
@@ -6296,7 +6326,12 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         }
     }
 
+    let hair_physics_changed = opts.experimental_hair_physics != s.glb_opts.experimental_hair_physics;
     s.glb_opts = opts;
+    if hair_physics_changed {
+        s.restore_native_swap(g);
+        s.native_swap_failed_ped = None;
+    }
     // Test builds: a selftest command works on the rules it made before (a reload doesn't reset them).
     #[cfg(feature = "selftest")]
     let keep_rules = get("selftest").is_some();
@@ -7633,6 +7668,8 @@ impl ReplaceMenu {
                     .description(TR.t("glb_opts.facing_desc")),
                 Row::toggle(TR.t("glb_opts.match_joints"), o.match_joints)
                     .description(TR.t("glb_opts.match_joints_desc")),
+                Row::toggle(TR.t("glb_opts.experimental_hair_physics"), o.experimental_hair_physics)
+                    .description(TR.t("glb_opts.experimental_hair_physics_desc")),
             ],
         )
     }
@@ -8806,6 +8843,15 @@ impl ReplaceMenu {
                             s.restore_native_swap(g);
                             s.native_swap_failed_ped = None;
                         }
+                        9 => {
+                            s.glb_opts.experimental_hair_physics = on;
+                            let _ = set_mod_bool(&mut s, saved::EXPERIMENTAL_HAIR_PHYSICS_KEY, on);
+                            let store = g.store();
+                            let _ = store.set(saved::STORE_HAIR_PHYSICS_KEY, on);
+                            let _ = store.save();
+                            s.restore_native_swap(g);
+                            s.native_swap_failed_ped = None;
+                        }
                         _ => {}
                     }
                     s.sync_glb_opts_to_primary();
@@ -9367,5 +9413,11 @@ mod tests {
             Some(String::from("shared.vrm"))
         );
         assert_eq!(resolve_glb_for_protagonist(&wild, LUCIA, false), None);
+    }
+
+    #[test]
+    fn experimental_hair_physics_defaults_to_false() {
+        let opts = GlbDefaults::default();
+        assert!(!opts.experimental_hair_physics);
     }
 }

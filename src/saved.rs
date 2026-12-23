@@ -13,6 +13,10 @@ pub const MIGRATED_KEY: &str = "swap.migrated";
 /// Store key: who saved the rule ("save" for Save settings, "copy_nearest"). Older versions wrote
 /// none, which is how an auto-saved preset rule is told apart from one saved on purpose.
 pub const SOURCE_KEY: &str = "swap.source";
+/// Config key (in `[mod]`) for opt-in experimental custom-avatar hair physics (default `false`).
+pub const EXPERIMENTAL_HAIR_PHYSICS_KEY: &str = "experimental_hair_physics";
+/// Store key (`store.txt`) for opt-in experimental custom-avatar hair physics (default `false`).
+pub const STORE_HAIR_PHYSICS_KEY: &str = "glb.experimental_hair_physics";
 
 /// The swap saved with "Save settings" (store keys `swap.*`), loaded on startup.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -275,5 +279,15 @@ mod tests {
     #[test]
     fn item_pairs_parse_sorted() {
         assert_eq!(parse_item_pairs("0x02:0x00, 0x01:0x0A,junk"), vec![(1, 10), (2, 0)]);
+    }
+
+    #[test]
+    fn experimental_hair_physics_key_round_trips_in_mod_toml() {
+        let base = "[mod]\nhide_original = true\n";
+        let enabled = set_mod_key(base, EXPERIMENTAL_HAIR_PHYSICS_KEY, "true");
+        assert!(enabled.contains("experimental_hair_physics = true"));
+        let disabled = set_mod_key(&enabled, EXPERIMENTAL_HAIR_PHYSICS_KEY, "false");
+        assert!(disabled.contains("experimental_hair_physics = false"));
+        assert!(!disabled.contains("experimental_hair_physics = true"));
     }
 }

@@ -2194,6 +2194,11 @@ pub struct EnhancedAvatarSwap {
     morph_last_weights: [f32; crate::morph_targets::NUM_MORPH_CHANNELS],
     morph_last_ms: u64,
     morph_is_discrete: bool,
+    /// Opt-in experimental spring-bone hair physics (`experimental_hair_physics = true` only;
+    /// empty with zero runtime overhead when disabled).
+    hair_parts: Vec<crate::hair_physics::PartHairData>,
+    hair_solver: Option<crate::hair_physics::HairSpringSolver>,
+    hair_last_ms: u64,
     pending_diffuse: Option<RuntimeTexture>,
     pending_bump: Option<RuntimeTexture>,
     pending_spec: Option<RuntimeTexture>,
@@ -2788,11 +2793,12 @@ impl EnhancedAvatarSwap {
         morph_bank: Option<&crate::morph_targets::MorphBank>,
     ) -> Result<Self, String> {
         let prebuilt = build_avatar_atlas(raw_asset, sidecar_baked, blend_hints, emissive_mats);
-        Self::install_prebuilt(g, ped, &prebuilt, tex_name, facing, is_vrm0, match_joints, pre_hide, morph_bank)
+        Self::install_prebuilt(g, ped, &prebuilt, tex_name, facing, is_vrm0, match_joints, pre_hide, morph_bank, None)
     }
 
     /// Installs a cached [`PrebuiltAvatarAtlas`] onto `ped` without re-decoding PNGs, re-baking
     /// UV texture atlases, or recomputing `md_per_tri`.
+    #[allow(clippy::too_many_arguments)]
     pub fn install_prebuilt(
         g: &Game<'_>,
         ped: &Ped<'_>,
@@ -2803,6 +2809,7 @@ impl EnhancedAvatarSwap {
         match_joints: bool,
         pre_hide: Option<&crate::hide_original::PreHide>,
         morph_bank: Option<&crate::morph_targets::MorphBank>,
+        hair_rig: Option<&crate::hair_physics::HairRig>,
     ) -> Result<Self, String> {
         let dh = ped_draw_handler(ped);
         let skel = ped_skeleton(ped);
@@ -3430,6 +3437,7 @@ impl EnhancedAvatarSwap {
             slot_bones: Vec<(usize, u16)>,
             worst_cost: f32,
             morph: Option<crate::morph_targets::PartMorphData>,
+            hair: Option<crate::hair_physics::PartHairData>,
         }
 
         struct PalGroup {
@@ -3650,6 +3658,23 @@ impl EnhancedAvatarSwap {
                         vb.channel_offsets[0] as usize,
                     )
                 });
+                let part_hair = hair_rig.and_then(|hr| {
+                    let src_idx: Vec<usize> = order.iter().map(|i| sub(i)).collect();
+                    let p_bind: Vec<[f32; 3]> = src_idx.iter().map(|&i| pos_bind[i]).collect();
+                    crate::hair_physics::PartHairData::build(
+                        hr,
+                        work_asset,
+                        &map,
+                        &src_idx,
+                        &p_bind,
+                        &p_vs,
+                        cand.gd.geom,
+                        cand.gd.vb,
+                        cand.gd.vb_gpu_addr,
+                        vb.bytes.len(),
+                        vb.channel_offsets[0] as usize,
+                    )
+                });
                 let mut packed = work_asset.clone();
                 packed.positions = p_vs;
                 packed.indices = local_idx;
@@ -3680,6 +3705,7 @@ impl EnhancedAvatarSwap {
                     slot_bones,
                     worst_cost,
                     morph: part_morph,
+                    hair: part_hair,
                 });
             }
             // Every host in a shared-palette group writes the group's final palette (a superset
@@ -3835,6 +3861,11 @@ impl EnhancedAvatarSwap {
                     pm.geom_addr = cloned.geom_ptr();
                     pm.vb_sga = cloned.vb_ptr();
                     pm.vb_cpu = cloned.vb_cpu_ptr();
+                }
+                if let Some(ref mut hp) = b.hair {
+                    hp.geom_addr = cloned.geom_ptr();
+                    hp.vb_sga = cloned.vb_ptr();
+                    hp.vb_cpu = cloned.vb_cpu_ptr();
                 }
                 cloned_drws.push(cloned);
                 drw_bounds_expanded = true;
@@ -4825,8 +4856,29 @@ impl EnhancedAvatarSwap {
                 .first()
                 .is_some_and(|c| sga_flush::is_gbuf_pieces_vb(c.vb_ptr()));
         let morph_tracker = crate::morph_targets::FacialBoneTracker::from_skeleton(skel);
-        let morph_parts: Vec<crate::morph_targets::PartMorphData> =
-            built_parts.into_iter().filter_map(|b| b.morph).collect();
+        let mut morph_parts: Vec<crate::morph_targets::PartMorphData> = Vec::new();
+        let mut hair_parts: Vec<crate::hair_physics::PartHairData> = Vec::new();
+        for b in built_parts {
+            if let Some(m) = b.morph {
+                morph_parts.push(m);
+            }
+            if let Some(h) = b.hair {
+                hair_parts.push(h);
+            }
+        }
+        let hair_solver = if !hair_parts.is_empty() {
+            hair_rig.map(crate::hair_physics::HairSpringSolver::from_rig)
+        } else {
+            None
+        };
+        if !hair_parts.is_empty() {
+            let total_hair_verts: usize = hair_parts.iter().map(|h| h.verts.len()).sum();
+            let chain_count = hair_rig.map(|hr| hr.chains.len()).unwrap_or(0);
+            viper::log!(
+                "model-replacement: experimental hair physics active: {chain_count} chain(s) across {} part(s) ({total_hair_verts} vert(s)), discrete={morph_is_discrete}",
+                hair_parts.len(),
+            );
+        }
         if !morph_parts.is_empty() {
             let total_aff: usize = morph_parts.iter().map(|m| m.affected_verts.len()).sum();
             let matched = morph_bank.map(|mb| mb.matched_names.as_slice()).unwrap_or(&[]);
@@ -4897,6 +4949,9 @@ impl EnhancedAvatarSwap {
             morph_last_weights: [0.0; crate::morph_targets::NUM_MORPH_CHANNELS],
             morph_last_ms: 0,
             morph_is_discrete,
+            hair_parts,
+            hair_solver,
+            hair_last_ms: 0,
             pending_diffuse,
             pending_bump,
             pending_spec,
@@ -5350,9 +5405,62 @@ impl EnhancedAvatarSwap {
         }
     }
 
+    /// Opt-in experimental spring-bone hair physics tick. Zero overhead when disabled (`hair_parts`
+    /// is empty). Coordinates discrete-VRAM VB swaps with `morph_parts` when sharing a `geom_addr`.
+    fn tick_hair_physics(&mut self, ped: &Ped<'_>) {
+        if self.hair_parts.is_empty() {
+            return;
+        }
+        for hp in &mut self.hair_parts {
+            hp.tick_retire();
+        }
+        let Some(solver) = self.hair_solver.as_mut() else {
+            return;
+        };
+        let now_ms = viper_rt::sys::now_ms();
+        let min_interval = if self.morph_is_discrete { 50 } else { 33 };
+        if self.hair_last_ms != 0 && now_ms.saturating_sub(self.hair_last_ms) < min_interval {
+            return;
+        }
+        let dt = if self.hair_last_ms == 0 {
+            0.016
+        } else {
+            (now_ms.saturating_sub(self.hair_last_ms) as f32) * 0.001
+        };
+        self.hair_last_ms = now_ms;
+
+        let Ok(pos) = ped.position() else {
+            return;
+        };
+        let yaw_rad = ped.heading().unwrap_or(0.0).to_radians();
+        if !solver.step([pos.x, pos.y, pos.z], yaw_rad, dt) {
+            return;
+        }
+
+        for hp in &mut self.hair_parts {
+            if unsafe { hp.write_to_vb(solver) } && plausible(hp.vb_sga) {
+                if self.morph_is_discrete || !sga_flush::flush_buffer_quiet(hp.vb_sga, "hair_vb") {
+                    self.morph_is_discrete = true;
+                    // If a `PartMorphData` already owns this `geom_addr`, swap through it so two
+                    // wrappers never race on `*(geom + GEOM_VB)`.
+                    if let Some(pm) = self.morph_parts.iter_mut().find(|m| m.geom_addr == hp.geom_addr) {
+                        unsafe {
+                            let _ = pm.swap_discrete_vb();
+                        }
+                    } else {
+                        unsafe {
+                            let _ = hp.swap_discrete_vb();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn tick_textures(&mut self, g: &Game<'_>, ped: &Ped<'_>) {
         let t_start = viper_rt::sys::now_us();
         self.tick_morphs(ped);
+        self.tick_hair_physics(ped);
         unsafe {
             sga_flush::tick_deferred_active_bone_frees();
         }
@@ -5943,6 +6051,12 @@ impl EnhancedAvatarSwap {
         let morph_write_geom = !self.cloned_drws.is_empty() || self.is_live();
         for pm in &mut self.morph_parts {
             let retired_vbs = unsafe { pm.restore_geom_vb(morph_write_geom) };
+            for w in retired_vbs {
+                crate::deferred_retire::retire_morph_vb(w);
+            }
+        }
+        for hp in &mut self.hair_parts {
+            let retired_vbs = unsafe { hp.restore_geom_vb(morph_write_geom) };
             for w in retired_vbs {
                 crate::deferred_retire::retire_morph_vb(w);
             }
