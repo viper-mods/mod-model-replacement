@@ -76,7 +76,6 @@ model_outfit = "default"
 # hide_original = true
 # skip_in_vehicle = true
 # occlusion_cull = true
-# experimental_hair_physics = false   # opt-in experimental VRM/GLB spring-bone hair physics (default: false)
 # base_slot = 32           # scene3d slot range start (32..64 leaves 0..31 free for other mods)
 
 # Multi-rule syntax (overrides from/to/model_outfit when set; "@" forces "default", a preset, or

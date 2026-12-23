@@ -919,10 +919,6 @@
         <div class="opt-hint">Uses RAGE9 G-buffer PBR lighting, shadows &amp; native skeleton when available</div>
       </div>
       <div class="native-opt">
-        <label><input id="experimental_hair_physics" type="checkbox" /> Experimental Hair Physics <span style="opacity:.72;font-size:11px">(Opt-in, default OFF)</span></label>
-        <div class="opt-hint">Drives spring-bone hair chains on custom VRM / GLB avatars from head motion. Zero overhead when off.</div>
-      </div>
-      <div class="native-opt">
         <label><input id="army" type="checkbox" /> Brainrot Army</label>
         <div class="opt-hint">Turns soldiers into Ballerina Cappuccina, Tung Tung Sahur &amp; Cappuccino Assassino, you into Ballerina Cappuccina, and the P-996 LAZER into Bombardiro Crocodilo</div>
         <div class="opt-hint">Needs the free Brainrot models pack, a separate download: get <b>viper-brainrot-models.zip</b> from <span class="pack-url">github.com/viper-mods/mod-model-replacement/releases</span> and unzip it into your game folder, so the files land in <b>mods\models\</b>.</div>
@@ -1850,7 +1846,6 @@ function initProtagUI() {
 const MANAGED_KEYS = new Set([
   "enabled", "remember", "from", "to", "model_outfit", "rules", "scale", "z_offset", "rig", "shadow",
   "max_distance", "base_slot", "hide_original", "skip_in_vehicle", "occlusion_cull", "native_mesh",
-  "experimental_hair_physics",
   "facial_target", "facial_preset", "facial_additive", "protagonist_swap", "protagonist_voice",
   "apply_seq", "debug", ...Object.keys(ARMY),
 ]);
@@ -1890,7 +1885,6 @@ function applyState(parsed) {
   $("skip_in_vehicle").checked = mod.skip_in_vehicle !== undefined ? Boolean(mod.skip_in_vehicle) : true;
   $("occlusion_cull").checked = mod.occlusion_cull !== undefined ? Boolean(mod.occlusion_cull) : true;
   $("native_mesh").checked = mod.native_mesh !== undefined ? Boolean(mod.native_mesh) : true;
-  $("experimental_hair_physics").checked = Boolean(mod.experimental_hair_physics);
 
   const rawTarget = mod.facial_target !== undefined ? String(mod.facial_target).trim().toLowerCase() : "player";
   facialState.target = ["player", "all", "off"].includes(rawTarget) ? rawTarget : "player";
@@ -1966,7 +1960,6 @@ function collectParsed() {
   }
 
   mod.native_mesh = $("native_mesh").checked;
-  mod.experimental_hair_physics = $("experimental_hair_physics").checked;
   mod.facial_target = facialState.target;
   mod.facial_preset = facialState.preset;
   for (const s of FACIAL_SLIDERS) {
@@ -2046,7 +2039,6 @@ $("pickerImportBtn").addEventListener("click", async () => {
 $("enabled").addEventListener("change", () => saveSettings(true));
 $("remember").addEventListener("change", () => saveSettings(true));
 $("native_mesh").addEventListener("change", () => saveSettings(true));
-$("experimental_hair_physics").addEventListener("change", () => saveSettings(true));
 $("army").addEventListener("change", () => saveSettings(true));
 $("debug").addEventListener("change", () => saveSettings(true));
 $("applyBtn").addEventListener("click", () => saveSettings(false, true, true));

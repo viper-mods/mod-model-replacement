@@ -902,20 +902,6 @@ fn cell_key(p: [f32; 3]) -> (i32, i32, i32) {
 #[repr(C, align(16))]
 pub struct MorphGrcVb([u8; 0x80]);
 
-impl MorphGrcVb {
-    pub const fn zeroed() -> Self {
-        Self([0u8; 0x80])
-    }
-
-    pub fn as_ptr(&self) -> *const u8 {
-        self.0.as_ptr()
-    }
-
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.0.as_mut_ptr()
-    }
-}
-
 /// Per-`HostPatch` compiled sparse morph data for ultra-fast live VB position updates.
 pub struct PartMorphData {
     pub geom_addr: usize,
