@@ -229,6 +229,189 @@ pub fn enable_vb_emissive_ch25_alpha(
     }
 }
 
+/// Classifies every triangle in `indices` as emissive (`true`) or non-emissive (`false`).
+///
+/// Uses exact per-triangle `triangle_materials` when available (`triangle_materials.len() == tri_count`
+/// and `emissive_material_flags` is non-empty), and falls back to matching each triangle's UV
+/// centroid against `emissive_tile_cells` (`[u0, v0, u1, v1]` in `[0, 1]^2`) so models simplified
+/// by `GlbAsset::simplified` still isolate emissive materials (e.g. glowing eyes) cleanly!
+pub fn classify_emissive_triangles(
+    indices: &[u32],
+    triangle_materials: &[u16],
+    uvs: &[[f32; 2]],
+    emissive_material_flags: &[bool],
+    emissive_tile_cells: &[[f32; 4]],
+) -> Vec<bool> {
+    let tri_count = indices.len() / 3;
+    if tri_count == 0 {
+        return Vec::new();
+    }
+    if triangle_materials.len() == tri_count && !emissive_material_flags.is_empty() {
+        return triangle_materials
+            .iter()
+            .map(|&m| emissive_material_flags.get(m as usize).copied().unwrap_or(false))
+            .collect();
+    }
+    if emissive_tile_cells.is_empty() {
+        return alloc::vec![false; tri_count];
+    }
+    indices
+        .chunks_exact(3)
+        .map(|t| {
+            let mut u_sum = 0.0f32;
+            let mut v_sum = 0.0f32;
+            let mut cnt = 0.0f32;
+            for &vi in t {
+                if let Some(&[u, v]) = uvs.get(vi as usize) {
+                    if u.is_finite() && v.is_finite() {
+                        u_sum += u;
+                        v_sum += v;
+                        cnt += 1.0;
+                    }
+                }
+            }
+            if cnt == 0.0 {
+                return false;
+            }
+            let cu = u_sum / cnt;
+            let cv = v_sum / cnt;
+            emissive_tile_cells
+                .iter()
+                .any(|c| cu >= c[0] && cu <= c[2] && cv >= c[1] && cv <= c[3])
+        })
+        .collect()
+}
+
+/// Plans a disjoint host partition `(is_emissive_host[ci])` so partial-emissive models (e.g.
+/// `FemNardoV4.vrm` where only `Eyes` 1,760t is emissive out of 45,343t) isolate emissive
+/// triangles onto their own smallest-fitting host component(s) while keeping all non-emissive
+/// body/head/ears/limbs on GTA VI's native `ped_standard` / `ped_standard_skin` shader for
+/// crisp, glitch-free shadows.
+///
+/// Returns `None` when isolation is not applicable (all tris emissive, zero tris emissive,
+/// `< 2` candidates, or no valid disjoint budget split exists).
+pub fn plan_emissive_host_partition(
+    budgets: &[usize],
+    eligible_for_emissive: &[bool],
+    em_tris: usize,
+    non_em_tris: usize,
+) -> Option<Vec<bool>> {
+    let n = budgets.len();
+    if n < 2 || em_tris == 0 || non_em_tris == 0 || eligible_for_emissive.len() != n {
+        return None;
+    }
+    let total_budget: usize = budgets.iter().sum();
+    if total_budget < em_tris + non_em_tris {
+        return None;
+    }
+
+    // 1. Best case: a single smallest eligible host fits `em_tris` while leaving enough room
+    //    for `non_em_tris` across the remaining hosts.
+    let mut best_single: Option<(usize, usize)> = None;
+    for i in 0..n {
+        if !eligible_for_emissive[i] || budgets[i] < em_tris {
+            continue;
+        }
+        let rem = total_budget - budgets[i];
+        if rem >= non_em_tris && n >= 2 {
+            if best_single.is_none_or(|(_, b)| budgets[i] < b) {
+                best_single = Some((i, budgets[i]));
+            }
+        }
+    }
+    if let Some((idx, _)) = best_single {
+        let mut is_em = alloc::vec![false; n];
+        is_em[idx] = true;
+        return Some(is_em);
+    }
+
+    // 2. Multi-host fallback: greedily pick eligible hosts (largest-first among those smaller
+    //    than `em_tris`, then smallest remainder) until `em_room >= em_tris`, while keeping at
+    //    least one non-emissive host with `non_em_room >= non_em_tris`.
+    let mut order: Vec<usize> = (0..n)
+        .filter(|&i| eligible_for_emissive[i] && budgets[i] > 0)
+        .collect();
+    order.sort_by_key(|&i| budgets[i]);
+    let mut is_em = alloc::vec![false; n];
+    let mut em_room = 0usize;
+    let mut em_cnt = 0usize;
+    for i in order {
+        if em_cnt + 1 >= n {
+            break;
+        }
+        is_em[i] = true;
+        em_room += budgets[i];
+        em_cnt += 1;
+        if em_room >= em_tris {
+            let non_em_room = total_budget - em_room;
+            if non_em_room >= non_em_tris {
+                return Some(is_em);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Computes an adjusted simplification triangle target when a dense partial-emissive model
+/// exceeds `total_room` so that AFTER proportional simplification, BOTH `non_em_tris` fits in
+/// the non-emissive hosts AND `em_tris` fits in the reserved emissive host(s).
+///
+/// Returns `None` when no emissive-aware adjustment is needed (caller uses the default target).
+pub fn effective_simplify_target_for_emissive_isolation(
+    budgets: &[usize],
+    eligible_for_emissive: &[bool],
+    em_tris: usize,
+    non_em_tris: usize,
+) -> Option<usize> {
+    let n = budgets.len();
+    let total_tris = em_tris + non_em_tris;
+    if n < 2 || em_tris == 0 || non_em_tris == 0 || eligible_for_emissive.len() != n {
+        return None;
+    }
+    let total_budget: usize = budgets.iter().sum();
+    if total_budget == 0 {
+        return None;
+    }
+
+    // Pick the candidate emissive host reservation maximizing the feasible scale factor
+    // `k = min(non_em_room / non_em_tris, em_room / em_tris, 1.0)`.
+    let mut best_k = 0.0f32;
+    for i in 0..n {
+        if !eligible_for_emissive[i] || budgets[i] == 0 {
+            continue;
+        }
+        let em_room = budgets[i];
+        let non_em_room = total_budget - em_room;
+        if non_em_room == 0 {
+            continue;
+        }
+        let k = (non_em_room as f32 / non_em_tris as f32)
+            .min(em_room as f32 / em_tris as f32)
+            .min(1.0);
+        if k > best_k {
+            best_k = k;
+        }
+    }
+    if best_k <= 0.0 || best_k >= 1.0 {
+        return None;
+    }
+    let target = ((best_k * total_tris as f32) * 0.90) as usize;
+    (target > 0 && target < total_tris).then_some(target)
+}
+
+/// Filters `em_host_sgs` so that NO `grmShaderGroup*` shared with any non-emissive host is ever
+/// overwritten with `ped_standard_emissive_layer`.
+pub fn filter_emissive_sgs(em_host_sgs: &[usize], non_em_host_sgs: &[usize]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for &sg in em_host_sgs {
+        if sg != 0 && !non_em_host_sgs.contains(&sg) && !out.contains(&sg) {
+            out.push(sg);
+        }
+    }
+    out
+}
+
 // --- RAGE9 `grcEffect` registry & `grmShader::InitFromEffect` (Windows x64) ---
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -799,5 +982,71 @@ mod tests {
         assert_eq!(merge_ped_shader_bucket_mask(0x00, Some(0x7F01), None), 0x7F01);
         // Hair/overlay bit 0x8000 (0xFF0B / 0xFF09) must never leak onto ped_standard_emissive_layer.
         assert_eq!(merge_ped_shader_bucket_mask(0x01, Some(0xFF0B), Some(0xFF09)), 0x7F01);
+    }
+
+    #[test]
+    fn classify_emissive_triangles_uses_materials_and_falls_back_to_uv_cells() {
+        let indices = [0u32, 1, 2, 3, 4, 5];
+        let uvs = [
+            [0.10, 0.10],
+            [0.20, 0.10],
+            [0.15, 0.20], // tile (0,0) -> non-emissive
+            [0.40, 0.40],
+            [0.60, 0.40],
+            [0.50, 0.60], // tile (1,1) -> emissive
+        ];
+        let flags = [false, true];
+        let cells = [[0.3333, 0.3333, 0.6667, 0.6667]];
+        // Fast path via triangle_materials
+        assert_eq!(
+            classify_emissive_triangles(&indices, &[0, 1], &uvs, &flags, &cells),
+            vec![false, true]
+        );
+        // Post-simplify fallback (empty triangle_materials -> UV centroid lookup)
+        assert_eq!(
+            classify_emissive_triangles(&indices, &[], &uvs, &flags, &cells),
+            vec![false, true]
+        );
+    }
+
+    #[test]
+    fn plan_emissive_host_partition_isolates_cracky_fem_nardo_eyes_onto_comp5() {
+        // CrAcKy's exact Lucia host budgets: comp[2]=10955, comp[6]=11466, comp[4]=10176,
+        // comp[5]=3923, comp[3]=797; Eyes ~1467t, non-emissive Body+Misc+Hoodie+Fluff+Shorts ~32500t.
+        let budgets = [10955usize, 11466, 10176, 3923, 797];
+        let eligible = [true; 5];
+        let part = plan_emissive_host_partition(&budgets, &eligible, 1467, 32500)
+            .expect("should isolate Eyes onto smallest fitting host");
+        // comp[3] (797t) is too small for 1467t, so comp[5] (3923t, index 3) is picked!
+        assert_eq!(part, vec![false, false, false, true, false]);
+
+        // Full-emissive model (non_em_tris == 0) returns None -> falls back to all-hosts emissive.
+        assert_eq!(plan_emissive_host_partition(&budgets, &eligible, 20000, 0), None);
+        // Single host cannot be split.
+        assert_eq!(plan_emissive_host_partition(&[20000], &[true], 1000, 10000), None);
+    }
+
+    #[test]
+    fn effective_simplify_target_preserves_room_for_emissive_isolation_on_dense_vrm() {
+        // Dense FemNardoV4.vrm: 43583 non-emissive + 1760 emissive = 45343t onto 41463t total room.
+        let budgets = [12172usize, 12740, 11307, 4358, 886];
+        let eligible = [true; 5];
+        let target = effective_simplify_target_for_emissive_isolation(&budgets, &eligible, 1760, 43583)
+            .expect("dense partial-emissive model needs adjusted simplify target");
+        // Target must scale non-emissive tris below non_em_room (41463 - 4358 = 37105) with margin.
+        let est_non_em = (target as f32 * (43583.0 / 45343.0)) as usize;
+        let est_em = target - est_non_em;
+        assert!(est_non_em < 37105, "est_non_em={est_non_em}");
+        assert!(est_em < 4358, "est_em={est_em}");
+    }
+
+    #[test]
+    fn filter_emissive_sgs_never_leaks_shared_non_emissive_lender_sg() {
+        let lender_sg = 0x1359_BAE00usize;
+        let eyes_sg = 0x1359_BAC80usize;
+        assert_eq!(
+            filter_emissive_sgs(&[eyes_sg, lender_sg, eyes_sg], &[lender_sg, 0x1359_BA900]),
+            vec![eyes_sg]
+        );
     }
 }

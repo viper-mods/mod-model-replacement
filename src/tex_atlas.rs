@@ -37,6 +37,11 @@ pub struct MaterialAtlasResult {
     pub normal: Option<(u32, u32, Vec<u8>)>,
     /// Optional packed RGBA8 emissive atlas (present when >= 1 active material is emissive).
     pub emissive: Option<(u32, u32, Vec<u8>)>,
+    /// Per-material boolean flags (`true` iff material `i` is active and emissive).
+    pub emissive_material_flags: Vec<bool>,
+    /// Full `[u0, v0, u1, v1]` atlas grid cells for every active emissive material so post-simplify
+    /// triangles can still be classified cleanly by UV centroid even if `triangle_materials` drops.
+    pub emissive_tile_cells: Vec<[f32; 4]>,
     /// Number of distinct active opaque materials packed into the atlas.
     pub material_count: usize,
     /// Number of materials whose texture was decoded.
@@ -534,6 +539,8 @@ pub fn build_material_atlas_with_blend_and_emissive(
             diffuse: None,
             normal: None,
             emissive: None,
+            emissive_material_flags: Vec::new(),
+            emissive_tile_cells: Vec::new(),
             material_count: 0,
             decoded_textures: 0,
             split_verts: 0,
@@ -682,11 +689,21 @@ pub fn build_material_atlas_with_blend_and_emissive(
         } else {
             strip_skipped_material_triangles(asset, &skipped_mats)
         };
+        let mut emissive_material_flags = vec![false; asset.materials.len()];
+        let mut emissive_tile_cells = Vec::new();
+        if emissive.is_some() {
+            if let Some(slot) = emissive_material_flags.get_mut(mi as usize) {
+                *slot = true;
+            }
+            emissive_tile_cells.push([0.0, 0.0, 1.0, 1.0]);
+        }
         return MaterialAtlasResult {
             asset: out_asset,
             diffuse,
             normal,
             emissive,
+            emissive_material_flags,
+            emissive_tile_cells,
             material_count: 1,
             decoded_textures,
             split_verts: 0,
@@ -743,6 +760,8 @@ pub fn build_material_atlas_with_blend_and_emissive(
     });
 
     let mut mat_to_tile: BTreeMap<u16, u16> = BTreeMap::new();
+    let mut emissive_material_flags = vec![false; asset.materials.len()];
+    let mut emissive_tile_cells: Vec<[f32; 4]> = Vec::new();
     let mut tile_rects: Vec<TileRect> = Vec::with_capacity(active_mats.len());
     let mut decoded_textures = 0usize;
 
@@ -833,6 +852,17 @@ pub fn build_material_atlas_with_blend_and_emissive(
         }
 
         let inv_dim = 1.0 / (atlas_dim as f32);
+        if emissive_mats.get(mat_idx as usize).is_some_and(|e| e.is_emissive()) {
+            if let Some(slot) = emissive_material_flags.get_mut(mat_idx as usize) {
+                *slot = true;
+            }
+            emissive_tile_cells.push([
+                (cell_x as f32) * inv_dim,
+                (cell_y as f32) * inv_dim,
+                ((cell_x + cell_size) as f32) * inv_dim,
+                ((cell_y + cell_size) as f32) * inv_dim,
+            ]);
+        }
         tile_rects.push(TileRect {
             u_min: (cell_x + pad) as f32 * inv_dim,
             v_min: (cell_y + pad) as f32 * inv_dim,
@@ -851,6 +881,8 @@ pub fn build_material_atlas_with_blend_and_emissive(
         diffuse: Some((atlas_dim, atlas_dim, diffuse_atlas)),
         normal: normal_atlas.map(|n| (aux_dim, aux_dim, n)),
         emissive: emissive_atlas.map(|e| (em_dim, em_dim, e)),
+        emissive_material_flags,
+        emissive_tile_cells,
         material_count: active_mats.len(),
         decoded_textures,
         split_verts,

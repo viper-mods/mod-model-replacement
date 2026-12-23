@@ -2209,6 +2209,10 @@ pub struct EnhancedAvatarSwap {
     pending_neutral: [Option<RuntimeTexture>; 3],
     /// Owned `ped_standard_emissive_layer` `grmShader*` (only created for avatars with glTF emission).
     custom_emissive_shader: Option<usize>,
+    /// Subset of `hosts` that actually carry emissive geometry (isolated from non-emissive body
+    /// hosts whenever the model has both emissive and non-emissive materials so the body stays on
+    /// native `ped_standard` / `ped_standard_skin` for crisp, glitch-free shadows).
+    emissive_hosts: Vec<usize>,
     /// Original `(sg_shader_slot_addr, orig_grm_shader_ptr)` pairs saved before swapping in
     /// `custom_emissive_shader`, restored cleanly before `shader_guard.restore()`.
     saved_sg_shaders: Vec<(usize, usize)>,
@@ -2707,6 +2711,8 @@ pub struct PrebuiltAvatarAtlas {
     pub baked_diffuse: Option<(u32, u32, Vec<u8>)>,
     pub baked_normal: Option<(u32, u32, Vec<u8>)>,
     pub baked_emissive: Option<(u32, u32, Vec<u8>)>,
+    pub emissive_material_flags: Vec<bool>,
+    pub emissive_tile_cells: Vec<[f32; 4]>,
     pub cached_mpt0: f32,
 }
 
@@ -2718,8 +2724,8 @@ pub fn build_avatar_atlas(
     blend_hints: &[bool],
     emissive_mats: &[crate::emissive::GlbEmissiveMat],
 ) -> PrebuiltAvatarAtlas {
-    let (atlas_asset, mut baked_diffuse, baked_normal, baked_emissive) = if let Some((w, h, px)) = sidecar_baked {
-        (raw_asset.clone(), Some((w, h, px.to_vec())), None, None)
+    let (atlas_asset, mut baked_diffuse, baked_normal, baked_emissive, emissive_material_flags, emissive_tile_cells) = if let Some((w, h, px)) = sidecar_baked {
+        (raw_asset.clone(), Some((w, h, px.to_vec())), None, None, Vec::new(), Vec::new())
     } else {
         let atlas = tex_atlas::build_material_atlas_with_blend_and_emissive(raw_asset, blend_hints, emissive_mats);
         if atlas.skipped_overlay_materials > 0 {
@@ -2753,7 +2759,14 @@ pub fn build_avatar_atlas(
                 atlas.emissive.is_some(),
             );
         }
-        (atlas.asset, atlas.diffuse, atlas.normal, atlas.emissive)
+        (
+            atlas.asset,
+            atlas.diffuse,
+            atlas.normal,
+            atlas.emissive,
+            atlas.emissive_material_flags,
+            atlas.emissive_tile_cells,
+        )
     };
     if let Some((w, h, ref mut px)) = baked_diffuse {
         let raised = force_opaque_rgba8_alpha(px);
@@ -2767,6 +2780,8 @@ pub fn build_avatar_atlas(
         baked_diffuse,
         baked_normal,
         baked_emissive,
+        emissive_material_flags,
+        emissive_tile_cells,
         cached_mpt0,
     }
 }
@@ -3161,8 +3176,37 @@ impl EnhancedAvatarSwap {
         }
         let mut install_note = String::new();
         let simplified_holder;
-        let work_asset: &GlbAsset = if total_tris > room_tris && room_tris > 0 {
-            let target = (room_tris * 9) / 10;
+        let emissive_iso_target: Option<usize> = if baked_emissive.is_some() {
+            let raw_em_flags = crate::emissive::classify_emissive_triangles(
+                &atlas_asset.indices,
+                &atlas_asset.triangle_materials,
+                &atlas_asset.uvs,
+                &prebuilt.emissive_material_flags,
+                &prebuilt.emissive_tile_cells,
+            );
+            let raw_em_tris = raw_em_flags.iter().filter(|&&e| e).count();
+            let raw_non_em_tris = raw_em_flags.len().saturating_sub(raw_em_tris);
+            if raw_em_tris > 0 && raw_non_em_tris > 0 {
+                let raw_budgets = budgets(mpt0, vpt0, &vec![1.0; cands.len()]);
+                let eligible: Vec<bool> = cands.iter().map(|c| c.has_diff && !c.sgs.is_empty()).collect();
+                crate::emissive::effective_simplify_target_for_emissive_isolation(
+                    &raw_budgets,
+                    &eligible,
+                    raw_em_tris,
+                    raw_non_em_tris,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let work_asset: &GlbAsset = if (total_tris > room_tris && room_tris > 0) || emissive_iso_target.is_some() {
+            let default_target = if room_tris > 0 { (room_tris * 9) / 10 } else { total_tris };
+            let target = match emissive_iso_target {
+                Some(t) => t.min(default_target),
+                None => default_target,
+            };
             let follow: Vec<u32> = targets.iter().map(|t| t.map_or(u32::MAX, |t| t as u32)).collect();
             simplified_holder = atlas_asset.simplified(target, &follow);
             install_note = format!(
@@ -3327,22 +3371,48 @@ impl EnhancedAvatarSwap {
         };
         let flip = map.mirrors() != native_mesh::NATIVE_FLIP_WINDING.load(core::sync::atomic::Ordering::Relaxed);
 
-        // 6. Group triangles by dominant bone & assign to lowest-cost (own_palette `cost = 0.0`!) hosts.
+        // 6. Group triangles by `(dominant_bone, is_emissive)` & assign to lowest-cost
+        //    (own_palette `cost = 0.0`!) hosts. For partial-emissive models (e.g. emissive eyes on
+        //    a non-emissive furry/human body), isolate emissive triangles onto dedicated host
+        //    component(s) so all non-emissive body/head/ears/limbs keep native `ped_standard` /
+        //    `ped_standard_skin` for crisp, glitch-free shadows!
         let tri_count = work_asset.indices.len() / 3;
-        let mut group_of_bone: Vec<(u32, usize)> = Vec::new();
+        let tri_emissive: Vec<bool> = if baked_emissive.is_some() {
+            crate::emissive::classify_emissive_triangles(
+                &work_asset.indices,
+                &work_asset.triangle_materials,
+                &work_asset.uvs,
+                &prebuilt.emissive_material_flags,
+                &prebuilt.emissive_tile_cells,
+            )
+        } else {
+            vec![false; tri_count]
+        };
+        let em_tris_total = tri_emissive.iter().filter(|&&e| e).count();
+        let non_em_tris_total = tri_count.saturating_sub(em_tris_total);
+        let emissive_host_eligible: Vec<bool> =
+            cands.iter().map(|c| c.has_diff && !c.sgs.is_empty()).collect();
+
+        let mut group_of_bone: Vec<((u32, bool), usize)> = Vec::new();
         let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut group_is_em: Vec<bool> = Vec::new();
         let mut group_cost: Vec<Vec<f32>> = Vec::new();
         let mut group_stock_cost: Vec<Vec<f32>> = Vec::new();
         for (ti, t) in work_asset.indices.chunks_exact(3).enumerate() {
-            let key = targets
-                .get(wsorted[t[0] as usize].1[0] as usize)
-                .copied()
-                .flatten()
-                .map_or(u32::MAX, |b| b as u32);
+            let is_em = tri_emissive.get(ti).copied().unwrap_or(false);
+            let key = (
+                targets
+                    .get(wsorted[t[0] as usize].1[0] as usize)
+                    .copied()
+                    .flatten()
+                    .map_or(u32::MAX, |b| b as u32),
+                is_em,
+            );
             let gi = match group_of_bone.iter().find(|(b, _)| *b == key) {
                 Some(&(_, g)) => g,
                 None => {
                     groups.push(Vec::new());
+                    group_is_em.push(is_em);
                     group_cost.push(vec![0.0; cands.len()]);
                     group_stock_cost.push(vec![0.0; cands.len()]);
                     group_of_bone.push((key, groups.len() - 1));
@@ -3369,8 +3439,15 @@ impl EnhancedAvatarSwap {
 
         // Assign groups greedily: prefer hosts whose native `stock_pal` ALREADY covers the bone
         // group (minimizing `diff`), then `own_palette` (`cost == 0.0`) hosts in clean-host rank
-        // order, then cheapest related hosts!
+        // order, then cheapest related hosts! When `em_partition` is active, emissive and
+        // non-emissive groups are strictly assigned to disjoint host sets.
         let assign_groups_priority = |budget: &[usize]| -> Option<Vec<usize>> {
+            let em_partition = crate::emissive::plan_emissive_host_partition(
+                budget,
+                &emissive_host_eligible,
+                em_tris_total,
+                non_em_tris_total,
+            );
             let mut left = budget.to_vec();
             let mut tri_host = vec![usize::MAX; tri_count];
             let mut order: Vec<usize> = (0..groups.len()).collect();
@@ -3378,7 +3455,15 @@ impl EnhancedAvatarSwap {
 
             for g in order {
                 let tris = &groups[g];
-                let mut by_pref: Vec<usize> = (0..cands.len()).filter(|&h| left[h] > 0).collect();
+                let g_em = group_is_em[g];
+                let mut by_pref: Vec<usize> = (0..cands.len())
+                    .filter(|&h| {
+                        left[h] > 0
+                            && em_partition
+                                .as_ref()
+                                .is_none_or(|part| part[h] == g_em)
+                    })
+                    .collect();
                 by_pref.sort_by(|&a, &b| {
                     let ca = group_cost[g][a];
                     let cb = group_cost[g][b];
@@ -3436,6 +3521,7 @@ impl EnhancedAvatarSwap {
             /// vertices, fed into `patch_rd_gpu_skin_remap` (`*(rd+0xA8)` + `*(rd+0xB0)`).
             slot_bones: Vec<(usize, u16)>,
             worst_cost: f32,
+            has_emissive_tris: bool,
             morph: Option<crate::morph_targets::PartMorphData>,
             hair: Option<crate::hair_physics::PartHairData>,
         }
@@ -3472,12 +3558,19 @@ impl EnhancedAvatarSwap {
             let mut pal_groups: Vec<PalGroup> = Vec::new();
 
             for (ci, cand) in cands.iter().enumerate() {
+                let mut part_has_emissive = false;
                 let tris: Vec<[u32; 3]> = work_asset
                     .indices
                     .chunks_exact(3)
+                    .enumerate()
                     .zip(&tri_host)
                     .filter(|(_, &h)| h == ci)
-                    .map(|(t, _)| [t[0], t[1], t[2]])
+                    .map(|((ti, t), _)| {
+                        if tri_emissive.get(ti).copied().unwrap_or(false) {
+                            part_has_emissive = true;
+                        }
+                        [t[0], t[1], t[2]]
+                    })
                     .collect();
                 if tris.is_empty() {
                     continue;
@@ -3635,7 +3728,7 @@ impl EnhancedAvatarSwap {
                 if baked_normal.is_some() {
                     patch_vb_uv_tangents(&mut vb, &tpl, &p_vs, &p_n, &p_uv, &local_idx);
                 }
-                if baked_emissive.is_some() {
+                if baked_emissive.is_some() && part_has_emissive {
                     crate::emissive::enable_vb_emissive_ch25_alpha(&mut vb, &tpl, p_vs.len());
                 }
                 let part_morph = morph_bank.and_then(|mb| {
@@ -3704,6 +3797,7 @@ impl EnhancedAvatarSwap {
                     part_merged_pal,
                     slot_bones,
                     worst_cost,
+                    has_emissive_tris: part_has_emissive,
                     morph: part_morph,
                     hair: part_hair,
                 });
@@ -4363,10 +4457,42 @@ impl EnhancedAvatarSwap {
                 is_uncovered_head: is_uncovered_head_palette(pal_all),
             });
         }
+        let emissive_host_comps: Vec<usize> = if baked_emissive.is_some() {
+            built_parts
+                .iter()
+                .filter(|b| b.has_emissive_tris)
+                .map(|b| cands[b.ci].idx)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let non_emissive_host_comps: Vec<usize> = built_parts
+            .iter()
+            .filter(|b| !emissive_host_comps.contains(&cands[b.ci].idx))
+            .map(|b| cands[b.ci].idx)
+            .collect();
+        let partial_emissive = !emissive_host_comps.is_empty() && !non_emissive_host_comps.is_empty();
+        if partial_emissive {
+            viper::log!(
+                "model-replacement: emissive isolation active: emissive_hosts={emissive_host_comps:?} (non_emissive_hosts={non_emissive_host_comps:?}, em_tris={em_tris_total}, non_em_tris={non_em_tris_total})"
+            );
+        }
+        // When partial-emissive isolation is active, prefer a non-emissive host as shader lender so
+        // `lender.sg` stays on native `ped_standard` / `ped_standard_skin` for clean shadows!
+        let lender_pool_base: Vec<LenderCandidate> = if partial_emissive {
+            let non_em: Vec<LenderCandidate> = lender_cands
+                .iter()
+                .copied()
+                .filter(|c| !emissive_host_comps.contains(&c.comp_idx))
+                .collect();
+            if non_em.is_empty() { lender_cands.clone() } else { non_em }
+        } else {
+            lender_cands.clone()
+        };
         let lender = if SHADER_AB_NONSKIN.load(core::sync::atomic::Ordering::Relaxed) {
             // A/B (test only): the cleanest non-skin `st20 == 4` shader instead of the skin one.
             let pool: Vec<LenderCandidate> =
-                lender_cands.iter().copied().filter(|c| !c.has_skin && c.st20 == 4).collect();
+                lender_pool_base.iter().copied().filter(|c| !c.has_skin && c.st20 == 4).collect();
             viper::log!(
                 "model-replacement:   shader A/B non-skin: {} candidate(s) {:?}",
                 pool.len(),
@@ -4376,11 +4502,11 @@ impl EnhancedAvatarSwap {
                 Some(i) => Some(pool[i]),
                 None => {
                     viper::log!("model-replacement:   shader A/B non-skin: none usable, keeping the default lender");
-                    select_shader_lender(&lender_cands).map(|idx| lender_cands[idx])
+                    select_shader_lender(&lender_pool_base).map(|idx| lender_pool_base[idx])
                 }
             }
         } else {
-            select_shader_lender(&lender_cands).map(|idx| lender_cands[idx])
+            select_shader_lender(&lender_pool_base).map(|idx| lender_pool_base[idx])
         };
         if let Some(l) = lender {
             let has_tan = (l.attr_mask & ((1u64 << 9) | (1u64 << 10))) != 0;
@@ -4472,9 +4598,10 @@ impl EnhancedAvatarSwap {
             let cloned_idx = cloned_drws.iter().position(|c| c.comp_idx == cand.idx);
             let cloned_drw_ptr = cloned_idx.map(|ci| cloned_drws[ci].drw_ptr()).unwrap_or(0);
 
+            let isolate_emissive_sg = partial_emissive && b.has_emissive_tris;
             let mut borrowed = false;
             if let Some(l) = lender {
-                if should_borrow_lender(cand.idx, cand.gd.attr_mask, l.comp_idx, l.attr_mask) {
+                if !isolate_emissive_sg && should_borrow_lender(cand.idx, cand.gd.attr_mask, l.comp_idx, l.attr_mask) {
                     if let Some(ci) = cloned_idx {
                         cloned_drws[ci].set_shader_idx(l.diff_sh);
                         if let Some(lbm) = lender_bmask {
@@ -4570,7 +4697,10 @@ impl EnhancedAvatarSwap {
                         pack_sg_overrides.push(tup);
                     }
                 }
-                pack_mat_targets.push((dh, cand.idx, false));
+                pack_mat_targets.push((dh, cand.idx, isolate_emissive_sg && lender.is_some()));
+                if plausible(own_sg) && !sgs_all.contains(&own_sg) {
+                    sgs_all.push(own_sg);
+                }
                 if let Some(sh_idx) = own_diff_sh {
                     if orig_sh != Some(sh_idx) {
                         if let Some(ci) = cloned_idx {
@@ -4958,6 +5088,7 @@ impl EnhancedAvatarSwap {
             pending_emissive,
             pending_neutral,
             custom_emissive_shader: None,
+            emissive_hosts: emissive_host_comps,
             saved_sg_shaders: Vec::new(),
             last_emissive_nits: 0.0,
             tex_bound: false,
@@ -5195,7 +5326,13 @@ impl EnhancedAvatarSwap {
     ///
     /// Never returns install-time shader groups that RAGE9 freed during an in-place outfit or
     /// skin-table rebuild (prevents `0xC0000005` in `grcEffectVars_LookupVar` / `bind_all_on_sg`).
-    fn collect_live_host_sgs(&self, dh: usize) -> Vec<usize> {
+    /// Collects live shader groups for an explicit subset of host components from `dh`.
+    fn collect_live_sgs_for_hosts(
+        &self,
+        dh: usize,
+        host_list: &[usize],
+        include_meta_lender: bool,
+    ) -> Vec<usize> {
         let mut live_sgs: Vec<usize> = Vec::new();
         if !plausible(dh) {
             return live_sgs;
@@ -5206,7 +5343,7 @@ impl EnhancedAvatarSwap {
             if !plausible(ep) {
                 continue;
             }
-            for &h in &self.hosts {
+            for &h in host_list {
                 if h >= cc {
                     continue;
                 }
@@ -5227,19 +5364,42 @@ impl EnhancedAvatarSwap {
                     }
                 }
             }
-            if let Some(l) = self.meta_lender {
-                if l < cc && !self.hosts.contains(&l) {
-                    let entry = ep + l * nm::COMP_ENTRY_STRIDE;
-                    for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
-                        let sg = unsafe { rd::<usize>(entry + sg_off) };
-                        if plausible(sg) && !live_sgs.contains(&sg) {
-                            live_sgs.push(sg);
+            if include_meta_lender {
+                if let Some(l) = self.meta_lender {
+                    if l < cc && !host_list.contains(&l) {
+                        let entry = ep + l * nm::COMP_ENTRY_STRIDE;
+                        for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
+                            let sg = unsafe { rd::<usize>(entry + sg_off) };
+                            if plausible(sg) && !live_sgs.contains(&sg) {
+                                live_sgs.push(sg);
+                            }
                         }
                     }
                 }
             }
         }
         live_sgs
+    }
+
+    fn collect_live_host_sgs(&self, dh: usize) -> Vec<usize> {
+        self.collect_live_sgs_for_hosts(dh, &self.hosts, true)
+    }
+
+    /// Collects ONLY the live shader groups owned by `self.emissive_hosts`, strictly excluding any
+    /// shader group shared with non-emissive body hosts when partial-emissive isolation is active.
+    fn collect_live_emissive_sgs(&self, dh: usize, all_live_sgs: &[usize]) -> Vec<usize> {
+        if self.emissive_hosts.is_empty() || self.emissive_hosts.len() >= self.hosts.len() {
+            return all_live_sgs.to_vec();
+        }
+        let non_em_hosts: Vec<usize> = self
+            .hosts
+            .iter()
+            .copied()
+            .filter(|h| !self.emissive_hosts.contains(h))
+            .collect();
+        let non_em_sgs = self.collect_live_sgs_for_hosts(dh, &non_em_hosts, true);
+        let raw_em_sgs = self.collect_live_sgs_for_hosts(dh, &self.emissive_hosts, false);
+        crate::emissive::filter_emissive_sgs(&raw_em_sgs, &non_em_sgs)
     }
 
     /// Reconciles `self.host_sgs`, `ped_tex::PACK_MAP`, and `self.shader_guard` against `live_sgs`:
@@ -5758,17 +5918,18 @@ impl EnhancedAvatarSwap {
                     }
                     let bucket_mask_lo = (merged_bmask & 0xFF) as u8;
 
-                    // Remove host SGs from `ped_tex::PACK_MAP` BEFORE installing `em_sh` so the
-                    // render-thread `setter_hook` does not concurrently call `SetTextureByHash`
-                    // on our owned `ped_standard_emissive_layer` shader or clobber its zeroed
-                    // DetailTex/DetailBump slots!
+                    // Remove ONLY emissive host SGs from `ped_tex::PACK_MAP` BEFORE installing `em_sh`
+                    // so the render-thread `setter_hook` does not concurrently call `SetTextureByHash`
+                    // on our owned `ped_standard_emissive_layer` shader, while non-emissive body SGs
+                    // stay on native `ped_standard` / `ped_standard_skin` + `PACK_MAP` for crisp shadows!
+                    let em_sgs = self.collect_live_emissive_sgs(dh_now, &sgs);
                     if self.used_ped_tex_hooks {
-                        for &sg in &sgs {
+                        for &sg in &em_sgs {
                             crate::ped_tex::clear_pack_sg(sg);
                         }
                     }
                     let mut swapped = 0usize;
-                    for &sg in &sgs {
+                    for &sg in &em_sgs {
                         if !plausible(sg)
                             || !crate::live_ptrs::is_readable(sg + nm::SG_COUNT, 2)
                             || sg_diffuse_shader(sg).is_none()
@@ -5792,7 +5953,12 @@ impl EnhancedAvatarSwap {
                             }
                         }
                     }
+                    let partial_em_drw =
+                        !self.emissive_hosts.is_empty() && self.emissive_hosts.len() < self.hosts.len();
                     for &(ci, orig_d) in &self.host_drws {
+                        if partial_em_drw && !self.emissive_hosts.contains(&ci) {
+                            continue;
+                        }
                         let d = self
                             .cloned_drws
                             .iter()
@@ -5842,7 +6008,9 @@ impl EnhancedAvatarSwap {
                     self.custom_emissive_shader = Some(em_sh);
                     self.last_emissive_nits = nits;
                     viper::log!(
-                        "model-replacement: emissive shader active (ped_standard_emissive_layer={em_sh:#x}, emissive_tex={em_ptr:#x}, clock={h:02}:{m:02}, nits={nits:.1}, bmask={em_bmask_before:#x}->{merged_bmask:#x}, orig_sh_bmask={orig_sh_bmask:#x?}, em_tail={em_tail_before:02x?}, orig_tail={orig_sh_tail:02x?}, swapped={swapped} slot(s))"
+                        "model-replacement: emissive shader active (ped_standard_emissive_layer={em_sh:#x}, emissive_tex={em_ptr:#x}, clock={h:02}:{m:02}, nits={nits:.1}, bmask={em_bmask_before:#x}->{merged_bmask:#x}, orig_sh_bmask={orig_sh_bmask:#x?}, em_tail={em_tail_before:02x?}, orig_tail={orig_sh_tail:02x?}, em_hosts={:?}, em_sgs={}, swapped={swapped} slot(s))",
+                        self.emissive_hosts,
+                        em_sgs.len(),
                     );
                 } else {
                     viper::log!(
@@ -5908,6 +6076,11 @@ impl EnhancedAvatarSwap {
         let mut rebinds = 0u32;
         let mut rebind_us = 0u64;
         let live_sgs = self.collect_live_host_sgs(dh);
+        let live_em_sgs = if self.custom_emissive_shader.is_some() {
+            self.collect_live_emissive_sgs(dh, &live_sgs)
+        } else {
+            Vec::new()
+        };
 
         let aux = |t: Option<RuntimeTexture>| t.and_then(|t| resolve_runtime_texture_ptr(g, t));
         let mut resolved: Option<(Option<usize>, Option<usize>, Option<usize>, Option<usize>, Option<usize>)> = None;
@@ -5924,22 +6097,24 @@ impl EnhancedAvatarSwap {
             }
             let mut drifted = false;
             if let Some(em_sh) = self.custom_emissive_shader {
-                // Keep our owned `ped_standard_emissive_layer` shader installed across all live host
-                // shader groups (and never overwrite its emissive samplers with standard `bind_all_on_sg`).
-                if pal_mem_writable(sh_arr, sh_cnt * 8) {
-                    for si in 0..sh_cnt {
-                        let slot_addr = sh_arr + si * 8;
-                        let sh = unsafe { rd::<usize>(slot_addr) };
-                        if sh != em_sh {
-                            if !self.saved_sg_shaders.iter().any(|&(a, _)| a == slot_addr) {
-                                self.saved_sg_shaders.push((slot_addr, sh));
+                if live_em_sgs.contains(&sg) {
+                    // Keep our owned `ped_standard_emissive_layer` shader installed ONLY on live
+                    // emissive host shader groups (never touching non-emissive body hosts!).
+                    if pal_mem_writable(sh_arr, sh_cnt * 8) {
+                        for si in 0..sh_cnt {
+                            let slot_addr = sh_arr + si * 8;
+                            let sh = unsafe { rd::<usize>(slot_addr) };
+                            if sh != em_sh {
+                                if !self.saved_sg_shaders.iter().any(|&(a, _)| a == slot_addr) {
+                                    self.saved_sg_shaders.push((slot_addr, sh));
+                                }
+                                unsafe { wr::<usize>(slot_addr, em_sh) };
+                                rebinds += 1;
                             }
-                            unsafe { wr::<usize>(slot_addr, em_sh) };
-                            rebinds += 1;
                         }
                     }
+                    continue;
                 }
-                continue;
             }
             for si in 0..sh_cnt {
                 let sh = unsafe { rd::<usize>(sh_arr + si * 8) };
