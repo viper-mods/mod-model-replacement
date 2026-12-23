@@ -10939,11 +10939,65 @@ fn tick_swap_textures(
         let no_overlays = DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed);
         let spec_ptr = if want_debug_uv || no_spec { n_zero } else { aux(loaded.tex_spec) };
 
-        let sgs = swap.host_sgs.clone();
-    if sgs.is_empty() {
-        swap.tex_bound = true;
-        return;
-    }
+        let dh_now = crate::live_ptrs::ped_draw_handler(ped);
+        let comp_slot = viper::native_mesh::NATIVE_COMP_SLOT.load(core::sync::atomic::Ordering::Relaxed);
+        let rdu = |a: usize| unsafe { core::ptr::read_unaligned(a as *const usize) };
+        let mut sgs: Vec<usize> = Vec::new();
+        if plausible(dh_now) {
+            for rdp in crate::live_ptrs::render_data_ptrs(dh_now) {
+                let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize)
+                    .min(MAX_PED_COMPS);
+                let ep = rdu(rdp + nm::RD_COMP_ENTRIES);
+                if !plausible(ep) {
+                    continue;
+                }
+                for &h in &swap.vam_tex_hosts {
+                    if h >= cc {
+                        continue;
+                    }
+                    let entry = ep + h * nm::COMP_ENTRY_STRIDE;
+                    let drw = rdu(entry + comp_slot);
+                    let drw_sg = plausible(drw)
+                        .then(|| rdu(drw + nm::DRAWABLE_SHADER_GROUP))
+                        .filter(|sg| swap.host_sgs.contains(sg));
+                    for sg in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW]
+                        .into_iter()
+                        .map(|o| rdu(entry + o))
+                        .chain(drw_sg)
+                    {
+                        if plausible(sg) && !sgs.contains(&sg) {
+                            sgs.push(sg);
+                        }
+                    }
+                }
+            }
+        }
+        if sgs.is_empty() {
+            return;
+        }
+        let (dead_sgs, added_sgs) = crate::avatar_swap::reconcile_live_host_sgs(&mut swap.host_sgs, &sgs);
+        if swap.used_ped_tex_hooks {
+            for dead_sg in &dead_sgs {
+                crate::ped_tex::clear_pack_sg(*dead_sg);
+            }
+        }
+        if !dead_sgs.is_empty() {
+            let _ = swap.shader_guard.prune_dead_shaders_for_groups(&sgs);
+        }
+        if !added_sgs.is_empty() {
+            let mut all_h: Vec<u32> = PED_SAMPLER_HASHES.to_vec();
+            for &sg in &added_sgs {
+                for h in collect_sg_texture_hashes(sg) {
+                    if !all_h.contains(&h) {
+                        all_h.push(h);
+                    }
+                    if !PED_SAMPLER_HASHES.contains(&h) && !swap.extra_hashes.contains(&h) {
+                        swap.extra_hashes.push(h);
+                    }
+                }
+            }
+            swap.shader_guard.capture_groups(&added_sgs, &all_h);
+        }
         let mut total = 0usize;
         for sg in sgs {
             total += bind_all_pack_textures_on_sg(

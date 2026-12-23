@@ -1564,11 +1564,14 @@ mod win64 {
         }
         let ec = core::ptr::read_unaligned((buf + SGA_BUF_ELEM_COUNT) as *const u32) as usize;
         let st = (core::ptr::read_unaligned((buf + SGA_BUF_STRIDE) as *const u16) & 0x0FFF) as usize;
-        if ec != data.len() || st != 2 {
+        let new_view = core::ptr::read_unaligned((buf + SGA_BUF_VIEW) as *const usize);
+        let new_gpu = core::ptr::read_unaligned((buf + SGA_BUF_GPU_ADDR) as *const u64);
+        if ec != data.len() || st != 2 || !plausible(new_view) || new_gpu == 0 {
             viper::log!(
-                "model-replacement: create_skin_remap_sga_buffer header mismatch buf={buf:#x} ec={ec}/{} st={st}",
+                "model-replacement: create_skin_remap_sga_buffer header/view mismatch buf={buf:#x} ec={ec}/{} st={st} view={new_view:#x} gpu={new_gpu:#x}",
                 data.len()
             );
+            let _ = deferred_delete_sga_buffer(buf);
             return None;
         }
         super::unmark_deferred_deleted_sga(buf);

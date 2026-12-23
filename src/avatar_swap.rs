@@ -961,6 +961,37 @@ pub(crate) fn record_native_skin_remap(
     }
 }
 
+/// Reconciles `tracked` host shader groups against the currently `live_sgs` read from
+/// `CPedRenderData`. Returns `(dead_sgs, added_sgs)` where:
+/// - `dead_sgs` were freed/replaced by an in-place RAGE9 outfit/skin rebuild and MUST NOT be
+///   dereferenced (only cleared from `ped_tex` maps by value).
+/// - `added_sgs` are newly rebuilt live shader groups whose sampler slots should be captured
+///   into `ShaderSlotGuard` before binding custom textures.
+pub(crate) fn reconcile_live_host_sgs(
+    tracked: &mut Vec<usize>,
+    live_sgs: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut dead = Vec::new();
+    tracked.retain(|sg| {
+        if live_sgs.contains(sg) {
+            true
+        } else {
+            if !dead.contains(sg) {
+                dead.push(*sg);
+            }
+            false
+        }
+    });
+    let mut added = Vec::new();
+    for &sg in live_sgs {
+        if !tracked.contains(&sg) {
+            tracked.push(sg);
+            added.push(sg);
+        }
+    }
+    (dead, added)
+}
+
 /// Replaces `*(rdp + RD_SKIN_REMAP_BUF)` with a freshly allocated native RAGE9 `R16_UINT`
 /// `sgaBuffer*` created by `sga::CreateBuffer` (`0x140AD0AD0`) holding the patched remap table,
 /// updates `*(dh + DH_SKIN_CTX_REMAP_BUF)` if it cached `orig_a8`, and restores `orig_a8`'s CPU
@@ -5103,6 +5134,88 @@ impl EnhancedAvatarSwap {
         })
     }
 
+    /// Collects ONLY the `grmShaderGroup*`s currently live on `dh` (every host component's
+    /// HD/MID/LOW shader group, any non-host lender component's shader group, and any still-worn
+    /// host drawable's own shader group if tracked in `self.host_sgs`).
+    ///
+    /// Never returns install-time shader groups that RAGE9 freed during an in-place outfit or
+    /// skin-table rebuild (prevents `0xC0000005` in `grcEffectVars_LookupVar` / `bind_all_on_sg`).
+    fn collect_live_host_sgs(&self, dh: usize) -> Vec<usize> {
+        let mut live_sgs: Vec<usize> = Vec::new();
+        if !plausible(dh) {
+            return live_sgs;
+        }
+        for rdp in crate::live_ptrs::render_data_ptrs(dh) {
+            let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+            let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
+            if !plausible(ep) {
+                continue;
+            }
+            for &h in &self.hosts {
+                if h >= cc {
+                    continue;
+                }
+                let entry = ep + h * nm::COMP_ENTRY_STRIDE;
+                for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
+                    let sg = unsafe { rd::<usize>(entry + sg_off) };
+                    if plausible(sg) && !live_sgs.contains(&sg) {
+                        live_sgs.push(sg);
+                    }
+                }
+                // The worn drawable's own group, only when it is one we bound at install (as
+                // before the crash fix: groups we never bound are not ours to keep bound).
+                let drw = unsafe { rd::<usize>(entry + self.comp_slot) };
+                if self.host_drws.iter().any(|&(ci, d)| ci == h && d == drw) {
+                    let sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) };
+                    if plausible(sg) && self.host_sgs.contains(&sg) && !live_sgs.contains(&sg) {
+                        live_sgs.push(sg);
+                    }
+                }
+            }
+            if let Some(l) = self.meta_lender {
+                if l < cc && !self.hosts.contains(&l) {
+                    let entry = ep + l * nm::COMP_ENTRY_STRIDE;
+                    for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
+                        let sg = unsafe { rd::<usize>(entry + sg_off) };
+                        if plausible(sg) && !live_sgs.contains(&sg) {
+                            live_sgs.push(sg);
+                        }
+                    }
+                }
+            }
+        }
+        live_sgs
+    }
+
+    /// Reconciles `self.host_sgs`, `ped_tex::PACK_MAP`, and `self.shader_guard` against `live_sgs`:
+    /// drops freed install-time SGs without dereferencing them, prunes dead shaders from
+    /// `shader_guard` (releasing pinned streaming refs), and captures any newly rebuilt live SGs.
+    fn reconcile_host_sgs(&mut self, live_sgs: &[usize]) {
+        let (dead_sgs, added_sgs) = reconcile_live_host_sgs(&mut self.host_sgs, live_sgs);
+        if self.used_ped_tex_hooks {
+            for dead_sg in &dead_sgs {
+                crate::ped_tex::clear_pack_sg(*dead_sg);
+            }
+        }
+        if !dead_sgs.is_empty() {
+            let _ = self.shader_guard.prune_dead_shaders_for_groups(live_sgs);
+        }
+        if !added_sgs.is_empty() {
+            let mut all_h: Vec<u32> = PED_SAMPLER_HASHES.to_vec();
+            for &sg in &added_sgs {
+                for h in collect_sg_texture_hashes(sg) {
+                    if !all_h.contains(&h) {
+                        all_h.push(h);
+                    }
+                    if !PED_SAMPLER_HASHES.contains(&h) && !self.extra_hashes.contains(&h) {
+                        self.extra_hashes.push(h);
+                    }
+                }
+            }
+            self.shader_guard.capture_groups(&added_sgs, &all_h);
+        }
+    }
+
     fn bind_all_on_sg(
         &mut self,
         sg: usize,
@@ -5408,10 +5521,17 @@ impl EnhancedAvatarSwap {
             }
             if any_skin_rebuilt {
                 // RAGE9 just rebuilt skin/component tables in-place: drop cached `(shader, slot)`
-                // entries and defer the shader-group texture walk / initial bind until the rebuild
-                // settles (prevents dereferencing freed/recycled `grcInstanceData` pointers).
+                // entries, refresh the render-thread SG map, prune freed install-time `host_sgs`
+                // and `shader_guard` entries, and defer initial texture bind / upkeep walk until
+                // the rebuild settles (prevents CrAcKy beta.98 crash from binding freed install-time
+                // `self.host_sgs` on the frame right after `avatar_remap_resync_native`!).
                 self.slot_cache = Default::default();
                 self.last_walk_ms = g.now_ms();
+                self.refresh_sg_map(dh_now);
+                let live_sgs = self.collect_live_host_sgs(dh_now);
+                if !live_sgs.is_empty() {
+                    self.reconcile_host_sgs(&live_sgs);
+                }
                 if !self.tex_bound {
                     return;
                 }
@@ -5432,6 +5552,17 @@ impl EnhancedAvatarSwap {
             if !ready {
                 return;
             }
+            // Collect ONLY live shader groups from `dh_now` before initial texture/emissive bind!
+            // If RAGE9 rebuilt `CPedRenderData` between install and texture upload completion
+            // (CrAcKy beta.98: partner Lucia `rd=0x2699bdf60` rebuilt 0.58s after install),
+            // `self.host_sgs` still held freed install-time `grmShaderGroup*`s whose dereference
+            // in `bind_all_on_sg` / `grcEffectVars_LookupVar` crashed immediately.
+            let sgs = self.collect_live_host_sgs(dh_now);
+            if sgs.is_empty() {
+                return;
+            }
+            self.reconcile_host_sgs(&sgs);
+            self.refresh_sg_map(dh_now);
             let Some(diff_ptr) = resolve_runtime_texture_ptr(g, rt) else {
                 return;
             };
@@ -5460,7 +5591,6 @@ impl EnhancedAvatarSwap {
             let n_bump = aux(self.pending_neutral[1]);
             let n_zero = aux(self.pending_neutral[2]);
 
-            let sgs = self.host_sgs.clone();
             let mut total = 0usize;
             for sg in &sgs {
                 total += self.bind_all_on_sg(*sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero);
@@ -5669,36 +5799,7 @@ impl EnhancedAvatarSwap {
         let upkeep_t0 = viper_rt::sys::now_us();
         let mut rebinds = 0u32;
         let mut rebind_us = 0u64;
-        let mut live_sgs: Vec<usize> = Vec::new();
-        for rdp in crate::live_ptrs::render_data_ptrs(dh) {
-            let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
-            let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
-            if !plausible(ep) {
-                continue;
-            }
-            for &h in &self.hosts {
-                if h >= cc {
-                    continue;
-                }
-                let entry = ep + h * nm::COMP_ENTRY_STRIDE;
-                for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
-                    let sg = unsafe { rd::<usize>(entry + sg_off) };
-                    if plausible(sg) && !live_sgs.contains(&sg) {
-                        live_sgs.push(sg);
-                    }
-                }
-                // The worn drawable's own group, only when it is one we bound at install (as
-                // before the crash fix: groups we never bound are not ours to keep bound).
-                let drw = unsafe { rd::<usize>(entry + self.comp_slot) };
-                // A drawable we built into, still worn: live, plain read.
-                if self.host_drws.iter().any(|&(ci, d)| ci == h && d == drw) {
-                    let sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) };
-                    if plausible(sg) && self.host_sgs.contains(&sg) && !live_sgs.contains(&sg) {
-                        live_sgs.push(sg);
-                    }
-                }
-            }
-        }
+        let live_sgs = self.collect_live_host_sgs(dh);
 
         let aux = |t: Option<RuntimeTexture>| t.and_then(|t| resolve_runtime_texture_ptr(g, t));
         let mut resolved: Option<(Option<usize>, Option<usize>, Option<usize>, Option<usize>, Option<usize>)> = None;
@@ -7151,5 +7252,46 @@ mod tests {
         assert!(EnhancedAvatarSwap::should_publish_refreshed_sg_map(true, 0x136d_f15c0, false));
         assert!(EnhancedAvatarSwap::should_publish_refreshed_sg_map(false, 0, false));
         assert!(!EnhancedAvatarSwap::should_publish_refreshed_sg_map(false, 0x136d_f15c0, true));
+    }
+
+    #[test]
+    fn reconcile_live_host_sgs_drops_freed_sgs_and_tracks_rebuilt_sgs() {
+        // Regression for CrAcKy (`cracky-beta98.log`): Partner Lucia's `CPedRenderData` rebuilt
+        // 0.58s after install (BEFORE `tex_bound` became `true`), freeing install-time `host_sgs`
+        // (`0x1361e9480`, `0x1361ea3c0`, ...) and allocating fresh shader groups. Reconciling
+        // against the live SGs MUST drop every freed SG and surface every newly rebuilt SG so
+        // initial texture/emissive bind NEVER dereferences freed install-time `grmShaderGroup*`s.
+        use super::reconcile_live_host_sgs;
+
+        let mut tracked = vec![
+            0x1361_e9480usize,
+            0x1361_ea3c0,
+            0x1361_e9d40,
+            0x1361_ebb80,
+            0x1361_eb2c0,
+        ];
+        let live_after_rebuild = vec![
+            0x1361_e9480usize, // still live
+            0x1390_10000,      // newly rebuilt
+            0x1390_20000,      // newly rebuilt
+        ];
+        let (dead, added) = reconcile_live_host_sgs(&mut tracked, &live_after_rebuild);
+        assert_eq!(
+            dead,
+            vec![0x1361_ea3c0, 0x1361_e9d40, 0x1361_ebb80, 0x1361_eb2c0],
+            "all freed install-time SGs must be dropped"
+        );
+        assert_eq!(
+            added,
+            vec![0x1390_10000, 0x1390_20000],
+            "all newly rebuilt live SGs must be reported for ShaderSlotGuard capture"
+        );
+        assert_eq!(tracked, live_after_rebuild);
+
+        // Idempotent when called again with the same live set.
+        let (dead2, added2) = reconcile_live_host_sgs(&mut tracked, &live_after_rebuild);
+        assert!(dead2.is_empty());
+        assert!(added2.is_empty());
+        assert_eq!(tracked, live_after_rebuild);
     }
 }
