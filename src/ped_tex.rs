@@ -51,7 +51,8 @@ pub(crate) const HASH_ZERO_OVERLAYS: [u32; 7] = [
 ];
 
 const SLOTS: usize = 1024;
-const PACK_SLOTS: usize = 64;
+const PACK_SLOTS: usize = 128;
+const MAX_PACK_OWNERS: usize = 8;
 /// (shader group, unused, diffuse, bump, spec); 0 = free.
 static MAP: [[AtomicUsize; 5]; SLOTS] = [const { [const { AtomicUsize::new(0) }; 5] }; SLOTS];
 /// Used slots of `MAP` (the render-thread hook scans only these).
@@ -95,7 +96,7 @@ static ALT_DRW_NEXT: AtomicUsize = AtomicUsize::new(0);
 /// snapshotted by the game thread (see [`note_alt_list`]). Readers acquire `ALT_LIST_ACTIVE` and
 /// scan that bank without ever seeing a cleared or half-written slot while the game thread updates
 /// the inactive bank and atomically flips `ALT_LIST_ACTIVE`.
-const ALT_LIST_SLOTS: usize = 64;
+const ALT_LIST_SLOTS: usize = 128;
 struct AltListBank {
     count: AtomicUsize,
     slots: [[AtomicUsize; 2]; ALT_LIST_SLOTS],
@@ -115,6 +116,10 @@ static ALT_LIST_SEEN: [AtomicUsize; ALT_LIST_SLOTS] = [const { AtomicUsize::new(
 /// Game-thread snapshot generation, bumped by [`begin_alt_snapshot`] once per tick.
 static ALT_GEN: AtomicUsize = AtomicUsize::new(0);
 static ALT_HOST_MASK: AtomicUsize = AtomicUsize::new(0);
+/// Per-owner (`owner_dh`, `host_mask`) entries combined into `ALT_HOST_MASK` so multiple
+/// simultaneous swapped peds (e.g. Jason + Lucia) never clobber each other's alt-drawable suppression.
+static OWNER_ALT_MASKS: [[AtomicUsize; 2]; MAX_PACK_OWNERS] =
+    [const { [const { AtomicUsize::new(0) }; 2] }; MAX_PACK_OWNERS];
 /// Count of distinct `alt_list` heads discovered after initial install (diagnostic).
 pub static ALT_LIST_NEW_HEADS: AtomicUsize = AtomicUsize::new(0);
 /// Lock-free per-thread handoff from `get_comp_hook` (`0x027A_5C41`) -> `alt_drw_hook` (`0x027A_5CE1`).
@@ -214,8 +219,9 @@ fn clear_all_thread_alt_suppress() {
 /// The host drawables holding the custom model, with their component: a node whose drawable is one
 /// of these draws the custom model with the garment's own shader group (its white fabric texture,
 /// over the properly shaded custom model), wherever the node's list belongs.
-const ALT_DRW_SLOTS: usize = 16;
-static ALT_DRWS: [[AtomicUsize; 2]; ALT_DRW_SLOTS] = [const { [const { AtomicUsize::new(0) }; 2] }; ALT_DRW_SLOTS];
+const ALT_DRW_SLOTS: usize = 32;
+/// `(drw, comp, owner)` entries suppressed in `alt_drw_hook`.
+static ALT_DRWS: [[AtomicUsize; 3]; ALT_DRW_SLOTS] = [const { [const { AtomicUsize::new(0) }; 3] }; ALT_DRW_SLOTS];
 static ALT_DRW_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// `CPedCompEntry_FindAltDrawNode` node: `+0x10` drawable drawn instead of the entry's own.
 const ALT_NODE_DRAWABLE: usize = 0x10;
@@ -499,27 +505,42 @@ pub static CLOTHING_CLONE_HITS: AtomicUsize = AtomicUsize::new(0);
 /// (`PACK_SG_ACTIVE`) guarantees the render thread never observes a partially updated table!
 struct PackSgBank {
     count: AtomicUsize,
-    slots: [[AtomicUsize; 5]; PACK_SLOTS],
+    /// `[drw_hd, expected_orig_sg_hd, target_sg_or_zero, cloned_drw_or_zero, expected_entry_or_zero, owner]`.
+    slots: [[AtomicUsize; 6]; PACK_SLOTS],
 }
 impl PackSgBank {
     const fn new() -> Self {
         Self {
             count: AtomicUsize::new(0),
-            slots: [const { [const { AtomicUsize::new(0) }; 5] }; PACK_SLOTS],
+            slots: [const { [const { AtomicUsize::new(0) }; 6] }; PACK_SLOTS],
         }
     }
 }
 static PACK_SG_BANKS: [PackSgBank; 2] = [PackSgBank::new(), PackSgBank::new()];
 static PACK_SG_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// Independent avatar-swap / body-pack same-ped material lender `(CPedDrawHandler*, expected_rd*,
-/// lender_comp)` + targets `[dh, comp, borrow_flag (0 = own mat + clear 0x822F6C34, 1 = borrow lender + clear 0x822F6C34)]`.
-static PACK_LENDER_DH: AtomicUsize = AtomicUsize::new(0);
-static PACK_LENDER_RD: AtomicUsize = AtomicUsize::new(0);
-static PACK_LENDER_COMP: AtomicUsize = AtomicUsize::new(0);
-static PACK_LENDER_FLAG: AtomicUsize = AtomicUsize::new(usize::MAX);
-static PACK_MAT_TARGETS: [[AtomicUsize; 3]; PACK_SLOTS] = [const { [const { AtomicUsize::new(0) }; 3] }; PACK_SLOTS];
-static PACK_MAT_TARGET_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Lock-free double-buffered multi-ped material lender & target table for `sub_144E2F530`:
+/// - `lenders`: `[lender_dh, expected_rd, lender_comp, lender_flag, owner]`
+/// - `targets`: `[dh, comp, borrow_flag, owner]`
+/// Supports multiple simultaneous swapped peds (e.g. Jason + Lucia) without cross-ped clobbering!
+struct PackMatBank {
+    lender_count: AtomicUsize,
+    lenders: [[AtomicUsize; 5]; MAX_PACK_OWNERS],
+    target_count: AtomicUsize,
+    targets: [[AtomicUsize; 4]; PACK_SLOTS],
+}
+impl PackMatBank {
+    const fn new() -> Self {
+        Self {
+            lender_count: AtomicUsize::new(0),
+            lenders: [const { [const { AtomicUsize::new(0) }; 5] }; MAX_PACK_OWNERS],
+            target_count: AtomicUsize::new(0),
+            targets: [const { [const { AtomicUsize::new(0) }; 4] }; PACK_SLOTS],
+        }
+    }
+}
+static PACK_MAT_BANKS: [PackMatBank; 2] = [PackMatBank::new(), PackMatBank::new()];
+static PACK_MAT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// `CPedDrawHandler::m_RenderDataRender` (`*(dh + 0x158)`) for Frame-0 rebuild validation.
 const DH_RENDER_DATA_RENDER: usize = 0x158;
@@ -682,14 +703,69 @@ unsafe extern "C" fn alt_drw_hook(list: usize, pass: i32, lod: u32) -> usize {
     r
 }
 
-/// Host components (bit per component, below 64) on `rds` that must draw their own (avatar)
-/// drawable in every pass, never the game's alternate drawable. Empty mask disables it.
-/// Publishes an empty inactive `ALT_LIST` bank atomically so the render thread never observes a
-/// partially cleared table.
-pub fn set_alt_suppress(host_mask: u64, host_drws: &[(usize, usize)]) {
-    if host_mask == 0 {
+/// Per-owner alternate-drawable suppression. Combines all active owners' host masks into
+/// `ALT_HOST_MASK` and merges `host_drws` so multiple simultaneous swapped peds (e.g. Jason +
+/// Lucia) never clear each other's suppression state.
+pub fn set_owner_alt_suppress(owner: usize, host_mask: u64, host_drws: &[(usize, usize)]) {
+    // 1. Update or remove `owner` in `OWNER_ALT_MASKS`.
+    let mut updated = false;
+    for slot in &OWNER_ALT_MASKS {
+        let cur_owner = slot[0].load(Relaxed);
+        let cur_mask = slot[1].load(Relaxed);
+        if cur_mask != 0 && cur_owner == owner {
+            slot[1].store(host_mask as usize, Relaxed);
+            if host_mask == 0 {
+                slot[0].store(0, Relaxed);
+            }
+            updated = true;
+            break;
+        }
+    }
+    if !updated && host_mask != 0 {
+        for slot in &OWNER_ALT_MASKS {
+            if slot[1].load(Relaxed) == 0 {
+                slot[0].store(owner, Relaxed);
+                slot[1].store(host_mask as usize, Relaxed);
+                break;
+            }
+        }
+    }
+
+    // 2. Recompute combined mask across all active owners.
+    let mut combined_mask = 0usize;
+    for slot in &OWNER_ALT_MASKS {
+        combined_mask |= slot[1].load(Relaxed);
+    }
+
+    // 3. Rebuild `ALT_DRWS`, preserving entries belonging to other owners.
+    let old_n = ALT_DRW_COUNT.load(Ordering::Acquire).min(ALT_DRW_SLOTS);
+    let mut kept: [(usize, usize, usize); ALT_DRW_SLOTS] = [(0, 0, 0); ALT_DRW_SLOTS];
+    let mut n = 0usize;
+    for slot in &ALT_DRWS[..old_n] {
+        let s_owner = slot[2].load(Relaxed);
+        if s_owner != owner {
+            kept[n] = (slot[0].load(Relaxed), slot[1].load(Relaxed), s_owner);
+            n += 1;
+        }
+    }
+    if host_mask != 0 {
+        for &(comp, drw) in host_drws {
+            if n >= ALT_DRW_SLOTS {
+                break;
+            }
+            kept[n] = (drw, comp, owner);
+            n += 1;
+        }
+    }
+    for (i, &(drw, comp, s_owner)) in kept[..n].iter().enumerate() {
+        ALT_DRWS[i][0].store(drw, Relaxed);
+        ALT_DRWS[i][1].store(comp, Relaxed);
+        ALT_DRWS[i][2].store(s_owner, Relaxed);
+    }
+    ALT_DRW_COUNT.store(n, Ordering::Release);
+
+    if combined_mask == 0 {
         ALT_HOST_MASK.store(0, Ordering::Release);
-        ALT_DRW_COUNT.store(0, Ordering::Release);
         clear_all_thread_alt_suppress();
         let next = (ALT_LIST_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
         ALT_LIST_BANKS[next].count.store(0, Ordering::Release);
@@ -700,21 +776,27 @@ pub fn set_alt_suppress(host_mask: u64, host_drws: &[(usize, usize)]) {
         ALT_LIST_NEW_HEADS.store(0, Relaxed);
         return;
     }
-    let mut n = 0usize;
-    for &(comp, drw) in host_drws.iter().take(ALT_DRW_SLOTS) {
-        ALT_DRWS[n][0].store(drw, Relaxed);
-        ALT_DRWS[n][1].store(comp, Relaxed);
-        n += 1;
+
+    // Only clear `ALT_LIST_BANKS` when transitioning from completely inactive -> active,
+    // never when a second simultaneous owner joins or leaves!
+    let prev_mask = ALT_HOST_MASK.swap(combined_mask, Ordering::Release);
+    if prev_mask == 0 {
+        let next = (ALT_LIST_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
+        ALT_LIST_BANKS[next].count.store(0, Ordering::Release);
+        ALT_LIST_ACTIVE.store(next, Ordering::Release);
+        for seen in &ALT_LIST_SEEN {
+            seen.store(0, Relaxed);
+        }
+        ALT_LIST_NEW_HEADS.store(0, Relaxed);
     }
-    ALT_DRW_COUNT.store(n, Ordering::Release);
-    let next = (ALT_LIST_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
-    ALT_LIST_BANKS[next].count.store(0, Ordering::Release);
-    ALT_LIST_ACTIVE.store(next, Ordering::Release);
-    for seen in &ALT_LIST_SEEN {
-        seen.store(0, Relaxed);
-    }
-    ALT_LIST_NEW_HEADS.store(0, Relaxed);
-    ALT_HOST_MASK.store(host_mask as usize, Ordering::Release);
+}
+
+/// Host components (bit per component, below 64) on `rds` that must draw their own (avatar)
+/// drawable in every pass, never the game's alternate drawable. Empty mask disables it.
+/// Publishes an empty inactive `ALT_LIST` bank atomically so the render thread never observes a
+/// partially cleared table.
+pub fn set_alt_suppress(host_mask: u64, host_drws: &[(usize, usize)]) {
+    set_owner_alt_suppress(0, host_mask, host_drws);
 }
 
 /// Starts this game tick's snapshot of the hosts' alternate-drawable list heads.
@@ -913,70 +995,77 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
             }
         }
     }
-    let pack_lender_dh = PACK_LENDER_DH.load(Ordering::Acquire);
-    if pack_lender_dh != 0 && dh == pack_lender_dh {
+    let mat_bank = &PACK_MAT_BANKS[PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1];
+    let ln = mat_bank.lender_count.load(Ordering::Acquire).min(MAX_PACK_OWNERS);
+    for lender in &mat_bank.lenders[..ln] {
+        let pack_lender_dh = lender[0].load(Relaxed);
+        if pack_lender_dh == 0 || dh != pack_lender_dh {
+            continue;
+        }
         // Frame-0 rebuild safety: verify `*(dh + 0x158)` still matches the installed `CPedRenderData`.
-        let expected_rd = PACK_LENDER_RD.load(Relaxed);
+        let expected_rd = lender[1].load(Relaxed);
         let rd_ok = expected_rd == 0
             || (dh >= 0x1_0000
                 && unsafe { *((dh + DH_RENDER_DATA_RENDER) as *const usize) } == expected_rd);
-        if rd_ok {
-            let pack_lender_comp = PACK_LENDER_COMP.load(Relaxed) as u32;
-            if comp == pack_lender_comp {
-                PACK_LENDER_FLAG.store(flag as usize, Relaxed);
-            }
-            let pn = PACK_MAT_TARGET_COUNT.load(Ordering::Acquire).min(PACK_SLOTS);
-            let comp_u = comp as usize;
-            for slot in &PACK_MAT_TARGETS[..pn] {
-                if slot[0].load(Relaxed) == dh && slot[1].load(Relaxed) == comp_u {
-                    let borrow = slot[2].load(Relaxed) != 0;
-                    let (use_dh, use_comp) = if borrow && comp != pack_lender_comp {
-                        (pack_lender_dh, pack_lender_comp)
-                    } else {
-                        (dh, comp)
-                    };
-                    // Test switch `strip_tattoos`: the material block's three texture references
-                    // (`+0x30/+0x38/+0x40`, turned into the material cbuffer's texture indices by
-                    // `sub_144DA1360`) empty while this piece's material is set up, then put back.
-                    let strip = STRIP_TATTOOS.load(Relaxed);
-                    let mat_tex = if strip { mat_block_textures(use_dh, use_comp) } else { None };
-                    if let Some((at, _)) = mat_tex {
-                        unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], [0; 3]) };
-                    }
-                    let r = if borrow && comp != pack_lender_comp {
-                        if viper::debug::enabled() {
-                            MAT_HITS.fetch_add(1, Relaxed);
-                        }
-                        let raw_flag = PACK_LENDER_FLAG.load(Relaxed);
-                        let lflag = if raw_flag == usize::MAX { flag } else { raw_flag as u8 };
-                        unsafe { orig(pack_lender_dh, drw, pass, pack_lender_comp, lflag) }
-                    } else {
-                        unsafe { orig(dh, drw, pass, comp, flag) }
-                    };
-                    if let Some((at, saved)) = mat_tex {
-                        unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], saved) };
-                    }
-                    // Directly clear RAGE9's global `0x822F6C34` per-component mask texture
-                    // (`*(dh + 0x5C0) + comp * 0x80 + 0x08`) via `sub_144E2F670(NULL)` — the exact
-                    // null-clear `PedDraw` itself runs at `0x027A_61A4` — so tank-top/clothing
-                    // masks never punch cutouts into swapped custom avatars or body packs!
-                    if base != 0 {
-                        let clear_global_mask: BindGlobalTex =
-                            unsafe { core::mem::transmute(base + BIND_GLOBAL_822F6C34_RVA) };
-                        let _ = unsafe { clear_global_mask(0) };
-                        if STRIP_TATTOOS.load(Relaxed) {
-                            // Test switch: the piece's per-ped buffer (global 0x2737F80B, from
-                            // `dh + 0x880`) back to the game's empty default.
-                            let bind_buf: BindCompBuffer =
-                                unsafe { core::mem::transmute(base + BIND_COMP_BUFFER_RVA) };
-                            let empty = [0u64; 2];
-                            unsafe { bind_buf(empty.as_ptr()) };
-                        }
-                    }
-                    return r;
+        if !rd_ok {
+            break;
+        }
+        let pack_lender_comp = lender[2].load(Relaxed) as u32;
+        if comp == pack_lender_comp {
+            lender[3].store(flag as usize, Relaxed);
+        }
+        let pn = mat_bank.target_count.load(Ordering::Acquire).min(PACK_SLOTS);
+        let comp_u = comp as usize;
+        for slot in &mat_bank.targets[..pn] {
+            if slot[0].load(Relaxed) == dh && slot[1].load(Relaxed) == comp_u {
+                let borrow = slot[2].load(Relaxed) != 0;
+                let (use_dh, use_comp) = if borrow && comp != pack_lender_comp {
+                    (pack_lender_dh, pack_lender_comp)
+                } else {
+                    (dh, comp)
+                };
+                // Test switch `strip_tattoos`: the material block's three texture references
+                // (`+0x30/+0x38/+0x40`, turned into the material cbuffer's texture indices by
+                // `sub_144DA1360`) empty while this piece's material is set up, then put back.
+                let strip = STRIP_TATTOOS.load(Relaxed);
+                let mat_tex = if strip { mat_block_textures(use_dh, use_comp) } else { None };
+                if let Some((at, _)) = mat_tex {
+                    unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], [0; 3]) };
                 }
+                let r = if borrow && comp != pack_lender_comp {
+                    if viper::debug::enabled() {
+                        MAT_HITS.fetch_add(1, Relaxed);
+                    }
+                    let raw_flag = lender[3].load(Relaxed);
+                    let lflag = if raw_flag == usize::MAX { flag } else { raw_flag as u8 };
+                    unsafe { orig(pack_lender_dh, drw, pass, pack_lender_comp, lflag) }
+                } else {
+                    unsafe { orig(dh, drw, pass, comp, flag) }
+                };
+                if let Some((at, saved)) = mat_tex {
+                    unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], saved) };
+                }
+                // Directly clear RAGE9's global `0x822F6C34` per-component mask texture
+                // (`*(dh + 0x5C0) + comp * 0x80 + 0x08`) via `sub_144E2F670(NULL)` — the exact
+                // null-clear `PedDraw` itself runs at `0x027A_61A4` — so tank-top/clothing
+                // masks never punch cutouts into swapped custom avatars or body packs!
+                if base != 0 {
+                    let clear_global_mask: BindGlobalTex =
+                        unsafe { core::mem::transmute(base + BIND_GLOBAL_822F6C34_RVA) };
+                    let _ = unsafe { clear_global_mask(0) };
+                    if STRIP_TATTOOS.load(Relaxed) {
+                        // Test switch: the piece's per-ped buffer (global 0x2737F80B, from
+                        // `dh + 0x880`) back to the game's empty default.
+                        let bind_buf: BindCompBuffer =
+                            unsafe { core::mem::transmute(base + BIND_COMP_BUFFER_RVA) };
+                        let empty = [0u64; 2];
+                        unsafe { bind_buf(empty.as_ptr()) };
+                    }
+                }
+                return r;
             }
         }
+        break;
     }
     unsafe { orig(dh, drw, pass, comp, flag) }
 }
@@ -1297,9 +1386,14 @@ pub fn uninstall() {
     for b in &PACK_SG_BANKS {
         b.count.store(0, Ordering::Release);
     }
-    PACK_LENDER_DH.store(0, Ordering::Release);
-    PACK_LENDER_FLAG.store(usize::MAX, Relaxed);
-    PACK_MAT_TARGET_COUNT.store(0, Ordering::Release);
+    for b in &PACK_MAT_BANKS {
+        b.lender_count.store(0, Ordering::Release);
+        b.target_count.store(0, Ordering::Release);
+    }
+    for slot in &OWNER_ALT_MASKS {
+        slot[0].store(0, Relaxed);
+        slot[1].store(0, Relaxed);
+    }
     SETTER_NEXT.store(0, Ordering::Release);
     MAT_NEXT.store(0, Ordering::Release);
     GET_COMP_NEXT.store(0, Ordering::Release);
@@ -1319,8 +1413,13 @@ pub fn uninstall() {
             m[0].store(0, Relaxed);
         }
     }
-    for m in &PACK_MAT_TARGETS {
-        m[0].store(0, Relaxed);
+    for b in &PACK_MAT_BANKS {
+        for l in &b.lenders {
+            l[0].store(0, Relaxed);
+        }
+        for m in &b.targets {
+            m[0].store(0, Relaxed);
+        }
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
@@ -1487,21 +1586,55 @@ pub fn clear_pack_sg(sg: usize) {
     }
 }
 
-/// Replaces avatar-swap / body-pack `(drw_hd, expected_orig_sg_hd, target_sg_or_zero)` entries in
-/// `sub_1402A8970` atomically via the inactive double-buffer bank.
-pub fn set_pack_sg_map(entries: &[(usize, usize, usize)]) {
-    let next = (PACK_SG_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
-    let bank = &PACK_SG_BANKS[next];
-    let n = entries.len().min(PACK_SLOTS);
-    for (i, &(drw, orig_sg, target_sg)) in entries.iter().take(n).enumerate() {
-        bank.slots[i][0].store(drw, Relaxed);
-        bank.slots[i][1].store(orig_sg, Relaxed);
-        bank.slots[i][2].store(target_sg, Relaxed);
-        bank.slots[i][3].store(0, Relaxed);
-        bank.slots[i][4].store(0, Relaxed);
+/// Per-owner atomic update of `PACK_SG_BANKS`: keeps all entries belonging to other owners
+/// intact and replaces only `owner`'s entries via the inactive double-buffer bank.
+pub fn set_owner_pack_sg_drw_entry_map(
+    owner: usize,
+    entries: &[(usize, usize, usize, usize, usize)],
+) {
+    let cur = PACK_SG_ACTIVE.load(Ordering::Acquire) & 1;
+    let next = cur ^ 1;
+    let cur_bank = &PACK_SG_BANKS[cur];
+    let next_bank = &PACK_SG_BANKS[next];
+    let cur_n = cur_bank.count.load(Ordering::Acquire).min(PACK_SLOTS);
+    let mut out = 0usize;
+    for i in 0..cur_n {
+        if cur_bank.slots[i][5].load(Relaxed) != owner && out < PACK_SLOTS {
+            for k in 0..6 {
+                next_bank.slots[out][k].store(cur_bank.slots[i][k].load(Relaxed), Relaxed);
+            }
+            out += 1;
+        }
     }
-    bank.count.store(n, Ordering::Release);
+    for &(drw, orig_sg, target_sg, cloned_drw, exp_entry) in entries {
+        if out >= PACK_SLOTS {
+            break;
+        }
+        next_bank.slots[out][0].store(drw, Relaxed);
+        next_bank.slots[out][1].store(orig_sg, Relaxed);
+        next_bank.slots[out][2].store(target_sg, Relaxed);
+        next_bank.slots[out][3].store(cloned_drw, Relaxed);
+        next_bank.slots[out][4].store(exp_entry, Relaxed);
+        next_bank.slots[out][5].store(owner, Relaxed);
+        out += 1;
+    }
+    next_bank.count.store(out, Ordering::Release);
     PACK_SG_ACTIVE.store(next, Ordering::Release);
+}
+
+/// Removes all `PACK_SG_BANKS` entries belonging to `owner` without touching other active peds.
+pub fn clear_owner_pack_sg_map(owner: usize) {
+    set_owner_pack_sg_drw_entry_map(owner, &[]);
+}
+
+/// Replaces avatar-swap / body-pack `(drw_hd, expected_orig_sg_hd, target_sg_or_zero)` entries in
+/// `sub_1402A8970` atomically via the inactive double-buffer bank (owner 0 / legacy API).
+pub fn set_pack_sg_map(entries: &[(usize, usize, usize)]) {
+    let expanded: alloc::vec::Vec<(usize, usize, usize, usize, usize)> = entries
+        .iter()
+        .map(|&(drw, orig_sg, target_sg)| (drw, orig_sg, target_sg, 0, 0))
+        .collect();
+    set_owner_pack_sg_drw_entry_map(0, &expanded);
 }
 
 /// Like [`set_pack_sg_map`], additionally substituting `*out_drw = cloned_drw` when
@@ -1511,18 +1644,7 @@ pub fn set_pack_sg_map(entries: &[(usize, usize, usize)]) {
 pub fn set_pack_sg_drw_entry_map(entries: &[(usize, usize, usize, usize, usize)]) {
     DRW_CLONE_HITS.store(0, Relaxed);
     CLOTHING_CLONE_HITS.store(0, Relaxed);
-    let next = (PACK_SG_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
-    let bank = &PACK_SG_BANKS[next];
-    let n = entries.len().min(PACK_SLOTS);
-    for (i, &(drw, orig_sg, target_sg, cloned_drw, exp_entry)) in entries.iter().take(n).enumerate() {
-        bank.slots[i][0].store(drw, Relaxed);
-        bank.slots[i][1].store(orig_sg, Relaxed);
-        bank.slots[i][2].store(target_sg, Relaxed);
-        bank.slots[i][3].store(cloned_drw, Relaxed);
-        bank.slots[i][4].store(exp_entry, Relaxed);
-    }
-    bank.count.store(n, Ordering::Release);
-    PACK_SG_ACTIVE.store(next, Ordering::Release);
+    set_owner_pack_sg_drw_entry_map(0, entries);
 }
 
 /// Backwards-compatible wrapper over [`set_pack_sg_drw_entry_map`] with `exp_entry = 0`.
@@ -1530,22 +1652,81 @@ pub fn set_pack_sg_drw_entry_map(entries: &[(usize, usize, usize, usize, usize)]
 pub fn set_pack_sg_and_drw_map(entries: &[(usize, usize, usize, usize)]) {
     DRW_CLONE_HITS.store(0, Relaxed);
     CLOTHING_CLONE_HITS.store(0, Relaxed);
-    let next = (PACK_SG_ACTIVE.load(Ordering::Acquire) ^ 1) & 1;
-    let bank = &PACK_SG_BANKS[next];
-    let n = entries.len().min(PACK_SLOTS);
-    for (i, &(drw, orig_sg, target_sg, cloned_drw)) in entries.iter().take(n).enumerate() {
-        bank.slots[i][0].store(drw, Relaxed);
-        bank.slots[i][1].store(orig_sg, Relaxed);
-        bank.slots[i][2].store(target_sg, Relaxed);
-        bank.slots[i][3].store(cloned_drw, Relaxed);
-        bank.slots[i][4].store(0, Relaxed);
+    let expanded: alloc::vec::Vec<(usize, usize, usize, usize, usize)> = entries
+        .iter()
+        .map(|&(drw, orig_sg, target_sg, cloned_drw)| (drw, orig_sg, target_sg, cloned_drw, 0))
+        .collect();
+    set_owner_pack_sg_drw_entry_map(0, &expanded);
+}
+
+/// Per-owner atomic update of `PACK_MAT_BANKS`: keeps all lenders & targets belonging to other
+/// owners intact and updates/removes only `owner`'s lender + targets.
+pub fn set_owner_pack_mat_lender(
+    owner: usize,
+    lender_dh: usize,
+    expected_rd: usize,
+    lender_comp: usize,
+    targets: &[(usize, usize, bool)],
+) {
+    let cur = PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1;
+    let next = cur ^ 1;
+    let cur_bank = &PACK_MAT_BANKS[cur];
+    let next_bank = &PACK_MAT_BANKS[next];
+
+    let cur_ln = cur_bank.lender_count.load(Ordering::Acquire).min(MAX_PACK_OWNERS);
+    let mut out_l = 0usize;
+    for i in 0..cur_ln {
+        if cur_bank.lenders[i][4].load(Relaxed) != owner && out_l < MAX_PACK_OWNERS {
+            for k in 0..5 {
+                next_bank.lenders[out_l][k].store(cur_bank.lenders[i][k].load(Relaxed), Relaxed);
+            }
+            out_l += 1;
+        }
     }
-    bank.count.store(n, Ordering::Release);
-    PACK_SG_ACTIVE.store(next, Ordering::Release);
+    if lender_dh != 0 && !targets.is_empty() && out_l < MAX_PACK_OWNERS {
+        next_bank.lenders[out_l][0].store(lender_dh, Relaxed);
+        next_bank.lenders[out_l][1].store(expected_rd, Relaxed);
+        next_bank.lenders[out_l][2].store(lender_comp, Relaxed);
+        next_bank.lenders[out_l][3].store(usize::MAX, Relaxed);
+        next_bank.lenders[out_l][4].store(owner, Relaxed);
+        out_l += 1;
+    }
+
+    let cur_tn = cur_bank.target_count.load(Ordering::Acquire).min(PACK_SLOTS);
+    let mut out_t = 0usize;
+    for i in 0..cur_tn {
+        if cur_bank.targets[i][3].load(Relaxed) != owner && out_t < PACK_SLOTS {
+            for k in 0..4 {
+                next_bank.targets[out_t][k].store(cur_bank.targets[i][k].load(Relaxed), Relaxed);
+            }
+            out_t += 1;
+        }
+    }
+    if lender_dh != 0 && !targets.is_empty() {
+        for &(dh, comp, borrow) in targets {
+            if out_t >= PACK_SLOTS {
+                break;
+            }
+            next_bank.targets[out_t][0].store(dh, Relaxed);
+            next_bank.targets[out_t][1].store(comp, Relaxed);
+            next_bank.targets[out_t][2].store(borrow as usize, Relaxed);
+            next_bank.targets[out_t][3].store(owner, Relaxed);
+            out_t += 1;
+        }
+    }
+
+    next_bank.lender_count.store(out_l, Ordering::Release);
+    next_bank.target_count.store(out_t, Ordering::Release);
+    PACK_MAT_ACTIVE.store(next, Ordering::Release);
+}
+
+/// Removes the material lender and targets belonging to `owner` without touching other active peds.
+pub fn clear_owner_pack_mat_lender(owner: usize) {
+    set_owner_pack_mat_lender(owner, 0, 0, 0, &[]);
 }
 
 /// Configures avatar-swap / body-pack same-ped material lending & global `0x822F6C34` mask clearing
-/// in `sub_144E2F530`:
+/// in `sub_144E2F530` (owner 0 / legacy API):
 /// - `expected_rd` pins the hook to the live `CPedRenderData` (`*(dh + 0x158)`) for Frame-0 rebuild safety.
 /// - Each `(dh, comp, borrow)` target gets `sub_144E2F670(NULL)` after `sub_144E2F530`, and also
 ///   borrows `lender_comp`'s material state when `borrow == true`.
@@ -1555,24 +1736,7 @@ pub fn set_pack_mat_lender(
     lender_comp: usize,
     targets: &[(usize, usize, bool)],
 ) {
-    if lender_dh == 0 || targets.is_empty() {
-        PACK_LENDER_DH.store(0, Ordering::Release);
-        PACK_LENDER_RD.store(0, Relaxed);
-        PACK_MAT_TARGET_COUNT.store(0, Ordering::Release);
-        PACK_LENDER_FLAG.store(usize::MAX, Relaxed);
-        return;
-    }
-    let n = targets.len().min(PACK_SLOTS);
-    for (i, &(dh, comp, borrow)) in targets.iter().take(n).enumerate() {
-        PACK_MAT_TARGETS[i][0].store(dh, Relaxed);
-        PACK_MAT_TARGETS[i][1].store(comp, Relaxed);
-        PACK_MAT_TARGETS[i][2].store(borrow as usize, Relaxed);
-    }
-    PACK_LENDER_FLAG.store(usize::MAX, Relaxed);
-    PACK_LENDER_COMP.store(lender_comp, Relaxed);
-    PACK_LENDER_RD.store(expected_rd, Relaxed);
-    PACK_MAT_TARGET_COUNT.store(n, Ordering::Release);
-    PACK_LENDER_DH.store(lender_dh, Ordering::Release);
+    set_owner_pack_mat_lender(0, lender_dh, expected_rd, lender_comp, targets);
 }
 
 #[cfg(test)]
@@ -1615,6 +1779,7 @@ mod alt_list_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn e8_call_site_encode_decode_and_classify_handles_stock_and_chained_soft_tissue() {
@@ -1698,6 +1863,7 @@ mod tests {
 
     #[test]
     fn double_buffered_alt_list_preserves_existing_heads_when_new_head_rotates_in() {
+        let _g = GLOBAL_LOCK.lock().unwrap();
         set_alt_suppress((1u64 << 4) | (1u64 << 5) | (1u64 << 6), &[]);
         begin_alt_snapshot();
         assert!(note_alt_list(0x1D00_4094D0, 6));
@@ -1721,6 +1887,7 @@ mod tests {
 
     #[test]
     fn per_thread_alt_suppress_handoff_isolates_threads_and_clears_on_npc() {
+        let _g = GLOBAL_LOCK.lock().unwrap();
         clear_all_thread_alt_suppress();
         let tid_a = 0x1234;
         let tid_b = 0x5678;
@@ -1768,5 +1935,86 @@ mod tests {
             match_pack_comp_override_entry(lucia_entry + 0x1000, shared_shirt_drw, 0, &entries),
             None
         );
+    }
+
+    #[test]
+    fn dual_protagonist_owner_tables_isolate_jason_and_lucia_on_install_and_restore() {
+        let _g = GLOBAL_LOCK.lock().unwrap();
+        let jason_dh = 0x1000_AAAA;
+        let lucia_dh = 0x1000_BBBB;
+        let jason_rd = 0x2000_AAAA;
+        let lucia_rd = 0x2000_BBBB;
+
+        // Clean slate for both owners
+        clear_owner_pack_sg_map(jason_dh);
+        clear_owner_pack_sg_map(lucia_dh);
+        clear_owner_pack_mat_lender(jason_dh);
+        clear_owner_pack_mat_lender(lucia_dh);
+        set_owner_alt_suppress(jason_dh, 0, &[]);
+        set_owner_alt_suppress(lucia_dh, 0, &[]);
+
+        // Install Jason (NardoV14) and Lucia (femNardo) simultaneously
+        set_owner_pack_sg_drw_entry_map(
+            jason_dh,
+            &[(0x3000_1000, 0x4000_1000, 0, 0x5000_1000, 0)],
+        );
+        set_owner_pack_sg_drw_entry_map(
+            lucia_dh,
+            &[(0x3000_2000, 0x4000_2000, 0, 0x5000_2000, 0)],
+        );
+        set_owner_pack_mat_lender(jason_dh, jason_dh, jason_rd, 4, &[(jason_dh, 4, false), (jason_dh, 5, true)]);
+        set_owner_pack_mat_lender(lucia_dh, lucia_dh, lucia_rd, 6, &[(lucia_dh, 6, false)]);
+        set_owner_alt_suppress(jason_dh, (1u64 << 4) | (1u64 << 5), &[]);
+        set_owner_alt_suppress(lucia_dh, 1u64 << 6, &[]);
+
+        // Both owners are simultaneously active in PACK_SG_BANKS, PACK_MAT_BANKS, and ALT_HOST_MASK
+        let sg_bank = &PACK_SG_BANKS[PACK_SG_ACTIVE.load(Ordering::Acquire) & 1];
+        let sg_n = sg_bank.count.load(Ordering::Acquire);
+        let active_sg_drws: alloc::vec::Vec<usize> = (0..sg_n)
+            .map(|i| sg_bank.slots[i][0].load(Relaxed))
+            .collect();
+        assert!(active_sg_drws.contains(&0x3000_1000));
+        assert!(active_sg_drws.contains(&0x3000_2000));
+
+        let mat_bank = &PACK_MAT_BANKS[PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1];
+        let ln = mat_bank.lender_count.load(Ordering::Acquire);
+        let active_lenders: alloc::vec::Vec<usize> = (0..ln)
+            .map(|i| mat_bank.lenders[i][0].load(Relaxed))
+            .collect();
+        assert!(active_lenders.contains(&jason_dh));
+        assert!(active_lenders.contains(&lucia_dh));
+
+        let mask = ALT_HOST_MASK.load(Ordering::Acquire) as u64;
+        assert_eq!(mask & ((1u64 << 4) | (1u64 << 5) | (1u64 << 6)), (1u64 << 4) | (1u64 << 5) | (1u64 << 6));
+
+        // Restore ONLY Lucia (e.g. Lucia despawned or changed outfit): Jason MUST remain 100% intact!
+        clear_owner_pack_sg_map(lucia_dh);
+        clear_owner_pack_mat_lender(lucia_dh);
+        set_owner_alt_suppress(lucia_dh, 0, &[]);
+
+        let sg_bank2 = &PACK_SG_BANKS[PACK_SG_ACTIVE.load(Ordering::Acquire) & 1];
+        let sg_n2 = sg_bank2.count.load(Ordering::Acquire);
+        let active_sg_drws2: alloc::vec::Vec<usize> = (0..sg_n2)
+            .map(|i| sg_bank2.slots[i][0].load(Relaxed))
+            .collect();
+        assert!(active_sg_drws2.contains(&0x3000_1000));
+        assert!(!active_sg_drws2.contains(&0x3000_2000));
+
+        let mat_bank2 = &PACK_MAT_BANKS[PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1];
+        let ln2 = mat_bank2.lender_count.load(Ordering::Acquire);
+        let active_lenders2: alloc::vec::Vec<usize> = (0..ln2)
+            .map(|i| mat_bank2.lenders[i][0].load(Relaxed))
+            .collect();
+        assert!(active_lenders2.contains(&jason_dh));
+        assert!(!active_lenders2.contains(&lucia_dh));
+
+        let mask2 = ALT_HOST_MASK.load(Ordering::Acquire) as u64;
+        assert_eq!(mask2 & ((1u64 << 4) | (1u64 << 5)), (1u64 << 4) | (1u64 << 5));
+        assert_eq!(mask2 & (1u64 << 6), 0);
+
+        // Restore Jason -> cleanly empty
+        clear_owner_pack_sg_map(jason_dh);
+        clear_owner_pack_mat_lender(jason_dh);
+        set_owner_alt_suppress(jason_dh, 0, &[]);
     }
 }

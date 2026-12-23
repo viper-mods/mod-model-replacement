@@ -106,7 +106,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.92";
+pub const MOD_VERSION: &str = "0.4.3-beta.93";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -731,6 +731,199 @@ impl LaunchGate {
     }
 }
 
+/// Protagonist slot index for simultaneous dual-protagonist native `.glb`/`.vrm` swaps.
+/// Keeping Jason and Lucia in dedicated slots means switching protagonists never tears down
+/// or flickers either character's active `EnhancedAvatarSwap`!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProtagonistSlot {
+    Jason = 0,
+    Lucia = 1,
+    Other = 2,
+}
+
+impl ProtagonistSlot {
+    #[inline]
+    fn for_model(model: Model) -> Self {
+        if model.hash() == JASON.hash() {
+            Self::Jason
+        } else if model.hash() == LUCIA.hash() {
+            Self::Lucia
+        } else {
+            Self::Other
+        }
+    }
+
+    #[inline]
+    fn partner(self) -> Option<(Self, Model)> {
+        match self {
+            Self::Jason => Some((Self::Lucia, LUCIA)),
+            Self::Lucia => Some((Self::Jason, JASON)),
+            Self::Other => None,
+        }
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    fn label(self) -> &'static str {
+        match self {
+            Self::Jason => "Jason",
+            Self::Lucia => "Lucia",
+            Self::Other => "Player",
+        }
+    }
+}
+
+/// Resolved external `.glb`/`.vrm` assignment for one protagonist ped.
+#[derive(Clone, Debug, PartialEq)]
+struct ProtagonistGlbAssignment {
+    target: Target,
+    glb_path: String,
+    scale: f32,
+    z_offset: f32,
+    facing: avatar_swap::FacingMode,
+    match_joints: bool,
+}
+
+/// Resolves the best matching `ConfigRule::ExternalGlb` for `model`:
+/// 1. Exact `Target::Model(model)` (e.g. `jason -> NardoV14.vrm`, `lucia -> femNardo.vrm`)
+/// 2. Explicit `Target::Models(list)` containing `model`
+/// 3. Wildcard ped rule (`Target::AllPeds { .. }`) matching `model` (when `allow_wildcard` is true)
+fn resolve_glb_for_protagonist(
+    rules: &[ConfigRule],
+    model: Model,
+    allow_wildcard: bool,
+) -> Option<ProtagonistGlbAssignment> {
+    let make = |target: &Target, paths: &[String], opts: &GlbDefaults| {
+        Some(ProtagonistGlbAssignment {
+            target: target.clone(),
+            glb_path: paths.first()?.clone(),
+            scale: opts.scale,
+            z_offset: opts.z_offset,
+            facing: opts.facing,
+            match_joints: opts.match_joints,
+        })
+    };
+    for rule in rules {
+        if let ConfigRule::ExternalGlb { target: Target::Model(m), paths, opts } = rule {
+            if *m == model && !paths.is_empty() {
+                return make(&Target::Model(*m), paths, opts);
+            }
+        }
+    }
+    for rule in rules {
+        if let ConfigRule::ExternalGlb { target: Target::Models(ms), paths, opts } = rule {
+            if ms.contains(&model) && !paths.is_empty() {
+                return make(&Target::Models(ms.clone()), paths, opts);
+            }
+        }
+    }
+    if allow_wildcard {
+        for rule in rules {
+            if let ConfigRule::ExternalGlb { target, paths, opts } = rule {
+                if target.targets_peds()
+                    && !paths.is_empty()
+                    && target.matches_model(model, viper::EntityKind::Ped, None)
+                {
+                    return make(target, paths, opts);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Upserts a protagonist-specific external `.glb`/`.vrm` rule (for `JASON` or `LUCIA`) while
+/// preserving any existing external rule assigned to the other protagonist. Non-protagonist
+/// targets replace the rule list as before.
+fn upsert_protagonist_glb_rule(
+    rules: &mut Vec<ConfigRule>,
+    target: Target,
+    file: &str,
+    opts: GlbDefaults,
+) {
+    let new_rule = ConfigRule::ExternalGlb {
+        target: target.clone(),
+        paths: vec![String::from(file)],
+        opts,
+    };
+    let is_single_lead = matches!(target, Target::Model(m) if m == JASON || m == LUCIA);
+    if !is_single_lead {
+        *rules = vec![new_rule];
+        return;
+    }
+    let other_lead = if target == Target::Model(JASON) { LUCIA } else { JASON };
+    let mut kept: Vec<ConfigRule> = rules
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                ConfigRule::ExternalGlb { target: Target::Model(m), paths, .. }
+                    if *m == other_lead && !paths.is_empty()
+            )
+        })
+        .cloned()
+        .collect();
+    kept.push(new_rule);
+    *rules = kept;
+}
+
+/// Extracts saved per-protagonist `(jason_glb, lucia_glb)` paths from `config_rules`.
+fn protagonist_glb_pair(rules: &[ConfigRule]) -> (Option<String>, Option<String>) {
+    let mut jason = None;
+    let mut lucia = None;
+    for rule in rules {
+        if let ConfigRule::ExternalGlb { target: Target::Model(m), paths, .. } = rule {
+            if let Some(p) = paths.first() {
+                if *m == JASON && jason.is_none() {
+                    jason = Some(p.clone());
+                } else if *m == LUCIA && lucia.is_none() {
+                    lucia = Some(p.clone());
+                }
+            }
+        }
+    }
+    (jason, lucia)
+}
+
+/// Per-ped state for one active `EnhancedAvatarSwap` slot (Jason, Lucia, or non-lead player).
+struct AvatarSlot {
+    swap: Option<avatar_swap::EnhancedAvatarSwap>,
+    key: Option<(usize, String)>,
+    failed_ped: Option<usize>,
+    rebuild_gate: NativeRebuildGate,
+}
+
+impl AvatarSlot {
+    const fn empty() -> Self {
+        Self {
+            swap: None,
+            key: None,
+            failed_ped: None,
+            rebuild_gate: NativeRebuildGate::idle(),
+        }
+    }
+
+    fn restore(&mut self, g: &Game<'_>) {
+        if let Some(mut swap) = self.swap.take() {
+            swap.restore(g);
+        }
+        self.key = None;
+        self.failed_ped = None;
+    }
+}
+
+/// Max number of parsed `.glb`/`.vrm` atlases kept hot in memory (enough for both Jason + Lucia
+/// plus recent switches without re-reading disk or re-baking 2048x2048 PNGs).
+const MAX_CACHED_NATIVE_GLBS: usize = 4;
+
+/// Maximum world distance (meters) to look for the partner protagonist ped for dual-protagonist
+/// VRM swapping (avoids touching hidden/parked off-map story clones).
+const PARTNER_PROTAGONIST_MAX_DIST_SQ: f32 = 150.0 * 150.0;
+
 /// Returns `true` when `tick_native_mesh` should run on this frame.
 /// Once a custom `.glb`/`.vrm` swap is already active on the live protagonist, keep ticking it
 /// right through cutscenes (matching GTA V / FiveM and `body_packs`) so seamless/in-world
@@ -769,17 +962,18 @@ struct FrontendState {
     /// toml `no_ragdoll`: the player never ragdolls (kept applied to whichever ped is the player).
     no_ragdoll: bool,
     keep_timer: u32,
-    avatar_swap: Option<avatar_swap::EnhancedAvatarSwap>,
+    /// Per-protagonist isolated `EnhancedAvatarSwap` slots (`[Jason, Lucia, Other]`) so Jason and
+    /// Lucia can wear different `.vrm`/`.glb` avatars simultaneously with independent lifecycle,
+    /// rebuild gates, and per-ped `ped_tex` isolation.
+    avatar_slots: [AvatarSlot; 3],
     native_swap: Option<viper::native_mesh::NativePedMeshSwap>,
     native_swap_bufs: Vec<(usize, &'static str)>,
     native_shader_guard: shader_restore::ShaderSlotGuard,
     native_swap_key: Option<(usize, String)>,
     native_swap_failed_ped: Option<usize>,
-    /// Bounded frame + wall-clock settle gate before rebuilding the in-game swap after a cutscene
-    /// or outfit change took it off.
-    native_rebuild_gate: NativeRebuildGate,
-    /// Cached parsed `.glb`/`.vrm` + baked UV texture atlas kept across cutscene pauses/rebuilds.
-    cached_native_glb: Option<CachedNativeGlb>,
+    /// Cached parsed `.glb`/`.vrm` + baked UV texture atlases kept across cutscene pauses/rebuilds
+    /// (holds both Jason's and Lucia's VRMs hot in memory simultaneously).
+    cached_native_glbs: Vec<CachedNativeGlb>,
     /// "Hide original entity" for a mesh drawn by the overlay renderer (or while the in-game build
     /// is still pending): every body/clothing/hair piece of the player's ped is kept from drawing,
     /// on top of the entity alpha (which left clothing pieces drawn).
@@ -1866,9 +2060,17 @@ impl FrontendState {
         }
     }
 
+    fn has_any_active_native_swap(&self) -> bool {
+        self.avatar_slots.iter().any(|s| s.swap.is_some()) || self.native_swap.is_some()
+    }
+
+    fn restore_avatar_slot(&mut self, g: &Game<'_>, slot: ProtagonistSlot) {
+        self.avatar_slots[slot.index()].restore(g);
+    }
+
     fn restore_native_swap(&mut self, g: &Game<'_>) {
-        if let Some(mut swap) = self.avatar_swap.take() {
-            swap.restore(g);
+        for slot in &mut self.avatar_slots {
+            slot.restore(g);
         }
         if let Some(mut swap) = self.native_swap.take() {
             // Bypass viper::native_mesh's legacy ShaderTextureBackup::restore() and restore all
@@ -1931,30 +2133,298 @@ impl FrontendState {
         self.release_overlay_hide();
     }
 
+    /// Ensures `glb_path` (at `facing`) is parsed and atlas-baked in `self.cached_native_glbs`,
+    /// returning its index. Keeps up to [`MAX_CACHED_NATIVE_GLBS`] entries hot so Jason and Lucia
+    /// never evict each other's cached VRM atlases.
+    fn ensure_cached_native_glb(
+        &mut self,
+        g: &Game<'_>,
+        glb_path: &str,
+        facing: avatar_swap::FacingMode,
+        notify_errors: bool,
+    ) -> Option<usize> {
+        let full = replace::resolve_glb_path(glb_path);
+        if let Some(idx) = self
+            .cached_native_glbs
+            .iter()
+            .position(|c| c.full_path == full && c.facing == facing)
+        {
+            let c = &self.cached_native_glbs[idx];
+            viper::log!(
+                "model-replacement: fast-cache hit for '{}' ({}v/{}t, diffuse={}, normal={}, emissive={}) — skipped disk read, VRM parse & PNG atlas bake",
+                display_mesh_label(glb_path),
+                c.prebuilt.atlas_asset.positions.len(),
+                c.prebuilt.atlas_asset.indices.len() / 3,
+                c.prebuilt.baked_diffuse.is_some(),
+                c.prebuilt.baked_normal.is_some(),
+                c.prebuilt.baked_emissive.is_some(),
+            );
+            return Some(idx);
+        }
+        let Ok(bytes) = model_file::read(&full, "native_mesh") else {
+            return None;
+        };
+        let mut asset = match model_file::load_mesh_asset(&full, &bytes) {
+            Ok(a) => a,
+            Err(e) => {
+                if notify_errors {
+                    self.note_overlay(g, glb_path, glb_error_reason(e));
+                }
+                return None;
+            }
+        };
+        let blend_hints = model_file::extract_blend_hints(&full, &bytes);
+        let emissive_mats = emissive::extract_glb_emissive_materials(&bytes);
+        let is_vrm0 = model_file::detect_vrm0_forward(&bytes);
+        let mut morph_bank = morph_targets::parse_glb_morph_targets(&bytes);
+        if is_vrm0 && facing == avatar_swap::FacingMode::Auto {
+            model_file::rotate_asset_y_180(&mut asset);
+            if let Some(mb) = morph_bank.as_mut() {
+                mb.rotate_y_180();
+            }
+            viper::log!(
+                "model-replacement: detected VRM 0.x (-Z forward) on '{}' -> auto-rotated 180 deg to glTF +Z forward",
+                display_mesh_label(glb_path),
+            );
+        }
+        let virt_jaw = morph_targets::synthesize_jawbone_morph_if_missing(&asset, &mut morph_bank);
+        if virt_jaw > 0 {
+            viper::log!(
+                "model-replacement: synthesized virtual JawOpen morph from GLB jawbone ({virt_jaw} vert(s)) for '{}'",
+                display_mesh_label(glb_path),
+            );
+        }
+        let vrm_mapped = asset.vrm_humanoid_bones.iter().filter(|b| b.is_some()).count();
+        viper::log!(
+            "model-replacement: native_mesh parsed '{glb_path}' ({} bytes): verts={} tris={} joints={} vrm_bones={} materials={}",
+            bytes.len(),
+            asset.positions.len(),
+            asset.indices.len() / 3,
+            asset.joint_names.len(),
+            vrm_mapped,
+            asset.materials.len(),
+        );
+        if !asset.has_skin_weights() {
+            asset.auto_skin_humanoid();
+        }
+        // Baked colour texture next to the model: `<stem>.tex` = u32 width, u32 height, RGBA8.
+        let tex_path = match full.rfind('.') {
+            Some(i) => alloc::format!("{}.tex", &full[..i]),
+            None => alloc::format!("{full}.tex"),
+        };
+        let tex_wide: Vec<u16> = tex_path.encode_utf16().collect();
+        let tex_bytes = viper_rt::sys::read_file(
+            &viper_rt::sys::WidePath::join(&[&tex_wide], ""),
+            4096 * 4096 * 4 + 8,
+        );
+        let sidecar_baked = tex_bytes.as_ref().and_then(|b| {
+            if b.len() < 8 {
+                return None;
+            }
+            let w = u32::from_le_bytes(b[0..4].try_into().ok()?);
+            let h = u32::from_le_bytes(b[4..8].try_into().ok()?);
+            (b.len() == 8 + (w as usize) * (h as usize) * 4).then(|| (w, h, &b[8..]))
+        });
+        let prebuilt = avatar_swap::build_avatar_atlas(&asset, sidecar_baked, &blend_hints, &emissive_mats);
+        if self.cached_native_glbs.len() >= MAX_CACHED_NATIVE_GLBS {
+            self.cached_native_glbs.remove(0);
+        }
+        self.cached_native_glbs.push(CachedNativeGlb {
+            full_path: full,
+            facing,
+            is_vrm0,
+            morph_bank,
+            prebuilt,
+        });
+        Some(self.cached_native_glbs.len() - 1)
+    }
+
+    /// Finds the live partner protagonist ped (e.g. Lucia when playing as Jason, or Jason when
+    /// playing as Lucia) nearest to the player within [`PARTNER_PROTAGONIST_MAX_DIST_SQ`].
+    fn find_partner_protagonist_ped<'g>(
+        g: &'g Game<'g>,
+        me: &Ped<'g>,
+        partner_model: Model,
+    ) -> Option<Ped<'g>> {
+        let my_addr = me.entity().address();
+        let my_pos = me.entity().position().ok()?;
+        let mut best: Option<(f32, Ped<'g>)> = None;
+        for ped in g.peds() {
+            if ped.entity().address() == my_addr || !ped.is_alive() {
+                continue;
+            }
+            if ped.model().ok() != Some(partner_model) {
+                continue;
+            }
+            if crate::live_ptrs::ped_draw_handler(&ped) == 0 {
+                continue;
+            }
+            let Ok(p) = ped.entity().position() else { continue };
+            let dx = p.x - my_pos.x;
+            let dy = p.y - my_pos.y;
+            let dz = p.z - my_pos.z;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 > PARTNER_PROTAGONIST_MAX_DIST_SQ {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(bd, _)| d2 < *bd) {
+                best = Some((d2, ped));
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    /// Ticks or installs the isolated `EnhancedAvatarSwap` for the non-player partner protagonist
+    /// ped (e.g. Lucia wearing `femNardo.vrm` while the player plays as Jason wearing `NardoV14.vrm`).
+    fn tick_partner_protagonist_mesh(
+        &mut self,
+        g: &Game<'_>,
+        me: &Ped<'_>,
+        partner_slot: ProtagonistSlot,
+        partner_model: Model,
+    ) {
+        let idx = partner_slot.index();
+        let Some(assign) = resolve_glb_for_protagonist(&self.config_rules, partner_model, false) else {
+            if self.avatar_slots[idx].swap.is_some() {
+                self.avatar_slots[idx].restore(g);
+            }
+            return;
+        };
+
+        let Some(partner_ped) = Self::find_partner_protagonist_ped(g, me, partner_model) else {
+            if self.avatar_slots[idx].swap.is_some() {
+                viper::log!(
+                    "model-replacement: partner {} despawned or out of range; restoring isolated avatar slot",
+                    partner_slot.label(),
+                );
+                self.avatar_slots[idx].restore(g);
+            }
+            return;
+        };
+        let dh = crate::live_ptrs::ped_draw_handler(&partner_ped);
+        if dh == 0 {
+            if self.avatar_slots[idx].swap.is_some() {
+                self.avatar_slots[idx].restore(g);
+            }
+            return;
+        }
+
+        if let Some(ref mut swap) = self.avatar_slots[idx].swap {
+            if self.avatar_slots[idx]
+                .key
+                .as_ref()
+                .is_some_and(|(p, path)| *p == dh && *path == assign.glb_path)
+            {
+                if swap.hosts_still_worn(dh) {
+                    swap.tick_textures(g, &partner_ped);
+                    return;
+                }
+                viper::log!(
+                    "model-replacement: partner {}'s outfit changed under '{}'; rebuilding isolated avatar",
+                    partner_slot.label(),
+                    display_mesh_label(&assign.glb_path),
+                );
+                self.avatar_slots[idx]
+                    .rebuild_gate
+                    .arm_cutscene_or_outfit(viper_rt::sys::now_ms());
+            }
+            self.avatar_slots[idx].restore(g);
+        }
+
+        if g.cutscene_active() {
+            return;
+        }
+        if self.avatar_slots[idx].rebuild_gate.tick(viper_rt::sys::now_ms()) {
+            return;
+        }
+        if self.avatar_slots[idx].failed_ped == Some(dh) {
+            return;
+        }
+        if !viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        // Only install on a partner ped that actually has streamed components (skips hidden story
+        // dummies with 0 drawables).
+        if viper::native_mesh::ped_component_drawables(&partner_ped).is_empty() {
+            return;
+        }
+
+        let facing = self.glb_opts.facing;
+        let match_joints = self.glb_opts.match_joints;
+        let Some(cache_idx) = self.ensure_cached_native_glb(g, &assign.glb_path, facing, false) else {
+            self.avatar_slots[idx].failed_ped = Some(dh);
+            return;
+        };
+
+        self.native_tex_seq = self.native_tex_seq.wrapping_add(1);
+        let tex_name = format!(
+            "viper_nm_{:x}_{}",
+            viper_rt::sys::now_ms() & 0xFFFF_FFFF,
+            self.native_tex_seq
+        );
+        let cached = &self.cached_native_glbs[cache_idx];
+        match avatar_swap::EnhancedAvatarSwap::install_prebuilt(
+            g,
+            &partner_ped,
+            &cached.prebuilt,
+            &tex_name,
+            facing,
+            cached.is_vrm0,
+            match_joints,
+            None,
+            cached.morph_bank.as_ref(),
+        ) {
+            Ok(swap) => {
+                let _ = partner_ped.reset_alpha();
+                let note = &swap.install_note;
+                let fs = swap.flush_summary;
+                viper::log!(
+                    "model-replacement: partner {} -> '{}' built into isolated ped mesh{} [ped_model={:#x} dh={:#x} hosts={:?} gpu_flush={} bufs={}]",
+                    partner_slot.label(),
+                    assign.glb_path,
+                    if note.is_empty() { String::new() } else { alloc::format!(" ({note})") },
+                    partner_model.hash(),
+                    dh,
+                    swap.hosts,
+                    fs.primary_path.label(),
+                    fs.total,
+                );
+                self.avatar_slots[idx].swap = Some(swap);
+                self.avatar_slots[idx].key = Some((dh, assign.glb_path));
+                self.avatar_slots[idx].failed_ped = None;
+            }
+            Err(why) => {
+                viper::log!(
+                    "model-replacement: partner {} swap '{}' deferred/refused ({why})",
+                    partner_slot.label(),
+                    display_mesh_label(&assign.glb_path),
+                );
+                self.avatar_slots[idx].failed_ped = Some(dh);
+            }
+        }
+    }
+
     fn tick_native_mesh(&mut self, g: &Game<'_>) -> bool {
         self.drop_stale_glb_config(g);
         if !self.prefer_native_mesh || !self.replacer.is_enabled() {
-            if self.avatar_swap.is_some() || self.native_swap.is_some() {
+            if self.has_any_active_native_swap() {
                 self.restore_native_swap(g);
             }
             self.undress_room(g);
             return false;
         }
 
-        let (target, glb_path, scale, z_offset) = match self.config_rules.first() {
-            Some(ConfigRule::ExternalGlb { target, paths, opts })
-                if target.targets_peds() && !paths.is_empty() =>
-            {
-                (target.clone(), paths[0].clone(), opts.scale, opts.z_offset)
+        let has_any_ped_glb = self
+            .config_rules
+            .iter()
+            .any(|r| matches!(r, ConfigRule::ExternalGlb { target, paths, .. } if target.targets_peds() && !paths.is_empty()));
+        if !has_any_ped_glb {
+            if self.has_any_active_native_swap() {
+                self.restore_native_swap(g);
             }
-            _ => {
-                if self.avatar_swap.is_some() || self.native_swap.is_some() {
-                    self.restore_native_swap(g);
-                }
-                self.undress_room(g);
-                return false;
-            }
-        };
+            self.undress_room(g);
+            return false;
+        }
 
         let Ok(me) = g.player() else {
             return false;
@@ -1962,20 +2432,58 @@ impl FrontendState {
         let Ok(cur_model) = me.model() else {
             return false;
         };
-        if !target.matches_model(cur_model, viper::EntityKind::Ped, None) {
-            if self.avatar_swap.is_some() || self.native_swap.is_some() {
-                self.restore_native_swap(g);
+        let player_slot = ProtagonistSlot::for_model(cur_model);
+        let pidx = player_slot.index();
+
+        // Tick the partner protagonist ped simultaneously when present (e.g. Lucia wearing femNardo
+        // while the player plays as Jason wearing NardoV14, or vice versa!).
+        if let Some((partner_slot, partner_model)) = player_slot.partner() {
+            // Clear the non-lead `Other` slot if we are now a lead protagonist.
+            if self.avatar_slots[ProtagonistSlot::Other.index()].swap.is_some() {
+                self.restore_avatar_slot(g, ProtagonistSlot::Other);
             }
-            return false;
+            self.tick_partner_protagonist_mesh(g, &me, partner_slot, partner_model);
+        } else {
+            // Non-lead player: release Jason/Lucia slots if unused.
+            if self.avatar_slots[ProtagonistSlot::Jason.index()].swap.is_some() {
+                self.restore_avatar_slot(g, ProtagonistSlot::Jason);
+            }
+            if self.avatar_slots[ProtagonistSlot::Lucia.index()].swap.is_some() {
+                self.restore_avatar_slot(g, ProtagonistSlot::Lucia);
+            }
         }
+
+        let Some(assign) = resolve_glb_for_protagonist(&self.config_rules, cur_model, true) else {
+            if self.avatar_slots[pidx].swap.is_some() {
+                self.avatar_slots[pidx].restore(g);
+            }
+            if self.native_swap.is_some() {
+                if let Some(mut swap) = self.native_swap.take() {
+                    swap.forget_textures();
+                    self.native_shader_guard.restore();
+                    swap.restore(g);
+                }
+                self.native_swap_key = None;
+            }
+            return self.avatar_slots.iter().any(|s| s.swap.is_some());
+        };
+        let target = assign.target;
+        let glb_path = assign.glb_path;
+        let scale = assign.scale;
+        let z_offset = assign.z_offset;
+
         let dh = crate::live_ptrs::ped_draw_handler(&me);
         if dh == 0 {
             return false;
         }
         let ped_ptr = dh;
 
-        if let Some(ref mut swap) = self.avatar_swap {
-            if self.native_swap_key.as_ref().is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path) {
+        if let Some(ref mut swap) = self.avatar_slots[pidx].swap {
+            if self.avatar_slots[pidx]
+                .key
+                .as_ref()
+                .is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path)
+            {
                 if swap.hosts_still_worn(dh) {
                     swap.tick_textures(g, &me);
                     return true;
@@ -1987,9 +2495,11 @@ impl FrontendState {
                     "model-replacement: the character's outfit changed under '{}'; building the custom model again",
                     display_mesh_label(&glb_path),
                 );
-                self.native_rebuild_gate.arm_cutscene_or_outfit(viper_rt::sys::now_ms());
+                self.avatar_slots[pidx]
+                    .rebuild_gate
+                    .arm_cutscene_or_outfit(viper_rt::sys::now_ms());
             }
-            self.restore_native_swap(g);
+            self.avatar_slots[pidx].restore(g);
         }
         if let Some(ref mut swap) = self.native_swap {
             if self.native_swap_key.as_ref().is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path) {
@@ -2006,104 +2516,23 @@ impl FrontendState {
             return false;
         }
 
-        if self.native_rebuild_gate.tick(viper_rt::sys::now_ms()) {
+        if self.avatar_slots[pidx].rebuild_gate.tick(viper_rt::sys::now_ms()) {
             return false;
         }
 
-        if self.native_swap_failed_ped == Some(ped_ptr) {
+        if self.avatar_slots[pidx].failed_ped == Some(ped_ptr) || self.native_swap_failed_ped == Some(ped_ptr) {
             return false;
         }
 
-        let full = replace::resolve_glb_path(&glb_path);
         let facing = self.glb_opts.facing;
         let match_joints = self.glb_opts.match_joints;
         let use_multi = viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed);
 
-        let cache_hit = self
-            .cached_native_glb
-            .as_ref()
-            .is_some_and(|c| c.full_path == full && c.facing == facing);
-        if !cache_hit {
-            let Ok(bytes) = model_file::read(&full, "native_mesh") else {
-                self.native_swap_failed_ped = Some(ped_ptr);
-                return false;
-            };
-            let mut asset = match model_file::load_mesh_asset(&full, &bytes) {
-                Ok(a) => a,
-                Err(e) => {
-                    self.note_overlay(g, &glb_path, glb_error_reason(e));
-                    self.native_swap_failed_ped = Some(ped_ptr);
-                    return false;
-                }
-            };
-            let blend_hints = model_file::extract_blend_hints(&full, &bytes);
-            let emissive_mats = emissive::extract_glb_emissive_materials(&bytes);
-            let is_vrm0 = model_file::detect_vrm0_forward(&bytes);
-            let mut morph_bank = morph_targets::parse_glb_morph_targets(&bytes);
-            if is_vrm0 && facing == avatar_swap::FacingMode::Auto {
-                model_file::rotate_asset_y_180(&mut asset);
-                if let Some(mb) = morph_bank.as_mut() {
-                    mb.rotate_y_180();
-                }
-                viper::log!(
-                    "model-replacement: detected VRM 0.x (-Z forward) on '{}' -> auto-rotated 180 deg to glTF +Z forward",
-                    display_mesh_label(&glb_path),
-                );
-            }
-            let virt_jaw = morph_targets::synthesize_jawbone_morph_if_missing(&asset, &mut morph_bank);
-            if virt_jaw > 0 {
-                viper::log!(
-                    "model-replacement: synthesized virtual JawOpen morph from GLB jawbone ({virt_jaw} vert(s)) for '{}'",
-                    display_mesh_label(&glb_path),
-                );
-            }
-            let vrm_mapped = asset.vrm_humanoid_bones.iter().filter(|b| b.is_some()).count();
-            viper::log!(
-                "model-replacement: native_mesh parsed '{glb_path}' ({} bytes): verts={} tris={} joints={} vrm_bones={} materials={}",
-                bytes.len(),
-                asset.positions.len(),
-                asset.indices.len() / 3,
-                asset.joint_names.len(),
-                vrm_mapped,
-                asset.materials.len(),
-            );
-            if !asset.has_skin_weights() {
-                asset.auto_skin_humanoid();
-            }
-            // Baked colour texture next to the model: `<stem>.tex` = u32 width, u32 height, RGBA8.
-            let tex_path = match full.rfind('.') {
-                Some(i) => alloc::format!("{}.tex", &full[..i]),
-                None => alloc::format!("{full}.tex"),
-            };
-            let tex_wide: Vec<u16> = tex_path.encode_utf16().collect();
-            let tex_bytes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tex_wide], ""), 4096 * 4096 * 4 + 8);
-            let sidecar_baked = tex_bytes.as_ref().and_then(|b| {
-                if b.len() < 8 {
-                    return None;
-                }
-                let w = u32::from_le_bytes(b[0..4].try_into().ok()?);
-                let h = u32::from_le_bytes(b[4..8].try_into().ok()?);
-                (b.len() == 8 + (w as usize) * (h as usize) * 4).then(|| (w, h, &b[8..]))
-            });
-            let prebuilt = avatar_swap::build_avatar_atlas(&asset, sidecar_baked, &blend_hints, &emissive_mats);
-            self.cached_native_glb = Some(CachedNativeGlb {
-                full_path: full.clone(),
-                facing,
-                is_vrm0,
-                morph_bank,
-                prebuilt,
-            });
-        } else if let Some(ref c) = self.cached_native_glb {
-            viper::log!(
-                "model-replacement: fast-cache hit for '{}' ({}v/{}t, diffuse={}, normal={}, emissive={}) — skipped disk read, VRM parse & PNG atlas bake",
-                display_mesh_label(&glb_path),
-                c.prebuilt.atlas_asset.positions.len(),
-                c.prebuilt.atlas_asset.indices.len() / 3,
-                c.prebuilt.baked_diffuse.is_some(),
-                c.prebuilt.baked_normal.is_some(),
-                c.prebuilt.baked_emissive.is_some(),
-            );
-        }
+        let Some(cache_idx) = self.ensure_cached_native_glb(g, &glb_path, facing, true) else {
+            self.avatar_slots[pidx].failed_ped = Some(ped_ptr);
+            self.native_swap_failed_ped = Some(ped_ptr);
+            return false;
+        };
 
         self.native_tex_seq = self.native_tex_seq.wrapping_add(1);
         // Unique per load: a dictionary name that is still loaded (e.g. from a previous hot-reload
@@ -2126,7 +2555,7 @@ impl FrontendState {
             None
         };
         if use_multi {
-            let cached = self.cached_native_glb.as_ref().unwrap();
+            let cached = &self.cached_native_glbs[cache_idx];
             match avatar_swap::EnhancedAvatarSwap::install_prebuilt(
                 g,
                 &me,
@@ -2162,8 +2591,9 @@ impl FrontendState {
                     );
                     self.render_status = RenderStatus::InGame;
                     self.room_dress_tries = 0;
-                    self.avatar_swap = Some(swap);
-                    self.native_swap_key = Some((ped_ptr, glb_path));
+                    self.avatar_slots[pidx].swap = Some(swap);
+                    self.avatar_slots[pidx].key = Some((ped_ptr, glb_path));
+                    self.avatar_slots[pidx].failed_ped = None;
                     return true;
                 }
                 Err(why) if why.starts_with(avatar_swap::ROOM_TOO_SMALL) && self.room_dress_tries < ROOM_DRESS_TRIES => {
@@ -2174,18 +2604,21 @@ impl FrontendState {
                         self.dress_for_room(g, &me, cur_model, dh);
                     }
                     viper::log!("model-replacement: {why}; dressing the character for room and trying again (try {})", self.room_dress_tries);
-                    self.native_rebuild_gate.arm_frames(ROOM_DRESS_WAIT_FRAMES, viper_rt::sys::now_ms());
+                    self.avatar_slots[pidx]
+                        .rebuild_gate
+                        .arm_frames(ROOM_DRESS_WAIT_FRAMES, viper_rt::sys::now_ms());
                     return false;
                 }
                 Err(why) => {
                     self.activate_deferred_fallback(g, &target, &glb_path);
                     self.note_overlay(g, &glb_path, &why);
+                    self.avatar_slots[pidx].failed_ped = Some(ped_ptr);
                     self.native_swap_failed_ped = Some(ped_ptr);
                     return false;
                 }
             }
         }
-        let cached = self.cached_native_glb.as_ref().unwrap();
+        let cached = &self.cached_native_glbs[cache_idx];
         let baked = cached.prebuilt.baked_diffuse.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
         let installed = viper::native_mesh::NativePedMeshSwap::install(
             g,
@@ -2392,18 +2825,23 @@ impl FrontendState {
             .iter()
             .any(|r| matches!(r.replacement, Replacement::InGame { .. }) && target_hits(&r.target));
         let dh_now = crate::live_ptrs::ped_draw_handler(me);
-        let build_failed = dh_now != 0 && self.native_swap_failed_ped == Some(dh_now);
+        let pidx = ProtagonistSlot::for_model(model).index();
+        let build_failed = dh_now != 0
+            && (self.avatar_slots[pidx].failed_ped == Some(dh_now)
+                || self.native_swap_failed_ped == Some(dh_now));
         if !should_overlay_hide_for_native(
             self.prefer_native_mesh,
             build_failed,
-            self.native_rebuild_gate.is_waiting(),
+            self.avatar_slots[pidx].rebuild_gate.is_waiting(),
             g.cutscene_active(),
         ) {
             return false;
         }
         if want.is_none() && !in_game_rule && !build_failed {
-            if let Some(ConfigRule::ExternalGlb { target, paths, opts }) = self.config_rules.first() {
-                if !paths.is_empty() && target.targets_peds() && target_hits(target) {
+            if let Some(assign) = resolve_glb_for_protagonist(&self.config_rules, model, true) {
+                if let Some(ConfigRule::ExternalGlb { opts, .. }) = self.config_rules.iter().find(|r| {
+                    matches!(r, ConfigRule::ExternalGlb { target, .. } if *target == assign.target)
+                }) {
                     want = Some((opts.hide_original, opts.skip_in_vehicle));
                 }
             }
@@ -2679,14 +3117,13 @@ pub fn register(m: &mut Mod) {
         play_jason: false,
         no_ragdoll: false,
         keep_timer: 0,
-        avatar_swap: None,
+        avatar_slots: [AvatarSlot::empty(), AvatarSlot::empty(), AvatarSlot::empty()],
         native_swap: None,
         native_swap_bufs: Vec::new(),
         native_shader_guard: shader_restore::ShaderSlotGuard::default(),
         native_swap_key: None,
         native_swap_failed_ped: None,
-        native_rebuild_gate: NativeRebuildGate::idle(),
-        cached_native_glb: None,
+        cached_native_glbs: Vec::new(),
         overlay_hide: hide_original::HideOriginal::new(true),
         overlay_hide_dh: 0,
         room_dress: None,
@@ -2760,10 +3197,31 @@ pub fn register(m: &mut Mod) {
                 let _ = g.notify(&TR.t("notify.legacy_preset_removed"));
             }
             let saved = if s.remember { read_saved_swap(g) } else { None };
+            let saved_dual_glb = if s.remember { read_saved_dual_glb(g) } else { None };
             if !s.remember {
                 viper::log!("model-replacement: Remember rules between sessions is off: saved rule not loaded");
             }
-            if let Some(saved) = saved {
+            if let Some((jg, lg, enabled)) = saved_dual_glb {
+                let mut rules_vec = Vec::new();
+                if let Some(p) = jg {
+                    rules_vec.push(ConfigRule::ExternalGlb {
+                        target: Target::Model(JASON),
+                        paths: vec![p],
+                        opts: s.glb_opts.clone(),
+                    });
+                }
+                if let Some(p) = lg {
+                    rules_vec.push(ConfigRule::ExternalGlb {
+                        target: Target::Model(LUCIA),
+                        paths: vec![p],
+                        opts: s.glb_opts.clone(),
+                    });
+                }
+                if !rules_vec.is_empty() {
+                    s.config_rules = rules_vec;
+                    s.auto_enable = enabled;
+                }
+            } else if let Some(saved) = saved {
                 s.config_rules = vec![s.saved_config_rule(&saved)];
                 s.auto_enable = saved.enabled;
                 s.saved = Some(saved);
@@ -2895,7 +3353,7 @@ pub fn register(m: &mut Mod) {
                 has_components,
             );
             crate::live_ptrs::phase(10, viper_rt::sys::now_us().saturating_sub(gate_t0));
-            let has_active_swap = s.avatar_swap.is_some() || s.native_swap.is_some();
+            let has_active_swap = s.has_any_active_native_swap();
             let native_active = if should_tick_native_mesh(world_settled, has_live_ped, has_active_swap) {
                 ph!(11, s.tick_native_mesh(g))
             } else {
@@ -2903,10 +3361,9 @@ pub fn register(m: &mut Mod) {
             };
             let ped_glb_waiting_native = s.prefer_native_mesh
                 && !world_settled
-                && matches!(
-                    s.config_rules.first(),
-                    Some(ConfigRule::ExternalGlb { target, .. }) if target.targets_peds()
-                );
+                && s.config_rules.iter().any(|r| {
+                    matches!(r, ConfigRule::ExternalGlb { target, paths, .. } if target.targets_peds() && !paths.is_empty())
+                });
             if !native_active && !ped_glb_waiting_native {
                 if s.using_fallback_renderer {
                     if world_settled && !g.cutscene_active() {
@@ -2953,7 +3410,7 @@ pub fn register(m: &mut Mod) {
         s.debug_cam_mode = 0;
         s.tick_debug_camera(g);
         s.restore_native_swap(g);
-        s.cached_native_glb = None;
+        s.cached_native_glbs.clear();
         s.release_overlay_hide();
         if s.strip_hide.is_active() {
             let d = s.strip_dh;
@@ -3950,6 +4407,9 @@ fn dress_ped(g: &Game<'_>, ped: &Ped<'_>, clothing: &ForcedClothing) {
     }
 }
 
+const STORE_GLB_JASON_KEY: &str = "swap.glb.jason";
+const STORE_GLB_LUCIA_KEY: &str = "swap.glb.lucia";
+
 const SAVED_KEYS: &[&str] = &[
     "swap.saved",
     "swap.source",
@@ -3958,7 +4418,31 @@ const SAVED_KEYS: &[&str] = &[
     "swap.to",
     "swap.clothing_kind",
     "swap.clothing_val",
+    STORE_GLB_JASON_KEY,
+    STORE_GLB_LUCIA_KEY,
 ];
+
+/// Reads saved per-protagonist `.glb`/`.vrm` assignments (`swap.glb.jason` / `swap.glb.lucia`)
+/// when `swap.saved == true`.
+fn read_saved_dual_glb(g: &Game<'_>) -> Option<(Option<String>, Option<String>, bool)> {
+    let store = g.store();
+    if store.get_bool("swap.saved") != Some(true) {
+        return None;
+    }
+    let clean = |k: &str| {
+        store
+            .get(k)
+            .map(|v| String::from(v.trim()))
+            .filter(|v| !v.is_empty())
+    };
+    let jason = clean(STORE_GLB_JASON_KEY);
+    let lucia = clean(STORE_GLB_LUCIA_KEY);
+    if jason.is_none() && lucia.is_none() {
+        return None;
+    }
+    let enabled = store.get_bool("swap.enabled").unwrap_or(true);
+    Some((jason, lucia, enabled))
+}
 
 /// This mod's saved swap, or (when it has none) the one the Character Swap mod saved.
 fn read_saved_swap(g: &Game<'_>) -> Option<SavedSwap> {
@@ -4167,8 +4651,23 @@ fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()>
         store.remove(protagonist_swap::STORE_SWAP_KEY);
         store.remove(protagonist_swap::STORE_VOICE_KEY);
     }
+    let (saved_jason_glb, saved_lucia_glb) = protagonist_glb_pair(&s.config_rules);
+    let has_dual_glb = saved_jason_glb.is_some() || saved_lucia_glb.is_some();
+    if let Some(ref p) = saved_jason_glb {
+        store.set(STORE_GLB_JASON_KEY, p.as_str())?;
+    } else {
+        store.remove(STORE_GLB_JASON_KEY);
+    }
+    if let Some(ref p) = saved_lucia_glb {
+        store.set(STORE_GLB_LUCIA_KEY, p.as_str())?;
+    } else {
+        store.remove(STORE_GLB_LUCIA_KEY);
+    }
     let Some(rule) = s.replacer.rules().first() else {
-        if s.protagonist.desired().is_some() || has_bp {
+        if s.protagonist.desired().is_some() || has_bp || has_dual_glb {
+            if has_dual_glb {
+                store.set("swap.enabled", s.replacer.is_enabled())?;
+            }
             store.set(saved::SOURCE_KEY, source)?;
             store.set("swap.saved", true)?;
             return store.save();
@@ -7240,7 +7739,13 @@ impl ReplaceMenu {
         if s.target_touches_player(&target) && s.protagonist.is_enabled() {
             let _ = s.protagonist.revert(g);
         }
-        s.restore_native_swap(g);
+        // For single-protagonist targets (Jason or Lucia), restore ONLY that protagonist's slot
+        // so the other protagonist keeps their active VRM swap untouched!
+        match target {
+            Target::Model(m) if m == JASON => s.restore_avatar_slot(g, ProtagonistSlot::Jason),
+            Target::Model(m) if m == LUCIA => s.restore_avatar_slot(g, ProtagonistSlot::Lucia),
+            _ => s.restore_native_swap(g),
+        }
         let for_vehicle = matches!(target, Target::AllVehicles { .. });
         let defer_fallback = s.prefer_native_mesh && !for_vehicle;
         let slot_res = s.register_external_mesh(file, defer_fallback);
@@ -7269,11 +7774,7 @@ impl ReplaceMenu {
         };
         s.primary_glb_label = String::from(file);
         let glb_opts = s.glb_opts.clone();
-        s.config_rules = vec![ConfigRule::ExternalGlb {
-            target: target.clone(),
-            paths: vec![String::from(file)],
-            opts: glb_opts,
-        }];
+        upsert_protagonist_glb_rule(&mut s.config_rules, target.clone(), file, glb_opts);
         s.replacer.set_rules(g, rule_opt.into_iter().collect());
         s.replacer.set_enabled(g, true);
         drop(s);
@@ -8801,5 +9302,64 @@ mod tests {
         assert!(!should_tick_native_mesh(false, true, false));
         // Settled gameplay -> tick normally to install/maintain swap.
         assert!(should_tick_native_mesh(true, true, false));
+    }
+
+    #[test]
+    fn dual_protagonist_glb_resolution_and_upsert_assign_jason_and_lucia_simultaneously() {
+        let opts = GlbDefaults::default();
+        let mut rules = Vec::new();
+
+        // 1. Assign Jason -> NardoV14.vrm
+        upsert_protagonist_glb_rule(&mut rules, Target::Model(JASON), "NardoV14.vrm", opts.clone());
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            resolve_glb_for_protagonist(&rules, JASON, true).map(|a| a.glb_path),
+            Some(String::from("NardoV14.vrm"))
+        );
+        assert_eq!(resolve_glb_for_protagonist(&rules, LUCIA, false), None);
+
+        // 2. Assign Lucia -> femNardo.vrm WITHOUT losing Jason's NardoV14.vrm!
+        upsert_protagonist_glb_rule(&mut rules, Target::Model(LUCIA), "femNardo.vrm", opts.clone());
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            resolve_glb_for_protagonist(&rules, JASON, true).map(|a| a.glb_path),
+            Some(String::from("NardoV14.vrm"))
+        );
+        assert_eq!(
+            resolve_glb_for_protagonist(&rules, LUCIA, false).map(|a| a.glb_path),
+            Some(String::from("femNardo.vrm"))
+        );
+        assert_eq!(
+            protagonist_glb_pair(&rules),
+            (Some(String::from("NardoV14.vrm")), Some(String::from("femNardo.vrm")))
+        );
+
+        // 3. Updating Jason's VRM preserves Lucia's femNardo.vrm
+        upsert_protagonist_glb_rule(&mut rules, Target::Model(JASON), "NardoV15.vrm", opts.clone());
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            protagonist_glb_pair(&rules),
+            (Some(String::from("NardoV15.vrm")), Some(String::from("femNardo.vrm")))
+        );
+
+        // 4. ProtagonistSlot mapping & partner symmetry
+        assert_eq!(ProtagonistSlot::for_model(JASON), ProtagonistSlot::Jason);
+        assert_eq!(ProtagonistSlot::for_model(LUCIA), ProtagonistSlot::Lucia);
+        assert_eq!(ProtagonistSlot::for_model(MANDY), ProtagonistSlot::Other);
+        assert_eq!(ProtagonistSlot::Jason.partner(), Some((ProtagonistSlot::Lucia, LUCIA)));
+        assert_eq!(ProtagonistSlot::Lucia.partner(), Some((ProtagonistSlot::Jason, JASON)));
+        assert_eq!(ProtagonistSlot::Other.partner(), None);
+
+        // 5. Wildcard ped rule applies to active player when allowed, but NOT to partner ped
+        let wild = vec![ConfigRule::ExternalGlb {
+            target: Target::AllPeds { exclude: vec![] },
+            paths: vec![String::from("shared.vrm")],
+            opts,
+        }];
+        assert_eq!(
+            resolve_glb_for_protagonist(&wild, JASON, true).map(|a| a.glb_path),
+            Some(String::from("shared.vrm"))
+        );
+        assert_eq!(resolve_glb_for_protagonist(&wild, LUCIA, false), None);
     }
 }

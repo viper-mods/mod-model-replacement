@@ -1997,7 +1997,9 @@ function saveSettings(auto, overrideEnabled, bumpSeq) {
 }
 
 $("addRuleBtn").addEventListener("click", () => {
-  const nextTarget = rules.some((r) => r.target === "jason") ? "vehicles" : "jason";
+  const hasJason = rules.some((r) => r.target === "jason");
+  const hasLucia = rules.some((r) => r.target === "lucia");
+  const nextTarget = !hasJason ? "jason" : !hasLucia ? "lucia" : "vehicles";
   const nextGlb = nextTarget === "vehicles" ? "bombardiro_crocodilo.glb" : "ballerina_cappuccina.glb";
   rules.push({ target: nextTarget, mode: "glb", items: [nextGlb], outfit: "" });
   renderRules();

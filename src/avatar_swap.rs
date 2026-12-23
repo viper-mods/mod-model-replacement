@@ -4635,13 +4635,13 @@ impl EnhancedAvatarSwap {
         // drawable lookup protect our custom avatar with ZERO `CPedRenderData` SG or shared NPC
         // drawable mutation!
         if used_ped_tex_hooks {
-            crate::ped_tex::set_pack_sg_drw_entry_map(&pack_sg_overrides);
+            crate::ped_tex::set_owner_pack_sg_drw_entry_map(dh, &pack_sg_overrides);
             let lcomp = lender.map(|l| l.comp_idx).unwrap_or_else(|| hosts_used.first().copied().unwrap_or(0));
-            crate::ped_tex::set_pack_mat_lender(dh, rd_ptr, lcomp, &pack_mat_targets);
+            crate::ped_tex::set_owner_pack_mat_lender(dh, dh, rd_ptr, lcomp, &pack_mat_targets);
             crate::ped_tex::ALT_HIT_MASK.store(0, core::sync::atomic::Ordering::Relaxed);
             if !cloned_drws.is_empty() {
                 // Per-ped alt-list suppression ONLY (never suppress shared `orig_drw` on nearby NPCs!).
-                crate::ped_tex::set_alt_suppress(host_mask_of(&hosts_used), &[]);
+                crate::ped_tex::set_owner_alt_suppress(dh, host_mask_of(&hosts_used), &[]);
                 crate::ped_tex::begin_alt_snapshot();
                 let mut noted_alt = 0usize;
                 for rdp in render_data_ptrs(dh) {
@@ -4677,7 +4677,7 @@ impl EnhancedAvatarSwap {
                     crate::ped_tex::alt_hook_active(),
                 );
             } else {
-                crate::ped_tex::set_alt_suppress(host_mask_of(&hosts_used), &host_drws);
+                crate::ped_tex::set_owner_alt_suppress(dh, host_mask_of(&hosts_used), &host_drws);
                 viper::log!(
                     "model-replacement: hosts {:?} always draw the custom model (game's alternate drawables suppressed: {})",
                     hosts_used,
@@ -4901,7 +4901,7 @@ impl EnhancedAvatarSwap {
         if map.is_empty() || map == self.sg_map_last {
             return;
         }
-        crate::ped_tex::set_pack_sg_drw_entry_map(&map);
+        crate::ped_tex::set_owner_pack_sg_drw_entry_map(self.dh, &map);
         if !self.cloned_drws.is_empty() {
             crate::ped_tex::begin_alt_snapshot();
             for &rdp in &rds {
@@ -5706,11 +5706,12 @@ impl EnhancedAvatarSwap {
         for pm in &mut self.morph_parts {
             unsafe { pm.restore_geom_vb() };
         }
-        // 0. Clear render-thread `ped_tex` overrides BEFORE restoring shader slots & releasing textures!
+        // 0. Clear ONLY this ped's render-thread `ped_tex` overrides BEFORE restoring shader slots
+        //    & releasing textures so a simultaneous partner protagonist swap stays 100% intact!
         if self.used_ped_tex_hooks {
-            crate::ped_tex::set_alt_suppress(0, &[]);
-            crate::ped_tex::set_pack_sg_map(&[]);
-            crate::ped_tex::set_pack_mat_lender(0, 0, 0, &[]);
+            crate::ped_tex::set_owner_alt_suppress(self.dh, 0, &[]);
+            crate::ped_tex::clear_owner_pack_sg_map(self.dh);
+            crate::ped_tex::clear_owner_pack_mat_lender(self.dh);
             for &sg in &self.host_sgs {
                 crate::ped_tex::clear_pack_sg(sg);
             }
