@@ -108,7 +108,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.102";
+pub const MOD_VERSION: &str = "0.4.3-beta.103";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -2201,6 +2201,13 @@ impl FrontendState {
             );
         }
         let hair_rig = hair_physics::extract_hair_rig(&bytes, &asset);
+        if self.glb_opts.experimental_hair_physics && hair_rig.is_none() {
+            viper::log!(
+                "model-replacement: experimental hair physics enabled but no hair rig detected for '{}' ({})",
+                display_mesh_label(glb_path),
+                hair_physics::format_no_hair_diag(&asset),
+            );
+        }
         let vrm_mapped = asset.vrm_humanoid_bones.iter().filter(|b| b.is_some()).count();
         viper::log!(
             "model-replacement: native_mesh parsed '{glb_path}' ({} bytes): verts={} tris={} joints={} vrm_bones={} materials={}",
@@ -3217,6 +3224,8 @@ pub fn register(m: &mut Mod) {
                     s.glb_opts.experimental_hair_physics = b;
                 }
             }
+            let hair_on = s.glb_opts.experimental_hair_physics;
+            s.body_packs.set_experimental_hair_physics(hair_on);
             if migrate_saved(g) {
                 let _ = g.notify(&TR.t("notify.legacy_preset_removed"));
             }
@@ -6328,6 +6337,8 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
 
     let hair_physics_changed = opts.experimental_hair_physics != s.glb_opts.experimental_hair_physics;
     s.glb_opts = opts;
+    s.body_packs
+        .set_experimental_hair_physics(s.glb_opts.experimental_hair_physics);
     if hair_physics_changed {
         s.restore_native_swap(g);
         s.native_swap_failed_ped = None;
@@ -8845,6 +8856,7 @@ impl ReplaceMenu {
                         }
                         9 => {
                             s.glb_opts.experimental_hair_physics = on;
+                            s.body_packs.set_experimental_hair_physics(on);
                             let _ = set_mod_bool(&mut s, saved::EXPERIMENTAL_HAIR_PHYSICS_KEY, on);
                             let store = g.store();
                             let _ = store.set(saved::STORE_HAIR_PHYSICS_KEY, on);

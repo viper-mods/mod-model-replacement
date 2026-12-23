@@ -3996,6 +3996,7 @@ struct BodyPackBuildKey {
     wear_vanilla_clothing: bool,
     clothing_sig: u64,
     genital_rig_enabled: bool,
+    hair_physics_enabled: bool,
     host_sigs: Vec<HostBuildSig>,
 }
 
@@ -4052,6 +4053,8 @@ struct BuiltPart {
     soft_nrm_bind: Vec<[f32; 3]>,
     soft_region_mask: Vec<u8>,
     soft_tri_indices: Vec<u32>,
+    /// Optional opt-in hair physics vertex binding template (`experimental_hair_physics = true`).
+    hair: Option<crate::hair_physics::PartHairData>,
 }
 
 impl BuiltPart {
@@ -4079,6 +4082,7 @@ impl BuiltPart {
             soft_nrm_bind: self.soft_nrm_bind.clone(),
             soft_region_mask: self.soft_region_mask.clone(),
             soft_tri_indices: self.soft_tri_indices.clone(),
+            hair: self.hair.as_ref().map(crate::hair_physics::PartHairData::clone_template),
         }
     }
 }
@@ -4112,6 +4116,8 @@ struct LoadedPackAssets {
     folder_name: String,
     source_dir: String,
     asset: GlbAsset,
+    /// Optional extracted hair rig (VRM/GLB spring bones or synthetic scalp-anchored hair mesh).
+    hair_rig: Option<crate::hair_physics::HairRig>,
     /// Optional per-vertex `GENITALIA_GEOGRAFT (1 << 13)` mask parsed from `masks.bin` (`VMSK` v1).
     vmsk_genitalia: Option<Vec<bool>>,
     /// Optional raw `u16` per-vertex `masks.bin` (`VMSK` v1) region bitmask for soft-tissue classification.
@@ -4780,6 +4786,12 @@ struct PedPackSwap {
     swapped_tris: usize,
     build_key: Option<BodyPackBuildKey>,
     was_fast_cache_hit: bool,
+    /// Opt-in experimental hair physics (`experimental_hair_physics = true` only; zero cost when empty).
+    hair_parts: Vec<crate::hair_physics::PartHairData>,
+    hair_solver: Option<crate::hair_physics::HairSpringSolver>,
+    hair_head_tracker: crate::hair_physics::HeadBoneTracker,
+    hair_last_ms: u64,
+    hair_is_discrete: bool,
 }
 
 impl PedPackSwap {
@@ -4824,6 +4836,57 @@ impl PedPackSwap {
             && unsafe { core::ptr::read_unaligned((self.rd_ptr + nm::RD_COMP_ENTRIES) as *const usize) } == self.entries_ptr
     }
 
+    /// Opt-in experimental spring-bone / synthetic-scalp hair physics tick for Body Packs
+    /// (runs on Player, Partner, and NPC slots!). Zero overhead when disabled (`hair_parts` empty).
+    fn tick_hair_physics(&mut self, ped: &Ped<'_>) {
+        if self.hair_parts.is_empty() {
+            return;
+        }
+        for hp in &mut self.hair_parts {
+            hp.tick_retire();
+        }
+        let Some(solver) = self.hair_solver.as_mut() else {
+            return;
+        };
+        let now_ms = viper_rt::sys::now_ms();
+        let min_interval = if self.hair_is_discrete { 50 } else { 33 };
+        if self.hair_last_ms != 0 && now_ms.saturating_sub(self.hair_last_ms) < min_interval {
+            return;
+        }
+        let dt = if self.hair_last_ms == 0 {
+            0.016
+        } else {
+            (now_ms.saturating_sub(self.hair_last_ms) as f32) * 0.001
+        };
+        self.hair_last_ms = now_ms;
+
+        let Ok(pos) = ped.position() else {
+            return;
+        };
+        let yaw_rad = ped.heading().unwrap_or(0.0).to_radians();
+        let skel = ped_skeleton(ped);
+        let head_pose = self
+            .hair_head_tracker
+            .sample_mut(skel, [pos.x, pos.y, pos.z], yaw_rad);
+        if !solver.step_head(head_pose, dt) {
+            return;
+        }
+
+        for hp in &mut self.hair_parts {
+            if unsafe { hp.write_to_vb(solver) } && plausible(hp.vb_sga) {
+                if hp.uses_shadow()
+                    || self.hair_is_discrete
+                    || !sga_flush::flush_buffer_quiet(hp.vb_sga, "bp_hair_vb")
+                {
+                    self.hair_is_discrete = true;
+                    unsafe {
+                        let _ = hp.swap_discrete_vb();
+                    }
+                }
+            }
+        }
+    }
+
     fn restore_if_live(&mut self) {
         self.restore_for_ped(None);
     }
@@ -4847,6 +4910,15 @@ impl PedPackSwap {
             }
             self.used_ped_tex_hooks = false;
         }
+        let hair_write_geom = !self.cloned_drws.is_empty() || was_live;
+        for hp in &mut self.hair_parts {
+            let retired_vbs = unsafe { hp.restore_geom_vb(hair_write_geom) };
+            for w in retired_vbs {
+                crate::deferred_retire::retire_morph_vb(w);
+            }
+        }
+        self.hair_parts.clear();
+        self.hair_solver = None;
         for c in self.cloned_drws.drain(..) {
             crate::deferred_retire::retire_cloned_host_drawable(c);
         }
@@ -5231,6 +5303,7 @@ fn install_pack_on_ped(
     mode: PackMode,
     mut reusable_sga: Option<ReusableSgaPool>,
     genital_rig_enabled: bool,
+    hair_physics_enabled: bool,
 ) -> Result<PedPackSwap, String> {
     let ped_addr = ped.entity().address();
     let model_key = ped_model_key(ped);
@@ -6065,6 +6138,7 @@ fn install_pack_on_ped(
         wear_vanilla_clothing,
         clothing_sig,
         genital_rig_enabled,
+        hair_physics_enabled,
         host_sigs: cands
             .iter()
             .map(|c| {
@@ -8289,6 +8363,30 @@ fn install_pack_on_ped(
                     uv2s,
                 );
             }
+            let part_hair = if hair_physics_enabled {
+                loaded.hair_rig.as_ref().and_then(|hr| {
+                    let src_idx: Vec<usize> = order.iter().map(|i| sub(i)).collect();
+                    let p_bind: Vec<[f32; 3]> = src_idx
+                        .iter()
+                        .map(|&i| pos_bind.get(i).copied().unwrap_or([0.0; 3]))
+                        .collect();
+                    crate::hair_physics::PartHairData::build(
+                        hr,
+                        &asset,
+                        &map,
+                        &src_idx,
+                        &p_bind,
+                        &p_vs,
+                        cand.gd.geom,
+                        cand.gd.vb,
+                        cand.gd.vb_gpu_addr,
+                        vb.bytes.len(),
+                        vb.channel_offsets[0] as usize,
+                    )
+                })
+            } else {
+                None
+            };
             let mut packed = asset.clone();
             packed.positions = p_vs;
             packed.indices = local_idx;
@@ -8367,6 +8465,7 @@ fn install_pack_on_ped(
                 soft_nrm_bind,
                 soft_region_mask,
                 soft_tri_indices,
+                hair: part_hair,
             });
         }
         for bp in built_parts.iter_mut() {
@@ -8439,6 +8538,7 @@ fn install_pack_on_ped(
     //    used by nearby NPCs!) or fall back cleanly to in-place HostPatch if CreateBuffer or hooks fail.
     let mut parts: Vec<HostPatch> = Vec::new();
     let mut cloned_drws: Vec<ClonedHostDrawable> = Vec::new();
+    let mut hair_parts: Vec<crate::hair_physics::PartHairData> = Vec::new();
     let mut hosts_used: Vec<usize> = Vec::new();
     let mut sgs_all: Vec<usize> = Vec::new();
     let mut vam_tex_hosts: Vec<usize> = Vec::new();
@@ -8541,12 +8641,22 @@ fn install_pack_on_ped(
 
         let (vcl_ok, md_ok, mut drw_b, mut maabbs);
         if let Some(cloned) = cloned_opt {
+            if let Some(ref h_tpl) = b.hair {
+                let mut hp = h_tpl.clone_template();
+                hp.retarget_vb(cloned.geom_ptr(), cloned.vb_ptr(), cloned.vb_cpu_ptr(), &b.vb.bytes);
+                hair_parts.push(hp);
+            }
             cloned_drws.push(cloned);
             vcl_ok = true;
             md_ok = true;
             drw_b = true;
             maabbs = 1;
         } else {
+            if let Some(ref h_tpl) = b.hair {
+                let mut hp = h_tpl.clone_template();
+                hp.retarget_vb(cand.gd.geom, cand.gd.vb, cand.gd.vb_gpu_addr, &b.vb.bytes);
+                hair_parts.push(hp);
+            }
             let patch = HostPatch {
                 vb_cpu: cand.gd.vb_gpu_addr,
                 vb_backup: unsafe {
@@ -9590,6 +9700,45 @@ fn install_pack_on_ped(
             crate::live_ptrs::ScopedRegionCacheGuard::vq_calls(),
         );
     }
+    let hair_head_tracker = crate::hair_physics::HeadBoneTracker::from_skeleton(skel);
+    let hair_is_discrete = flush.primary_path == sga_flush::FlushPath::GbufPieces
+        || cloned_drws
+            .first()
+            .is_some_and(|c| sga_flush::is_gbuf_pieces_vb(c.vb_ptr()));
+    let hair_solver = if hair_physics_enabled && !hair_parts.is_empty() {
+        loaded.hair_rig.as_ref().map(crate::hair_physics::HairSpringSolver::from_rig)
+    } else {
+        None
+    };
+    if hair_physics_enabled {
+        if !hair_parts.is_empty() {
+            let total_hair_verts: usize = hair_parts.iter().map(|h| h.verts.len()).sum();
+            let shadow_parts = hair_parts.iter().filter(|h| h.uses_shadow()).count();
+            let chain_count = loaded.hair_rig.as_ref().map(|hr| hr.chains.len()).unwrap_or(0);
+            let hmode = if loaded.hair_rig.as_ref().is_some_and(|hr| hr.is_synthetic()) {
+                "synthetic_mesh"
+            } else {
+                "bone_chains"
+            };
+            viper::log!(
+                "body_packs: experimental hair physics active on '{}': {chain_count} chain(s) (mode={hmode}) across {} part(s) ({total_hair_verts} vert(s)), head_bone={:?}, discrete={hair_is_discrete}, shadow_parts={shadow_parts}",
+                loaded.folder_name,
+                hair_parts.len(),
+                hair_head_tracker.head_bi,
+            );
+        } else {
+            let reason = if loaded.hair_rig.is_none() {
+                format!("no hair rig ({})", crate::hair_physics::format_no_hair_diag(&loaded.asset))
+            } else {
+                String::from("0 hair verts bound in active parts")
+            };
+            viper::log!(
+                "body_packs: experimental hair physics enabled but inactive on '{}': {reason}",
+                loaded.folder_name,
+            );
+        }
+    }
+
     Ok(PedPackSwap {
         ped_addr,
         dh,
@@ -9645,6 +9794,11 @@ fn install_pack_on_ped(
         swapped_tris,
         build_key: Some(build_key),
         was_fast_cache_hit,
+        hair_parts,
+        hair_solver,
+        hair_head_tracker,
+        hair_last_ms: 0,
+        hair_is_discrete,
     })
 }
 
@@ -11404,6 +11558,7 @@ pub struct BodyPackManager {
     pending_bus_events: Vec<(usize, bool)>,
     pending_startup: Vec<(TargetSlot, String)>,
     last_startup_poll_ms: u64,
+    experimental_hair_physics: bool,
 }
 
 impl BodyPackManager {
@@ -11421,7 +11576,12 @@ impl BodyPackManager {
             pending_bus_events: Vec::new(),
             pending_startup: Vec::new(),
             last_startup_poll_ms: 0,
+            experimental_hair_physics: false,
         }
+    }
+
+    pub fn set_experimental_hair_physics(&mut self, on: bool) {
+        self.experimental_hair_physics = on;
     }
 
     /// Captures all persistent slots (`CurrentPlayer`, `Lucia`, `Jason`) + Body Pack options for
@@ -11947,6 +12107,7 @@ impl BodyPackManager {
         if !asset.has_skin_weights() {
             asset.auto_skin_humanoid();
         }
+        let hair_rig = crate::hair_physics::extract_hair_rig(&glb_bytes, &asset);
         viper::log!(
             "body_packs: parsed '{}' ({} bytes): verts={} tris={} joints={} materials={}",
             pack.manifest.glb_path,
@@ -12072,6 +12233,7 @@ impl BodyPackManager {
             folder_name: pack.folder_name,
             source_dir: pack.source_dir,
             asset,
+            hair_rig,
             vmsk_genitalia,
             vmsk_raw_bits,
             custom_mask_hash: 0,
@@ -12144,7 +12306,8 @@ impl BodyPackManager {
         if let Some(ped) = resolve_target_ped(g, target, pinned_npc_addr, true) {
             let _rc = crate::live_ptrs::ScopedRegionCacheGuard::enter();
             let genital_rig_enabled = spicy_genital_solver_active(g);
-            match install_pack_on_ped(&ped, &mut self.cache[ci], mode, None, genital_rig_enabled) {
+            let hair_physics_enabled = self.experimental_hair_physics;
+            match install_pack_on_ped(&ped, &mut self.cache[ci], mode, None, genital_rig_enabled, hair_physics_enabled) {
                 Ok(mut sw) => {
                     let dbg_uv = self.ensure_debug_uv_tex(g);
                     tick_swap_textures(g, &ped, &mut sw, &mut self.cache[ci], dbg_uv, false);
@@ -12304,6 +12467,7 @@ impl BodyPackManager {
                             if sw.used_ped_tex_hooks && !sw.cloned_drws.is_empty() {
                                 refresh_swap_alt_lists_fast(sw, cur_dh);
                             }
+                            sw.tick_hair_physics(&ped);
                         } else {
                             urgent_rebind = true;
                         }
@@ -12352,11 +12516,15 @@ impl BodyPackManager {
 
             let swap_present = slot.swap.is_some();
             let genital_rig_enabled = spicy_genital_solver_active(g);
+            let hair_physics_enabled = self.experimental_hair_physics;
             let genital_rig_changed = slot
                 .swap
                 .as_ref()
                 .and_then(|sw| sw.build_key.as_ref())
-                .is_some_and(|k| k.genital_rig_enabled != genital_rig_enabled);
+                .is_some_and(|k| {
+                    k.genital_rig_enabled != genital_rig_enabled
+                        || k.hair_physics_enabled != hair_physics_enabled
+                });
             let swap_live = !genital_rig_changed
                 && slot
                     .swap
@@ -12380,7 +12548,7 @@ impl BodyPackManager {
                     } else {
                         None
                     };
-                    match install_pack_on_ped(&ped, &mut self.cache[ci], slot.mode, reusable_sga, genital_rig_enabled) {
+                    match install_pack_on_ped(&ped, &mut self.cache[ci], slot.mode, reusable_sga, genital_rig_enabled, hair_physics_enabled) {
                         Ok(mut fresh) => {
                             tick_swap_textures(g, &ped, &mut fresh, &mut self.cache[ci], dbg_uv, false);
                             let post_sig = read_worn_body_signature(&ped);
@@ -13975,6 +14143,7 @@ mod tests {
             wear_vanilla_clothing: true,
             clothing_sig: 0xdead_beef,
             genital_rig_enabled: false,
+            hair_physics_enabled: false,
             host_sigs: vec![host_a.clone(), host_b.clone()],
         };
         // Hair/accessory inserted at comp[0] shifts [6,4,5,8] -> [7,5,6,9], but HostBuildSigs stay identical:
@@ -13986,6 +14155,7 @@ mod tests {
             wear_vanilla_clothing: true,
             clothing_sig: 0xdead_beef,
             genital_rig_enabled: false,
+            hair_physics_enabled: false,
             host_sigs: vec![host_a.clone(), host_b.clone()],
         };
         assert_eq!(key_before_hair, key_after_hair);

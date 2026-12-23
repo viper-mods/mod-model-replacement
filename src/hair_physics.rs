@@ -36,10 +36,10 @@ const MAX_Q: [f32; 3] = [16_777_215.0, 16_777_215.0, 65_535.0];
 
 /// Hard cap on independent hair spring chains per avatar (keeps per-tick CPU cost tiny).
 pub const MAX_HAIR_CHAINS: usize = 32;
-/// Hard angular swing limit in radians (~29.8 deg) so hair drapes naturally without clipping wildly.
-pub const MAX_SWING_RAD: f32 = 0.52;
+/// Hard angular swing limit in radians (~44.7 deg) so hair drapes and sways visibly without clipping wildly.
+pub const MAX_SWING_RAD: f32 = 0.78;
 /// Hard angular velocity limit in rad/s.
-pub const MAX_ANG_VEL: f32 = 10.0;
+pub const MAX_ANG_VEL: f32 = 12.0;
 /// Maximum single-frame linear jump (metres) before treating motion as a teleport/cutscene cut.
 pub const TELEPORT_RESET_DIST: f32 = 1.5;
 
@@ -99,9 +99,9 @@ impl HairRig {
     }
 }
 
-/// Returns `true` if a material name looks like head hair (and NOT eyebrows, eyelashes, beard,
-/// body/pubic hair, skin, or clothing).
-pub fn is_hair_material_name(name: &str) -> bool {
+/// Returns `true` if a material or mesh name explicitly belongs to a non-hair surface
+/// (facial hair, eyes/brows/lashes, skin, body/pubic hair, clothing, accessories).
+fn is_rejected_hair_material_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     let s = low.trim();
     if s.is_empty() {
@@ -114,16 +114,29 @@ pub fn is_hair_material_name(name: &str) -> bool {
         "lip", "mouth", "tongue", "teeth", "tooth", "ear", "skin", "nail",
         "shoe", "boot", "sock", "pant", "shirt", "dress", "skirt", "bra",
         "panty", "underwear", "bikini", "hat", "cap", "helmet", "glasses",
+        "torso", "limb", "nipple", "areola", "cornea", "iris", "sclera", "lacrimal",
     ];
-    for r in REJECT {
-        if s.contains(r) {
-            return false;
-        }
+    REJECT.iter().any(|r| s.contains(r))
+}
+
+/// Returns `true` if a material or mesh/node name looks like head hair (and NOT eyebrows,
+/// eyelashes, beard, body/pubic hair, skin, or clothing).
+pub fn is_hair_material_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    let s = low.trim();
+    if s.is_empty() || is_rejected_hair_material_name(s) {
+        return false;
     }
     const ACCEPT: &[&str] = &[
         "hair", "bang", "ponytail", "twintail", "twin_tail", "pigtail", "braid",
         "fringe", "tress", "strand", "mane", "wig", "locks", "ahoge", "kami",
         "maegami", "yokogami", "ushirogami", "kaminoke",
+        // VaM / DAZ / Blender hair style, scalp, sim, and common VaM hair creator tokens
+        "scalp", "curl", "wavy", "dread", "locs", "updo", "chignon", "coif",
+        "mullet", "pixie", "afro", "cornrow", "dforce", "hairsim", "simhair",
+        "sim_hair", "hair_sim", "haircard", "haircap", "vamhair",
+        "nostage3", "renvr", "kemenate", "oeshii", "suparioamateur",
+        "yameteouji", "huntingsuccubus",
     ];
     for a in ACCEPT {
         if s.contains(a) {
@@ -350,9 +363,76 @@ fn collect_subtree_bfs(root: u16, joint_parents: &[Option<u16>]) -> Vec<u16> {
     out
 }
 
-/// Synthesizes a scalp-anchored [`HairRig`] from head-hair materials when an avatar (e.g. VaM
-/// `.glb` export) has no dedicated hair bone chains.
-fn extract_synthetic_material_hair(asset: &GlbAsset, head_mask: &[bool]) -> Option<HairRig> {
+/// Collects material indices belonging to glTF meshes whose own `meshes[m].name` OR referencing
+/// `nodes[n].name` matches [`is_hair_material_name`] (for VaM / Blender GLBs where the material
+/// is named generically like `Material.001` while the mesh/node is named `LongHair` / `SimHair`).
+fn collect_hair_materials_from_gltf_nodes(
+    root_json: Option<&JsonVal>,
+    asset: &GlbAsset,
+    out: &mut Vec<u16>,
+) {
+    let Some(root) = root_json else {
+        return;
+    };
+    let Some(meshes) = root.get("meshes").and_then(JsonVal::as_arr) else {
+        return;
+    };
+    let mut hair_mesh_mask = vec![false; meshes.len()];
+    for (mi, mesh) in meshes.iter().enumerate() {
+        if let Some(mname) = mesh.get("name").and_then(JsonVal::as_str) {
+            if is_hair_material_name(mname) {
+                hair_mesh_mask[mi] = true;
+            }
+        }
+    }
+    if let Some(nodes) = root.get("nodes").and_then(JsonVal::as_arr) {
+        for node in nodes {
+            let Some(mesh_idx) = node.get("mesh").and_then(JsonVal::as_usize) else {
+                continue;
+            };
+            if mesh_idx >= hair_mesh_mask.len() {
+                continue;
+            }
+            if let Some(nname) = node.get("name").and_then(JsonVal::as_str) {
+                if is_hair_material_name(nname) {
+                    hair_mesh_mask[mesh_idx] = true;
+                }
+            }
+        }
+    }
+    for (mi, &is_hair_mesh) in hair_mesh_mask.iter().enumerate() {
+        if !is_hair_mesh {
+            continue;
+        }
+        let Some(prims) = meshes[mi].get("primitives").and_then(JsonVal::as_arr) else {
+            continue;
+        };
+        for prim in prims {
+            let Some(mat_idx) = prim.get("material").and_then(JsonVal::as_usize) else {
+                continue;
+            };
+            if mat_idx >= asset.materials.len() || mat_idx > u16::MAX as usize {
+                continue;
+            }
+            // Never claim a material explicitly rejected as skin/eye/brow/cloth!
+            if is_rejected_hair_material_name(&asset.materials[mat_idx].name) {
+                continue;
+            }
+            let mat_u16 = mat_idx as u16;
+            if !out.contains(&mat_u16) {
+                out.push(mat_u16);
+            }
+        }
+    }
+}
+
+/// Synthesizes a scalp-anchored [`HairRig`] from head-hair materials (matched by material name
+/// OR glTF mesh/node name) when an avatar (e.g. VaM `.glb` export) has no dedicated hair bone chains.
+fn extract_synthetic_material_hair(
+    root_json: Option<&JsonVal>,
+    asset: &GlbAsset,
+    head_mask: &[bool],
+) -> Option<HairRig> {
     if asset.materials.is_empty() || asset.triangle_materials.is_empty() || asset.positions.is_empty() {
         return None;
     }
@@ -362,6 +442,7 @@ fn extract_synthetic_material_hair(asset: &GlbAsset, head_mask: &[bool]) -> Opti
             hair_materials.push(mi as u16);
         }
     }
+    collect_hair_materials_from_gltf_nodes(root_json, asset, &mut hair_materials);
     if hair_materials.is_empty() {
         return None;
     }
@@ -475,9 +556,9 @@ fn extract_synthetic_material_hair(asset: &GlbAsset, head_mask: &[bool]) -> Opti
         name: String::from("Synthetic_ScalpHair"),
         joints: Vec::new(),
         root_pivot_glb: scalp_pivot_glb,
-        stiffness: 24.0,
-        damping: 5.5,
-        gravity_gain: 0.55,
+        stiffness: 20.0,
+        damping: 4.6,
+        gravity_gain: 0.72,
         from_vrm_spring: false,
     };
     Some(HairRig {
@@ -519,7 +600,8 @@ pub fn extract_hair_rig(bytes: &[u8], asset: &GlbAsset) -> Option<HairRig> {
     let mut claimed = vec![false; nj];
 
     // 2. Parse explicit VRM 1.0 (`VRMC_springBone`) or VRM 0.x (`VRM.secondaryAnimation`) metadata.
-    if let Some(root_json) = extract_glb_json(bytes) {
+    let root_json = extract_glb_json(bytes);
+    if let Some(ref root_json) = root_json {
         // Build glTF node index -> skin joint index map from `skins[0].joints`.
         let mut node_to_joint: Vec<(usize, u16)> = Vec::new();
         if let Some(skins) = root_json.get("skins").and_then(JsonVal::as_arr) {
@@ -734,7 +816,7 @@ pub fn extract_hair_rig(bytes: &[u8], asset: &GlbAsset) -> Option<HairRig> {
     }
 
     if chains.is_empty() {
-        return extract_synthetic_material_hair(asset, &head_mask);
+        return extract_synthetic_material_hair(root_json.as_ref(), asset, &head_mask);
     }
 
     // Build `joint_map`: skin joint index -> (chain_idx, depth_factor in 0.35..=1.0).
@@ -758,6 +840,27 @@ pub fn extract_hair_rig(bytes: &[u8], asset: &GlbAsset) -> Option<HairRig> {
         joint_map,
         synthetic_hair: None,
     })
+}
+
+/// Formats a compact diagnostic string listing material names & joint count when
+/// `extract_hair_rig` returns `None` while `experimental_hair_physics` is enabled.
+pub fn format_no_hair_diag(asset: &GlbAsset) -> String {
+    let mut mats = String::new();
+    for (i, m) in asset.materials.iter().take(12).enumerate() {
+        if i > 0 {
+            mats.push_str(", ");
+        }
+        mats.push_str(&m.name);
+    }
+    if asset.materials.len() > 12 {
+        mats.push_str(", ...");
+    }
+    alloc::format!(
+        "joints={} mats={}[{}]",
+        asset.joint_names.len(),
+        asset.materials.len(),
+        mats,
+    )
 }
 
 #[inline]
@@ -825,6 +928,15 @@ impl HeadBoneTracker {
             head_bi: Some(head_bi),
             bind_rot_inv,
         }
+    }
+
+    /// Samples the live world-space position and bind-relative orientation of `SKEL_Head`,
+    /// lazily resolving `SKEL_Head` if the skeleton was not ready at install time.
+    pub fn sample_mut(&mut self, skel: usize, ped_pos: [f32; 3], yaw_rad: f32) -> HeadPose {
+        if self.head_bi.is_none() && plausible(skel) {
+            *self = Self::from_skeleton(skel);
+        }
+        self.sample(skel, ped_pos, yaw_rad)
     }
 
     /// Samples the live world-space position and bind-relative orientation of `SKEL_Head`.
@@ -1070,13 +1182,16 @@ impl HairSpringSolver {
         // Base dynamic equilibrium angles (velocity drag + linear acceleration inertia + angular lag):
         // - `pitch_fb > 0` swings hanging hair (`rz < 0`) toward `+Y` (forward)
         // - `roll_lr > 0` swings hanging hair (`rz < 0`) toward `-X` (left)
-        let base_fb = -v_head[1] * 0.055 + v_head[2] * 0.025
-            - a_head[1] * 0.018
-            + a_head[2] * 0.010
-            - omega_pitch_h * 0.045;
-        let base_lr = v_head[0] * 0.055 + a_head[0] * 0.018
-            - (omega_yaw + omega_yaw_h) * 0.045
-            - omega_roll_h * 0.040;
+        // Tuned so gentle head bobbing, nodding, and leaning in stationary intimacy scenes
+        // produce clearly visible, silky motion (matching true pendulum `1/L` inertia) while
+        // remaining smoothly damped and clamped to `MAX_SWING_RAD`.
+        let base_fb = -v_head[1] * 0.095 + v_head[2] * 0.050
+            - a_head[1] * 0.11
+            + a_head[2] * 0.065
+            - omega_pitch_h * 0.14;
+        let base_lr = v_head[0] * 0.095 + a_head[0] * 0.11
+            - (omega_yaw + omega_yaw_h) * 0.10
+            - omega_roll_h * 0.13;
 
         // Early sleep check when already settled and both dynamic & gravity inputs are negligible.
         if self.settled
@@ -1098,7 +1213,7 @@ impl HairSpringSolver {
             let d = ch.damping;
             // Gravity drape: when head tilts forward (`g_head[1] > 0`), hair drapes forward (`+pitch_fb`);
             // when head tilts right (`g_head[0] > 0`), hair drapes right (`-roll_lr`).
-            let grav_scale = ch.gravity_gain * 0.65;
+            let grav_scale = ch.gravity_gain * 1.05;
             let target_fb = (base_fb + g_head[1] * grav_scale).clamp(-MAX_SWING_RAD, MAX_SWING_RAD);
             let target_lr = (base_lr - g_head[0] * grav_scale).clamp(-MAX_SWING_RAD, MAX_SWING_RAD);
             let targets = [target_fb, target_lr];
@@ -1193,6 +1308,9 @@ pub struct PartHairData {
     pub chain_pivots_bind: Vec<[f32; 3]>,
     /// Affected hair vertices in this `HostPatch`.
     pub verts: Vec<HairVert>,
+    /// Optional CPU-side VB byte shadow used when `vb_cpu` is null or non-writable on discrete-VRAM
+    /// `ClonedHostDrawable` buffers (so `swap_discrete_vb` always uploads mutated hair positions!).
+    vb_shadow: Option<Vec<u8>>,
     /// Private `grcVertexBuffer` wrapper + `sga::Buffer` on discrete-VRAM GPUs (used ONLY when
     /// no `PartMorphData` owns this `geom_addr`).
     active_priv: Option<(Box<MorphGrcVb>, usize)>,
@@ -1282,7 +1400,7 @@ impl PartHairData {
                     continue;
                 }
                 let t = ((eff_dist - 0.04) / denom).clamp(0.0, 1.0);
-                let influence = (t * t).clamp(0.0, 1.0);
+                let influence = (0.35 * t + 0.65 * t * t).clamp(0.0, 1.0);
                 if influence >= 0.02 {
                     verts.push(HairVert {
                         vi: local_vi as u32,
@@ -1344,14 +1462,84 @@ impl PartHairData {
             vb_scale,
             chain_pivots_bind,
             verts,
+            vb_shadow: None,
             active_priv: None,
             retired: Vec::new(),
         })
     }
 
-    /// Writes deformed hair vertex positions into `vb_cpu` via 64-bit atomic 24/24/16 stores.
-    pub unsafe fn write_to_vb(&self, solver: &HairSpringSolver) -> bool {
-        if !plausible(self.vb_cpu) || self.verts.is_empty() {
+    /// Clones the compiled hair vertex binding template (for `CachedBodyPackBuild` fast reapply;
+    /// live GPU wrappers `active_priv`/`retired` and `vb_shadow` are never shared).
+    pub fn clone_template(&self) -> Self {
+        Self {
+            geom_addr: self.geom_addr,
+            vb_sga: self.vb_sga,
+            vb_cpu: self.vb_cpu,
+            vb_bytes_len: self.vb_bytes_len,
+            pos_off: self.pos_off,
+            vb_lo: self.vb_lo,
+            vb_scale: self.vb_scale,
+            chain_pivots_bind: self.chain_pivots_bind.clone(),
+            verts: self.verts.clone(),
+            vb_shadow: None,
+            active_priv: None,
+            retired: Vec::new(),
+        }
+    }
+
+    /// Retargets this hair part to a live (or cloned) drawable's `(geom_addr, vb_sga, vb_cpu)`.
+    /// If `vb_cpu` is null or non-writable (common on discrete-VRAM `sga::CreateBuffer` clones),
+    /// snapshots `vb_bytes` into a CPU shadow buffer so hair physics still animates via
+    /// `swap_discrete_vb()`.
+    pub fn retarget_vb(&mut self, geom_addr: usize, vb_sga: usize, vb_cpu: usize, vb_bytes: &[u8]) {
+        self.geom_addr = geom_addr;
+        self.vb_sga = vb_sga;
+        self.vb_cpu = vb_cpu;
+        self.vb_bytes_len = vb_bytes.len();
+        let cpu_ok = plausible(vb_cpu) && crate::live_ptrs::is_writable(vb_cpu, vb_bytes.len());
+        if cpu_ok {
+            self.vb_shadow = None;
+        } else if !vb_bytes.is_empty() {
+            self.vb_shadow = Some(vb_bytes.to_vec());
+        }
+    }
+
+    /// Attaches a CPU shadow copy explicitly (used in unit tests and fallback paths).
+    pub fn attach_vb_shadow(&mut self, vb_bytes: &[u8]) {
+        self.vb_bytes_len = vb_bytes.len();
+        self.vb_shadow = Some(vb_bytes.to_vec());
+    }
+
+    /// Returns `true` when this part writes deformed vertices to its private CPU shadow buffer
+    /// (requiring `swap_discrete_vb` rather than in-place `vb_cpu` flush).
+    pub fn uses_shadow(&self) -> bool {
+        self.vb_shadow.is_some()
+    }
+
+    /// Writes deformed hair vertex positions into `vb_shadow` (when discrete-VRAM `vb_cpu` is null
+    /// or non-writable) or directly into `vb_cpu` via 64-bit atomic 24/24/16 stores.
+    pub unsafe fn write_to_vb(&mut self, solver: &HairSpringSolver) -> bool {
+        if self.verts.is_empty() {
+            return false;
+        }
+        if let Some(ref mut shadow) = self.vb_shadow {
+            for v in &self.verts {
+                let ci = v.chain_idx as usize;
+                let (Some(st), Some(&pivot)) = (solver.chains.get(ci), self.chain_pivots_bind.get(ci)) else {
+                    continue;
+                };
+                let p_bind = rotate_hair_vert(v.rest_bind, pivot, st.angle[0], st.angle[1], v.influence);
+                let p_vs = bind_to_vertex_space(p_bind);
+                let words = pack_rage9_pos(p_vs, self.vb_lo, self.vb_scale);
+                let off = self.pos_off + (v.vi as usize) * 8;
+                if off + 8 <= shadow.len() {
+                    shadow[off..off + 4].copy_from_slice(&words[0].to_le_bytes());
+                    shadow[off + 4..off + 8].copy_from_slice(&words[1].to_le_bytes());
+                }
+            }
+            return true;
+        }
+        if !plausible(self.vb_cpu) {
             return false;
         }
         for v in &self.verts {
@@ -1388,19 +1576,23 @@ impl PartHairData {
     }
 
     pub unsafe fn swap_discrete_vb(&mut self) -> bool {
-        if !plausible(self.geom_addr)
-            || !plausible(self.vb_sga)
-            || !plausible(self.vb_cpu)
-            || self.vb_bytes_len < 128
-        {
+        if !plausible(self.geom_addr) || !plausible(self.vb_sga) || self.vb_bytes_len < 128 {
             return false;
         }
-        if !crate::live_ptrs::is_readable(self.vb_sga, 0x80)
-            || !crate::live_ptrs::is_readable(self.vb_cpu, self.vb_bytes_len)
-        {
+        if !crate::live_ptrs::is_readable(self.vb_sga, 0x80) {
             return false;
         }
-        let slice = unsafe { core::slice::from_raw_parts(self.vb_cpu as *const u8, self.vb_bytes_len) };
+        let slice: &[u8] = if let Some(ref shadow) = self.vb_shadow {
+            if shadow.len() < 128 {
+                return false;
+            }
+            shadow.as_slice()
+        } else {
+            if !plausible(self.vb_cpu) || !crate::live_ptrs::is_readable(self.vb_cpu, self.vb_bytes_len) {
+                return false;
+            }
+            unsafe { core::slice::from_raw_parts(self.vb_cpu as *const u8, self.vb_bytes_len) }
+        };
         let Some(new_sga) = (unsafe { crate::sga_flush::create_sga_buffer_like(self.vb_sga, slice) }) else {
             return false;
         };
@@ -1843,6 +2035,167 @@ mod tests {
             solver.chains[0].angle[1] < -0.12,
             "rightward head tilt must drape hair right with gravity (got {})",
             solver.chains[0].angle[1]
+        );
+    }
+
+    #[test]
+    fn hair_material_classifier_accepts_vam_creators_and_styles_while_rejecting_skin_and_clothes() {
+        assert!(is_hair_material_name("NoStage3_Bob_01"));
+        assert!(is_hair_material_name("RenVR_LongWavy"));
+        assert!(is_hair_material_name("Kemenate_Scalp"));
+        assert!(is_hair_material_name("dForce_Curls"));
+        assert!(is_hair_material_name("Oeshii_Updo"));
+        // Rejections must STILL win even with creator prefixes!
+        assert!(!is_hair_material_name("NoStage3_BikiniTop"));
+        assert!(!is_hair_material_name("RenVR_TorsoSkin"));
+        assert!(!is_hair_material_name("Kemenate_Eyebrow"));
+        assert!(!is_hair_material_name("dForce_Skirt"));
+    }
+
+    #[test]
+    fn detects_vam_hair_from_gltf_mesh_and_node_names_with_generic_material() {
+        use viper::glb::GlbMaterial;
+
+        let mut positions = Vec::new();
+        let mut indices = Vec::new();
+        let mut tri_mats = Vec::new();
+        let mut joints = Vec::new();
+        let mut weights = Vec::new();
+
+        for i in 0..24u32 {
+            let frac = i as f32 / 23.0;
+            let y = 1.70 - frac * 0.40;
+            let x = if i % 2 == 0 { -0.05 } else { 0.05 };
+            positions.push([x, y, -0.10]);
+            joints.push([1, 0, 0, 0]);
+            weights.push([1.0, 0.0, 0.0, 0.0]);
+        }
+        for t in 0..22u32 {
+            indices.extend_from_slice(&[t, t + 1, t + 2]);
+            tri_mats.push(0u16); // generic "Material.001"
+        }
+
+        let mut generic_mat = GlbMaterial::default();
+        generic_mat.name = String::from("Material.001");
+        let nv = positions.len();
+        let asset = GlbAsset {
+            positions,
+            normals: vec![[0.0, 0.0, -1.0]; nv],
+            tangents: Vec::new(),
+            uvs: vec![[0.5, 0.5]; nv],
+            colors: Vec::new(),
+            joints,
+            weights,
+            indices,
+            triangle_materials: tri_mats,
+            joint_names: vec![String::from("Hips"), String::from("Head")],
+            joint_parents: vec![None, Some(0)],
+            vrm_humanoid_bones: vec![
+                Some(viper_rt::layout::game::native_mesh::BONE_PELVIS),
+                Some(viper_rt::layout::game::native_mesh::BONE_HEAD),
+            ],
+            inverse_bind_matrices: vec![ibm_at(0.0, 0.9, 0.0), ibm_at(0.0, 1.60, 0.0)],
+            materials: vec![generic_mat],
+            coord_system: CoordSystem::GltfYUp,
+        };
+
+        // Without GLB JSON, generic "Material.001" alone must NOT trigger hair physics.
+        assert!(extract_hair_rig(&[], &asset).is_none());
+
+        // With GLB JSON where the node/mesh is named "LongHair_Mesh", synthetic hair MUST trigger!
+        let glb = wrap_glb_json(br#"{
+            "nodes": [{"name": "LongHair_Mesh", "mesh": 0}],
+            "meshes": [{"name": "Mesh_0", "primitives": [{"material": 0}]}]
+        }"#);
+        let rig = extract_hair_rig(&glb, &asset).expect("should detect hair via glTF node name");
+        assert!(rig.is_synthetic());
+        assert_eq!(rig.synthetic_hair.as_ref().unwrap().hair_materials, vec![0]);
+    }
+
+    #[test]
+    fn part_hair_data_shadow_fallback_mutates_vb_when_vb_cpu_is_null() {
+        let asset = sample_hair_asset();
+        let rig = extract_hair_rig(&[], &asset).unwrap();
+        let mut solver = HairSpringSolver::from_rig(&rig);
+        let map = GlbToBind {
+            axis: [0, 2, 1],
+            sign: [1.0, 1.0, 1.0],
+            scale: 1.0,
+            t: [0.0; 3],
+            err: 0.0,
+        };
+        let nv = asset.positions.len();
+        let src_indices: Vec<usize> = (0..nv).collect();
+        let pos_bind: Vec<[f32; 3]> = asset.positions.iter().map(|&p| map.apply(p)).collect();
+        let pos_vs: Vec<[f32; 3]> = pos_bind.iter().map(|&p| bind_to_vertex_space(p)).collect();
+        let mut part = PartHairData::build(
+            &rig,
+            &asset,
+            &map,
+            &src_indices,
+            &pos_bind,
+            &pos_vs,
+            0,
+            0,
+            0, // null vb_cpu (discrete VRAM clone without CPU mapping)
+            nv * 8,
+            0,
+        )
+        .expect("should build PartHairData");
+        let init_bytes = vec![0u8; nv * 8];
+        part.attach_vb_shadow(&init_bytes);
+        assert!(part.uses_shadow());
+
+        // Drive solver with head tilt so angle is non-zero.
+        let half = core::f32::consts::FRAC_PI_4 * 0.5;
+        let q_fwd = [-sin_f32(half), 0.0, 0.0, cos_f32(half)];
+        let pose = HeadPose {
+            world_pos: [0.0, 0.0, 1.5],
+            yaw_rad: 0.0,
+            head_delta_rot: Some(q_fwd),
+        };
+        let _ = solver.step_head(pose, 0.033);
+        for _ in 0..20 {
+            let _ = solver.step_head(pose, 0.033);
+        }
+
+        let wrote = unsafe { part.write_to_vb(&solver) };
+        assert!(wrote, "shadow VB fallback must succeed even when vb_cpu == 0");
+        assert_ne!(
+            part.vb_shadow.as_deref().unwrap(),
+            init_bytes.as_slice(),
+            "shadow VB bytes must be updated with quantized hair positions"
+        );
+    }
+
+    #[test]
+    fn gentle_intimacy_head_bob_produces_clearly_visible_hair_swing() {
+        let asset = sample_hair_asset();
+        let rig = extract_hair_rig(&[], &asset).unwrap();
+        let mut solver = HairSpringSolver::from_rig(&rig);
+        let init = HeadPose {
+            world_pos: [0.0, 0.0, 1.55],
+            yaw_rad: 0.0,
+            head_delta_rot: Some(quat_identity()),
+        };
+        let _ = solver.step_head(init, 0.033);
+
+        // Gentle ±4 cm intimacy head bob at ~1.5 Hz (previously produced < 0.04 rad = ~2 mm!).
+        let mut max_swing = 0.0f32;
+        for f in 1..=45 {
+            let t = f as f32 * 0.033;
+            let phase = t * core::f32::consts::TAU * 1.5;
+            let pose = HeadPose {
+                world_pos: [0.0, 0.04 * sin_f32(phase), 1.55 + 0.025 * cos_f32(phase)],
+                yaw_rad: 0.0,
+                head_delta_rot: Some(quat_identity()),
+            };
+            let _ = solver.step_head(pose, 0.033);
+            max_swing = max_swing.max(solver.chains[0].angle[0].abs());
+        }
+        assert!(
+            max_swing > 0.12,
+            "gentle intimacy head bob (±4 cm) must produce > 0.12 rad (~7 deg) visible swing (got {max_swing})"
         );
     }
 }

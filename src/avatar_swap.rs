@@ -3958,9 +3958,7 @@ impl EnhancedAvatarSwap {
                     pm.vb_cpu = cloned.vb_cpu_ptr();
                 }
                 if let Some(ref mut hp) = b.hair {
-                    hp.geom_addr = cloned.geom_ptr();
-                    hp.vb_sga = cloned.vb_ptr();
-                    hp.vb_cpu = cloned.vb_cpu_ptr();
+                    hp.retarget_vb(cloned.geom_ptr(), cloned.vb_ptr(), cloned.vb_cpu_ptr(), &b.vb.bytes);
                 }
                 cloned_drws.push(cloned);
                 drw_bounds_expanded = true;
@@ -5005,6 +5003,7 @@ impl EnhancedAvatarSwap {
         };
         if !hair_parts.is_empty() {
             let total_hair_verts: usize = hair_parts.iter().map(|h| h.verts.len()).sum();
+            let shadow_parts = hair_parts.iter().filter(|h| h.uses_shadow()).count();
             let chain_count = hair_rig.map(|hr| hr.chains.len()).unwrap_or(0);
             let mode = if hair_rig.is_some_and(|hr| hr.is_synthetic()) {
                 "synthetic_mesh"
@@ -5012,7 +5011,7 @@ impl EnhancedAvatarSwap {
                 "bone_chains"
             };
             viper::log!(
-                "model-replacement: experimental hair physics active: {chain_count} chain(s) (mode={mode}) across {} part(s) ({total_hair_verts} vert(s)), head_bone={:?}, discrete={morph_is_discrete}",
+                "model-replacement: experimental hair physics active: {chain_count} chain(s) (mode={mode}) across {} part(s) ({total_hair_verts} vert(s)), head_bone={:?}, discrete={morph_is_discrete}, shadow_parts={shadow_parts}",
                 hair_parts.len(),
                 hair_head_tracker.head_bi,
             );
@@ -5605,14 +5604,19 @@ impl EnhancedAvatarSwap {
         let skel = ped_skeleton(ped);
         let head_pose = self
             .hair_head_tracker
-            .sample(skel, [pos.x, pos.y, pos.z], yaw_rad);
+            .sample_mut(skel, [pos.x, pos.y, pos.z], yaw_rad);
         if !solver.step_head(head_pose, dt) {
             return;
         }
 
         for hp in &mut self.hair_parts {
             if unsafe { hp.write_to_vb(solver) } && plausible(hp.vb_sga) {
-                if self.morph_is_discrete || !sga_flush::flush_buffer_quiet(hp.vb_sga, "hair_vb") {
+                if hp.uses_shadow() {
+                    self.morph_is_discrete = true;
+                    unsafe {
+                        let _ = hp.swap_discrete_vb();
+                    }
+                } else if self.morph_is_discrete || !sga_flush::flush_buffer_quiet(hp.vb_sga, "hair_vb") {
                     self.morph_is_discrete = true;
                     // If a `PartMorphData` already owns this `geom_addr`, swap through it so two
                     // wrappers never race on `*(geom + GEOM_VB)`.
