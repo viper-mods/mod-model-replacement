@@ -492,8 +492,9 @@ pub(crate) unsafe fn restore_active_bone_buffers(
             sga_flush::defer_free_active_bones(new_b0);
         } else {
             // `CPedRenderData` was rebuilt/destroyed and RAGE9's own destructor already called
-            // `0x144D9C130(new_b0)`; free our unreferenced `orig_b0` cleanly!
-            let _ = sga_flush::free_active_bones_u16(orig_b0);
+            // `0x144D9C130(new_b0)`; defer-free our unreferenced `orig_b0` so any in-flight
+            // render thread finishes before the heap block is reclaimed!
+            sga_flush::defer_free_active_bones(orig_b0);
         }
     }
 }
@@ -5697,17 +5698,28 @@ impl EnhancedAvatarSwap {
     }
 
     /// Cleanly clears render-thread `ped_tex` overrides, restores ALL shader slots (via
+    /// Checks whether `dh` still belongs to a live ped in the world (player or any ped in the
+    /// ped pool). When a partner protagonist despawns, `self.dh` may already be freed or recycled,
+    /// so `restore` must NOT dereference or mutate `self.dh` / `keep_hidden` / `render_data_ptrs`.
+    fn is_dh_live_in_world(g: &Game<'_>, dh: usize) -> bool {
+        if !plausible(dh) {
+            return false;
+        }
+        if let Ok(me) = g.player() {
+            if crate::live_ptrs::ped_draw_handler(&me) == dh {
+                return true;
+            }
+        }
+        g.peds().iter().any(|p| crate::live_ptrs::ped_draw_handler(p) == dh)
+    }
+
     /// `ShaderSlotGuard` with balanced streaming refs), restores strand hair masks, geometry shader
     /// indices, bone palettes + cached `pmaps`, VB/MD buffers + LODs + visibility mask, flushes
-    /// GPU VRAM, and releases custom textures!
+    /// GPU VRAM, and defer-retires cloned drawables, morph VBs, and custom textures!
     pub fn restore(&mut self, g: &Game<'_>) {
-        // Restore any double-buffered discrete-VRAM morph `grcVertexBuffer` pointers back to the
-        // original stock `vb_sga` before restoring VB bytes!
-        for pm in &mut self.morph_parts {
-            unsafe { pm.restore_geom_vb() };
-        }
-        // 0. Clear ONLY this ped's render-thread `ped_tex` overrides BEFORE restoring shader slots
-        //    & releasing textures so a simultaneous partner protagonist swap stays 100% intact!
+        // 0. Clear ONLY this ped's render-thread `ped_tex` overrides FIRST so no new render-thread
+        //    draw calls can pick up our cloned drawables or custom textures, while keeping any
+        //    simultaneous partner protagonist swap 100% intact!
         if self.used_ped_tex_hooks {
             crate::ped_tex::set_owner_alt_suppress(self.dh, 0, &[]);
             crate::ped_tex::clear_owner_pack_sg_map(self.dh);
@@ -5718,14 +5730,35 @@ impl EnhancedAvatarSwap {
             self.used_ped_tex_hooks = false;
         }
 
-        // Undo the per-frame re-hides first (only the bits they changed), so the install-time
+        // Restore any double-buffered discrete-VRAM morph `grcVertexBuffer` pointers back to the
+        // original stock `vb_sga` before restoring VB bytes, and hand every retired `MorphGrcVb`
+        // CPU wrapper to `deferred_retire` so dropping `self` never UAFs the render thread!
+        let morph_write_geom = !self.cloned_drws.is_empty() || self.is_live();
+        for pm in &mut self.morph_parts {
+            let retired_vbs = unsafe { pm.restore_geom_vb(morph_write_geom) };
+            for w in retired_vbs {
+                crate::deferred_retire::retire_morph_vb(w);
+            }
+        }
+
+        // Verify `self.dh` still belongs to a live ped in the world before touching any per-ped
+        // `CPedDrawHandler` or `CPedRenderData` memory (prevents writing into a despawned or
+        // recycled partner ped when `partner ... despawned or out of range` triggers restore!).
+        let ped_alive = Self::is_dh_live_in_world(g, self.dh);
+
+        // Undo the per-frame re-hides first (only if the ped is still alive), so the install-time
         // saves below put the true originals back last.
-        self.keep_hidden.restore(self.dh);
+        if ped_alive {
+            self.keep_hidden.restore(self.dh);
+        } else {
+            self.keep_hidden.hand_off();
+        }
 
         // Check whether the original `CPedRenderData` is still live & un-rebuilt before touching
         // any per-`CPedRenderData` or `grmShaderGroup*` pointers (prevents use-after-free when a
-        // ped's outfit was rebuilt before restore!).
-        let same_rd = plausible(self.dh)
+        // ped's outfit was rebuilt or the ped despawned before restore!).
+        let same_rd = ped_alive
+            && plausible(self.dh)
             && render_data_ptrs(self.dh).contains(&self.rd_ptr)
             && crate::live_ptrs::is_readable(self.rd_ptr + nm::RD_COMP_ENTRIES, 8)
             && unsafe { rd::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) } == self.entries_ptr;
@@ -5813,7 +5846,7 @@ impl EnhancedAvatarSwap {
                                 }
                             }
                         }
-                    } else {
+                    } else if ped_alive {
                         let (p, r) = revert_rebuilt_rd_palette(
                             self.dh,
                             sp.comp_idx,
@@ -5858,7 +5891,11 @@ impl EnhancedAvatarSwap {
                 self.gpu_skin_u32_backup.clear();
             }
             unsafe {
-                restore_native_skin_remap_buffers(self.dh, same_rd, &mut self.saved_skin_remap_bufs);
+                restore_native_skin_remap_buffers(
+                    if ped_alive { self.dh } else { 0 },
+                    same_rd,
+                    &mut self.saved_skin_remap_bufs,
+                );
                 restore_active_bone_buffers(same_rd, &mut self.saved_active_bone_bufs);
             }
             for (drw, orig_bm) in self.saved_bucket_masks.drain(..) {
@@ -5967,14 +6004,7 @@ impl EnhancedAvatarSwap {
             }
         }
         for c in self.cloned_drws.drain(..) {
-            unsafe {
-                if c.new_vb_sga != 0 {
-                    let _ = sga_flush::deferred_delete_sga_buffer(c.new_vb_sga);
-                }
-                if c.new_md_sga != 0 {
-                    let _ = sga_flush::deferred_delete_sga_buffer(c.new_md_sga);
-                }
-            }
+            crate::deferred_retire::retire_cloned_host_drawable(c);
         }
         self.parts.clear();
         self.saved_geom_shaders.clear();
@@ -5996,7 +6026,10 @@ impl EnhancedAvatarSwap {
         self.saved_comp_flags.clear();
         self.sga_bufs.clear();
 
-        // 3. Unhold & release custom runtime textures.
+        // 3. Defer unhold & release of custom runtime textures so in-flight D3D12 command lists
+        //    and render-thread `setter_hook` calls finish before `ID3D12Resource`/SRVs are freed.
+        let now_ms = g.now_ms();
+        let held = self.held_dicts;
         for slot in [
             &mut self.pending_diffuse,
             &mut self.pending_bump,
@@ -6007,12 +6040,7 @@ impl EnhancedAvatarSwap {
         .chain(self.pending_neutral.iter_mut())
         {
             if let Some(rt) = slot.take() {
-                if self.held_dicts {
-                    if let Some(d) = rt.dict(g) {
-                        d.hold(g, false);
-                    }
-                }
-                rt.release(g);
+                crate::deferred_retire::retire_runtime_texture(rt, held, now_ms);
             }
         }
         self.held_dicts = false;

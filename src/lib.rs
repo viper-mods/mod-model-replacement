@@ -49,6 +49,7 @@ mod body_packs;
 mod body_shape;
 #[allow(dead_code)]
 mod camera;
+mod deferred_retire;
 mod draw_spy;
 #[allow(dead_code)]
 mod drawable_guard;
@@ -106,7 +107,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.94";
+pub const MOD_VERSION: &str = "0.4.3-beta.95";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -3293,6 +3294,10 @@ pub fn register(m: &mut Mod) {
             ph!(4, s.tick_rule_models(g, dt));
             ph!(5, s.tick_entity_swap(g));
             ph!(6, s.tick_swaps(g));
+            deferred_retire::tick(g, g.now_ms());
+            unsafe {
+                sga_flush::tick_deferred_active_bone_frees();
+            }
             ph!(7, s.tick_lipsync(g));
             ph!(8, s.npcs.tick(g));
             ph!(9, s.body_packs.tick(g));
@@ -3410,6 +3415,7 @@ pub fn register(m: &mut Mod) {
         s.debug_cam_mode = 0;
         s.tick_debug_camera(g);
         s.restore_native_swap(g);
+        deferred_retire::flush_all_on_unload(g);
         s.cached_native_glbs.clear();
         s.release_overlay_hide();
         if s.strip_hide.is_active() {

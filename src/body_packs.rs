@@ -4475,7 +4475,7 @@ fn clothing_clone_aabb_count(geom_count: usize) -> usize {
 /// clones only `rmcDrawable -> lod0 -> grmModel(s) -> grmGeometry(s) -> grcVertexBuffer` with
 /// refitted `ch0` positions via `sga::CreateBuffer`, keeping original `vcl`, `MeshletData`,
 /// `grmShaderGroup`, `m_BoneIds`, and shared NPC drawables 100% untouched!
-struct ClonedClothingDrawable {
+pub(crate) struct ClonedClothingDrawable {
     comp_idx: usize,
     _orig_drw: usize,
     drw: alloc::boxed::Box<AlignedBuf<0x100>>,
@@ -4486,7 +4486,7 @@ struct ClonedClothingDrawable {
     _geoms: Vec<alloc::boxed::Box<AlignedBuf<0x80>>>,
     _vbs: Vec<alloc::boxed::Box<AlignedBuf<0x80>>>,
     _aabbs: Vec<alloc::boxed::Box<[AlignedAabb]>>,
-    new_vb_sgas: Vec<usize>,
+    pub(crate) new_vb_sgas: Vec<usize>,
 }
 
 impl ClonedClothingDrawable {
@@ -4848,21 +4848,10 @@ impl PedPackSwap {
             self.used_ped_tex_hooks = false;
         }
         for c in self.cloned_drws.drain(..) {
-            unsafe {
-                if c.new_vb_sga != 0 {
-                    let _ = sga_flush::deferred_delete_sga_buffer(c.new_vb_sga);
-                }
-                if c.new_md_sga != 0 {
-                    let _ = sga_flush::deferred_delete_sga_buffer(c.new_md_sga);
-                }
-            }
+            crate::deferred_retire::retire_cloned_host_drawable(c);
         }
         for cc in self.cloned_clothing_drws.drain(..) {
-            for vb_sga in cc.new_vb_sgas {
-                if vb_sga != 0 {
-                    unsafe { let _ = sga_flush::deferred_delete_sga_buffer(vb_sga); }
-                }
-            }
+            crate::deferred_retire::retire_cloned_clothing_drawable(cc);
         }
         let cur_dh = ped.map(ped_draw_handler).unwrap_or(self.dh);
         let live_rds = if plausible(cur_dh) {
