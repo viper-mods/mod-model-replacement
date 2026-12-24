@@ -3437,6 +3437,65 @@ pub fn select_clean_body_host_indices(hosts: &[HostFilterInfo], total_tris: usiz
 /// stale secondary `pmap` cache!
 pub const STOCK_PALETTE_MAX_COST_M: f32 = 0.15;
 
+/// Native GTA VI male genital bone IDs (`MH_C_PenisBase..Tip`, `MH_C_Scrotum`,
+/// `MH_L_Testicle`, `MH_R_Testicle`) that must stay active in the host component's bone palette
+/// on male packs / Jason rather than silently falling back to `SKEL_Pelvis`.
+pub const MALE_GENITAL_BONE_IDS: &[u32] = &[
+    joaat_lower("mh_c_penisbase"),
+    joaat_lower("mh_c_penis01"),
+    joaat_lower("mh_c_penis02"),
+    joaat_lower("mh_c_penis03"),
+    joaat_lower("mh_c_penishead"),
+    joaat_lower("mh_c_penistip"),
+    joaat_lower("mh_c_penismid"),
+    joaat_lower("mh_c_scrotum"),
+    joaat_lower("mh_l_testicle"),
+    joaat_lower("mh_r_testicle"),
+];
+
+/// Returns `true` iff `bid` is one of Jason's native GTA VI male genital bones.
+#[inline]
+pub fn is_male_genital_bone_id(bid: u32) -> bool {
+    MALE_GENITAL_BONE_IDS.contains(&bid)
+}
+
+/// Returns `true` when a host component on a male pack / Jason carries vertices weighted to
+/// native male genital bones that are missing from `stock_pal`, so `plan_shared_palette`
+/// patches them in place via `patch_host_palette_in_place` instead of collapsing them onto
+/// `SKEL_Pelvis`. Always `false` for female packs (`is_male_target == false`).
+#[inline]
+pub fn part_needs_male_genital_palette_patch(
+    is_male_target: bool,
+    stock_pal: &[u32],
+    part_needed: &[u32],
+) -> bool {
+    is_male_target
+        && part_needed
+            .iter()
+            .any(|&bid| is_male_genital_bone_id(bid) && !stock_pal.contains(&bid))
+}
+
+/// Returns `true` iff the 18-bone female vulva/canal genital rig should be allocated and skinned.
+///
+/// Strictly disabled for male packs (`PackPedTarget::Male`), male `VMSK` (`MASK_FLAG_MALE_ANATOMY`),
+/// or Jason (`JASON_MODEL_KEY`) so Jason preserves his native GTA VI `MH_C_PenisBase..Tip` +
+/// `MH_C_Scrotum` + `MH_L/R_Testicle` bone skinning. Female VaM behavior is 100% unchanged.
+#[inline]
+pub fn should_enable_genital_rig(
+    solver_active: bool,
+    ped_target: PackPedTarget,
+    vmsk_is_male: bool,
+    model_key: u64,
+) -> bool {
+    if !solver_active {
+        return false;
+    }
+    if ped_target == PackPedTarget::Male || vmsk_is_male || model_key == JASON_MODEL_KEY {
+        return false;
+    }
+    true
+}
+
 /// Returns `true` when `stock_worst_cost` is small enough to use the host's unchanged native
 /// `stock_pal` directly (zero `pmap` / `m_BoneIds` mutation).
 #[inline]
@@ -4111,6 +4170,9 @@ struct CachedBodyPackBuild {
 struct LoadedPackAssets {
     folder_name: String,
     source_dir: String,
+    ped_target: PackPedTarget,
+    /// `true` iff `masks.bin` (`VMSK` v1) header sets `MASK_FLAG_MALE_ANATOMY (1 << 2)`.
+    vmsk_is_male: bool,
     asset: GlbAsset,
     /// Optional per-vertex `GENITALIA_GEOGRAFT (1 << 13)` mask parsed from `masks.bin` (`VMSK` v1).
     vmsk_genitalia: Option<Vec<bool>>,
@@ -5239,6 +5301,15 @@ fn install_pack_on_ped(
 ) -> Result<PedPackSwap, String> {
     let ped_addr = ped.entity().address();
     let model_key = ped_model_key(ped);
+    let is_male_target = loaded.ped_target == PackPedTarget::Male
+        || loaded.vmsk_is_male
+        || model_key == JASON_MODEL_KEY;
+    let genital_rig_enabled = should_enable_genital_rig(
+        genital_rig_enabled,
+        loaded.ped_target,
+        loaded.vmsk_is_male,
+        model_key,
+    );
     let dh = ped_draw_handler(ped);
     let skel = ped_skeleton(ped);
     if !plausible(dh) || !plausible(skel) {
@@ -6953,7 +7024,7 @@ fn install_pack_on_ped(
             let raw_vert_count = asset.positions.len();
             let raw_tri_count = asset.indices.len() / 3;
             let fallback_partition = || {
-                if !was_simplified {
+                if !was_simplified && !is_male_target {
                     if let Some(baked) = crate::vanilla_skin::builtin_vam_detail_mask(
                         raw_vert_count,
                         raw_tri_count,
@@ -6962,7 +7033,7 @@ fn install_pack_on_ped(
                         return (baked, "baked_g2f_mask");
                     }
                 }
-                crate::vanilla_skin::partition_detail_triangles_with_raw_masks(
+                crate::vanilla_skin::partition_detail_triangles_with_raw_masks_and_gender(
                     &pos_bind,
                     &work_indices,
                     &asset.triangle_materials,
@@ -6971,6 +7042,7 @@ fn install_pack_on_ped(
                     vmsk_slice,
                     vmsk_raw_slice,
                     pelvis_pos,
+                    is_male_target,
                 )
             };
             let (dflags, detail_src) = if let Some(ref cbytes) = live_custom_mask_bytes {
@@ -8180,7 +8252,12 @@ fn install_pack_on_ped(
                 })
                 .collect();
 
-            let wants_stock = should_prefer_stock_palette(stock_wc);
+            let wants_stock = should_prefer_stock_palette(stock_wc)
+                && !part_needs_male_genital_palette_patch(
+                    is_male_target,
+                    &cand.stock_pal,
+                    &part_needed,
+                );
             let part_merged_pal = if !cand.pmaps.is_empty() && cand.pal_writable {
                 // Bones at the stock slots this part's vertices use when it keeps the stock palette.
                 let mut stock_used: Vec<u32> = Vec::new();
@@ -12052,22 +12129,23 @@ impl BodyPackManager {
             solid(&format!("mr_bp_{}_nz", pack.folder_name), ZERO_MASK_RGBA),
         ];
 
-        let (vmsk_genitalia, vmsk_raw_bits) = {
+        let (vmsk_genitalia, vmsk_raw_bits, vmsk_is_male) = {
             let dir_u16 = dir_to_u16_with_slash(&pack.source_dir);
             let mask_path = WidePath::join(&[&dir_u16], "masks.bin");
             if let Some(bytes) = viper_rt::sys::read_file(&mask_path, 4 * 1024 * 1024) {
                 (
                     crate::vanilla_skin::parse_vmsk_genitalia_flags(&bytes, asset.positions.len()),
                     crate::soft_surface::parse_vmsk_raw_bits(&bytes, asset.positions.len()),
+                    crate::vanilla_skin::parse_vmsk_is_male(&bytes),
                 )
             } else {
-                (None, None)
+                (None, None, false)
             }
         };
         if let Some(ref gf) = vmsk_genitalia {
             let cnt = gf.iter().filter(|&&b| b).count();
             viper::log!(
-                "body_packs: loaded masks.bin VMSK genitalia geograft mask for '{}' ({cnt}/{} verts)",
+                "body_packs: loaded masks.bin VMSK genitalia geograft mask for '{}' ({cnt}/{} verts, male={vmsk_is_male})",
                 pack.folder_name,
                 gf.len(),
             );
@@ -12076,6 +12154,8 @@ impl BodyPackManager {
         self.cache.push(LoadedPackAssets {
             folder_name: pack.folder_name,
             source_dir: pack.source_dir,
+            ped_target: pack.manifest.ped_target,
+            vmsk_is_male,
             asset,
             vmsk_genitalia,
             vmsk_raw_bits,
@@ -12148,7 +12228,12 @@ impl BodyPackManager {
         let mut install_err: Option<String> = None;
         if let Some(ped) = resolve_target_ped(g, target, pinned_npc_addr, true) {
             let _rc = crate::live_ptrs::ScopedRegionCacheGuard::enter();
-            let genital_rig_enabled = spicy_genital_solver_active(g);
+            let genital_rig_enabled = should_enable_genital_rig(
+                spicy_genital_solver_active(g),
+                self.cache[ci].ped_target,
+                self.cache[ci].vmsk_is_male,
+                ped_model_key(&ped),
+            );
             match install_pack_on_ped(&ped, &mut self.cache[ci], mode, None, genital_rig_enabled) {
                 Ok(mut sw) => {
                     let dbg_uv = self.ensure_debug_uv_tex(g);
@@ -12356,7 +12441,12 @@ impl BodyPackManager {
             }
 
             let swap_present = slot.swap.is_some();
-            let genital_rig_enabled = spicy_genital_solver_active(g);
+            let genital_rig_enabled = should_enable_genital_rig(
+                spicy_genital_solver_active(g),
+                self.cache[ci].ped_target,
+                self.cache[ci].vmsk_is_male,
+                ped_model_key(&ped),
+            );
             let genital_rig_changed = slot
                 .swap
                 .as_ref()
@@ -14115,5 +14205,65 @@ mod tests {
             .into_boxed_slice();
         assert_eq!(aabbs.len(), 11);
         assert_eq!((aabbs.as_ptr() as usize) % 16, 0);
+    }
+
+    #[test]
+    fn genital_rig_enabled_for_female_packs_and_disabled_for_male_or_jason() {
+        // Female pack on Lucia: enabled iff spicy_has_genital_solver is active.
+        assert!(should_enable_genital_rig(true, PackPedTarget::Female, false, LUCIA_MODEL_KEY));
+        assert!(!should_enable_genital_rig(false, PackPedTarget::Female, false, LUCIA_MODEL_KEY));
+        // Unspecified (Any) non-male pack on Lucia or female NPC: enabled when solver active.
+        assert!(should_enable_genital_rig(true, PackPedTarget::Any, false, LUCIA_MODEL_KEY));
+        assert!(should_enable_genital_rig(true, PackPedTarget::Any, false, 0x1234_5678));
+
+        // Male pack (PackPedTarget::Male) ALWAYS disables the 18-bone female genital rig.
+        assert!(!should_enable_genital_rig(true, PackPedTarget::Male, false, JASON_MODEL_KEY));
+        assert!(!should_enable_genital_rig(true, PackPedTarget::Male, false, LUCIA_MODEL_KEY));
+        assert!(!should_enable_genital_rig(true, PackPedTarget::Male, false, 0x1234_5678));
+
+        // Male VMSK (MASK_FLAG_MALE_ANATOMY) ALWAYS disables the 18-bone female genital rig.
+        assert!(!should_enable_genital_rig(true, PackPedTarget::Any, true, LUCIA_MODEL_KEY));
+        assert!(!should_enable_genital_rig(true, PackPedTarget::Female, true, LUCIA_MODEL_KEY));
+
+        // Jason (JASON_MODEL_KEY) ALWAYS disables the 18-bone female genital rig.
+        assert!(!should_enable_genital_rig(true, PackPedTarget::Any, false, JASON_MODEL_KEY));
+        assert!(!should_enable_genital_rig(true, PackPedTarget::Female, false, JASON_MODEL_KEY));
+    }
+
+    #[test]
+    fn male_genital_bones_force_palette_patch_and_preserve_female_stock_behavior() {
+        let pelvis = nm::BONE_PELVIS;
+        let penis_base = joaat_lower("MH_C_PenisBase");
+        let penis_01 = joaat_lower("MH_C_Penis01");
+        let penis_tip = joaat_lower("MH_C_PenisTip");
+        let scrotum = joaat_lower("MH_C_Scrotum");
+        let test_l = joaat_lower("MH_L_Testicle");
+        let test_r = joaat_lower("MH_R_Testicle");
+
+        // Verify hashes match GTA VI 1.0.2.1 Jason skeleton bone IDs.
+        assert_eq!(penis_base, 0x0D37_6C19);
+        assert_eq!(penis_01, 0xF543_6868);
+        assert_eq!(penis_tip, 0x54EE_A5B9);
+        assert_eq!(scrotum, 0x1C71_2675);
+        assert_eq!(test_l, 0x0742_3B04);
+        assert_eq!(test_r, 0x7258_9B5E);
+
+        let stock_pal = vec![pelvis, 100, 101, 102, 103, 104, 105, 106, 107, 108];
+        let part_needed = vec![pelvis, penis_base, penis_01, penis_tip, scrotum, test_l, test_r];
+
+        // Female packs never trigger the male genital palette override.
+        assert!(!part_needs_male_genital_palette_patch(false, &stock_pal, &part_needed));
+        // Male packs / Jason trigger palette patching when any male genital bone is missing.
+        assert!(part_needs_male_genital_palette_patch(true, &stock_pal, &part_needed));
+
+        // Patching in place preserves SKEL_Pelvis at slot 0 and inserts all 6 male genital bones.
+        let patched = patch_host_palette_in_place(&stock_pal, &part_needed)
+            .expect("host palette has enough unused slots for Jason's male genital bones");
+        assert_eq!(patched[0], pelvis);
+        for &bid in &part_needed {
+            assert!(patched.contains(&bid), "patched palette must contain bone {bid:#x}");
+        }
+        // Once all male genital bones are already present in stock_pal, no patch is forced.
+        assert!(!part_needs_male_genital_palette_patch(true, &patched, &part_needed));
     }
 }
