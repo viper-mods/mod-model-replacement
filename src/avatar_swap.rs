@@ -5608,31 +5608,99 @@ impl EnhancedAvatarSwap {
         })
     }
 
-    /// `true` while some render data of the ped behind `dh` still points every host component at
-    /// the drawable the avatar was written into. `false` after an outfit change (the new pieces
-    /// are original clothing, and the avatar is gone from them): build the swap again.
-    pub fn hosts_still_worn(&self, dh: usize) -> bool {
-        if self.host_drws.is_empty() || !plausible(dh) {
-            return true;
+    /// Pure decision helper for `EnhancedAvatarSwap::needs_rebuild_reason`:
+    /// detects BOTH full `CPedRenderData` / `RD_COMP_ENTRIES` rebuilds (e.g. gun or duffel bag
+    /// slung on the back, entering/exiting a bed, script-forced outfit change — where RAGE9
+    /// allocates a fresh `CPedRenderData` while keeping the same base shirt/pants drawable
+    /// pointers, previously fooling `hosts_still_worn` while breaking GPU skin remaps and
+    /// disarming `PACK_MAT_BANKS`!) AND in-place host drawable swaps/clears.
+    #[inline]
+    pub(crate) fn evaluate_render_data_health(
+        installed_dh: usize,
+        installed_rd: usize,
+        installed_entries: usize,
+        cur_dh: usize,
+        live_rds: &[usize],
+        cur_rd_entries: usize,
+        host_drws: &[(usize, usize)],
+        cur_host_drws: &[(usize, usize)],
+    ) -> Option<&'static str> {
+        if host_drws.is_empty() || cur_dh == 0 || live_rds.is_empty() {
+            return None;
         }
-        // Every frame, on the live handler: plain reads of its tables.
+        if cur_dh != installed_dh
+            || !live_rds.contains(&installed_rd)
+            || cur_rd_entries != installed_entries
+        {
+            return Some("render_data_rebuilt");
+        }
+        let mut any_non_null = false;
+        for &(ci, expected_drw) in host_drws {
+            let cur = cur_host_drws
+                .iter()
+                .find(|&&(c, _)| c == ci)
+                .map(|&(_, d)| d)
+                .unwrap_or(0);
+            if cur != 0 {
+                any_non_null = true;
+                if cur != expected_drw {
+                    return Some("host_drawable_changed");
+                }
+            }
+        }
+        if !any_non_null {
+            return Some("hosts_cleared");
+        }
+        None
+    }
+
+    /// Returns `Some(reason)` when RAGE9 has rebuilt `CPedRenderData` / `RD_COMP_ENTRIES`
+    /// (gun/duffel bag slung on back, bed enter/exit, script outfit change) or replaced/cleared
+    /// the host drawables under this custom model, signaling the caller to restore and cleanly
+    /// re-apply once the rebuild settles.
+    pub fn needs_rebuild_reason(&self, dh: usize) -> Option<&'static str> {
+        if self.host_drws.is_empty() || !plausible(dh) {
+            return None;
+        }
         let rds = crate::live_ptrs::render_data_ptrs(dh);
         if rds.is_empty() {
-            return true;
+            return None;
         }
-        rds.iter().any(|&rdp| {
-            let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
-            let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
-            plausible(ep)
-                && self.host_drws.iter().all(|&(ci, drw)| {
-                    // A null slot is a LOD state (`CPedRenderData_BuildCompDrawEntries` clears the
-                    // HD slot while only the low drawable is in), not a new outfit.
-                    ci < cc && {
-                        let cur = unsafe { rd::<usize>(ep + ci * nm::COMP_ENTRY_STRIDE + self.comp_slot) };
-                        cur == 0 || cur == drw
-                    }
-                })
-        })
+        let cur_rd_entries = if rds.contains(&self.rd_ptr) {
+            unsafe { rd::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) }
+        } else {
+            0
+        };
+        let mut cur_host_drws: Vec<(usize, usize)> = Vec::with_capacity(self.host_drws.len());
+        if plausible(cur_rd_entries) && rds.contains(&self.rd_ptr) {
+            let cc = (unsafe { rd::<u32>(self.rd_ptr + nm::RD_COMP_COUNT) } as usize)
+                .min(MAX_PED_COMPONENTS);
+            for &(ci, _) in &self.host_drws {
+                let cur = if ci < cc {
+                    unsafe { rd::<usize>(cur_rd_entries + ci * nm::COMP_ENTRY_STRIDE + self.comp_slot) }
+                } else {
+                    0
+                };
+                cur_host_drws.push((ci, cur));
+            }
+        }
+        Self::evaluate_render_data_health(
+            self.dh,
+            self.rd_ptr,
+            self.entries_ptr,
+            dh,
+            &rds,
+            cur_rd_entries,
+            &self.host_drws,
+            &cur_host_drws,
+        )
+    }
+
+    /// `true` while the ped's `CPedRenderData` and host component drawables are still intact.
+    /// `false` after a `CPedRenderData` rebuild (gun/bag on back, bed, script outfit change) or
+    /// host drawable replacement so the caller cleanly restores and re-applies once settled.
+    pub fn hosts_still_worn(&self, dh: usize) -> bool {
+        self.needs_rebuild_reason(dh).is_none()
     }
 
     /// Collects ONLY the `grmShaderGroup*`s currently live on `dh` (every host component's
@@ -5955,6 +6023,30 @@ impl EnhancedAvatarSwap {
             let same_rd_now = dh_now == self.dh
                 && rds.contains(&self.rd_ptr)
                 && unsafe { rd::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) } == self.entries_ptr;
+            // If RAGE9 replaced any host component's `COMP_SG_HD` in-place (without reallocating
+            // `CPedRenderData`, e.g. accessory/holster shader refresh), immediately refresh
+            // `PACK_SG_BANKS` so `ped_tex::get_comp_hook` keeps routing our isolated cloned
+            // drawable instead of falling back to the vanilla garment!
+            if same_rd_now && self.used_ped_tex_hooks && !self.sg_map_last.is_empty() {
+                let cc = (unsafe { rd::<u32>(self.rd_ptr + nm::RD_COMP_COUNT) } as usize)
+                    .min(MAX_PED_COMPONENTS);
+                let sg_drifted = self.host_drws.iter().any(|&(ci, drw)| {
+                    if ci >= cc {
+                        return false;
+                    }
+                    let cur_sg = unsafe {
+                        rd::<usize>(self.entries_ptr + ci * nm::COMP_ENTRY_STRIDE + nm::COMP_SG_HD)
+                    };
+                    plausible(cur_sg)
+                        && !self
+                            .sg_map_last
+                            .iter()
+                            .any(|&(m_drw, m_sg, _, _, _)| m_drw == drw && m_sg == cur_sg)
+                });
+                if sg_drifted {
+                    self.refresh_sg_map(dh_now);
+                }
+            }
             // The skin-table sync (compare-before-write) runs when the tables moved, after it
             // last wrote, and otherwise every 2 s.
             let now_sync = g.now_ms();
@@ -8176,5 +8268,107 @@ mod tests {
             read_mem(addr, dst)
         });
         assert!(entries_garbage.is_empty());
+    }
+
+    #[test]
+    fn avatar_render_data_health_detects_gun_bag_bed_and_outfit_rebuilds_without_false_positives() {
+        use super::EnhancedAvatarSwap;
+        let dh = 0x2624_885C0;
+        let rd = 0x27DB_EE0D0;
+        let entries = 0x27DC_10000;
+        let hosts = [(4usize, 0x3000_0004usize), (5, 0x3000_0005), (6, 0x3000_0006)];
+
+        // 1. Intact render data + matching host drawables -> healthy (None).
+        assert_eq!(
+            EnhancedAvatarSwap::evaluate_render_data_health(
+                dh,
+                rd,
+                entries,
+                dh,
+                &[rd],
+                entries,
+                &hosts,
+                &hosts,
+            ),
+            None
+        );
+
+        // 2. Single host temporarily LOD-null (cur == 0) while others match -> healthy (None).
+        assert_eq!(
+            EnhancedAvatarSwap::evaluate_render_data_health(
+                dh,
+                rd,
+                entries,
+                dh,
+                &[rd],
+                entries,
+                &hosts,
+                &[(4, 0), (5, 0x3000_0005), (6, 0x3000_0006)],
+            ),
+            None
+        );
+
+        // 3. Gun/duffel bag slung on back or bed enter/exit: RAGE9 allocates a fresh CPedRenderData
+        //    (`rd_new != rd`) while keeping the EXACT same base shirt/pants drawable pointers!
+        //    Previously `hosts_still_worn` returned true while GPU skin remaps + PACK_MAT_BANKS broke.
+        let rd_new = 0x27DB_FF990;
+        assert_eq!(
+            EnhancedAvatarSwap::evaluate_render_data_health(
+                dh,
+                rd,
+                entries,
+                dh,
+                &[rd_new],
+                entries,
+                &hosts,
+                &hosts,
+            ),
+            Some("render_data_rebuilt")
+        );
+
+        // 4. RD_COMP_ENTRIES reallocated on same rd_ptr while host drawables stay identical.
+        assert_eq!(
+            EnhancedAvatarSwap::evaluate_render_data_health(
+                dh,
+                rd,
+                entries,
+                dh,
+                &[rd],
+                entries + 0x2000,
+                &hosts,
+                &hosts,
+            ),
+            Some("render_data_rebuilt")
+        );
+
+        // 5. Mission/script-forced outfit change replaces a host drawable pointer.
+        assert_eq!(
+            EnhancedAvatarSwap::evaluate_render_data_health(
+                dh,
+                rd,
+                entries,
+                dh,
+                &[rd],
+                entries,
+                &hosts,
+                &[(4, 0x3000_9999), (5, 0x3000_0005), (6, 0x3000_0006)],
+            ),
+            Some("host_drawable_changed")
+        );
+
+        // 6. All host drawables cleared (e.g. wardrobe/script strip).
+        assert_eq!(
+            EnhancedAvatarSwap::evaluate_render_data_health(
+                dh,
+                rd,
+                entries,
+                dh,
+                &[rd],
+                entries,
+                &hosts,
+                &[(4, 0), (5, 0), (6, 0)],
+            ),
+            Some("hosts_cleared")
+        );
     }
 }

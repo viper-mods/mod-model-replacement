@@ -107,7 +107,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.112";
+pub const MOD_VERSION: &str = "0.4.3-beta.113";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -2316,18 +2316,22 @@ impl FrontendState {
                 .as_ref()
                 .is_some_and(|(p, path)| *p == dh && *path == assign.glb_path)
             {
-                if swap.hosts_still_worn(dh) {
-                    swap.tick_textures(g, &partner_ped);
-                    return;
+                match swap.needs_rebuild_reason(dh) {
+                    None => {
+                        swap.tick_textures(g, &partner_ped);
+                        return;
+                    }
+                    Some(reason) => {
+                        viper::log!(
+                            "model-replacement: partner {}'s render data/outfit changed ({reason}) under '{}'; rebuilding isolated avatar",
+                            partner_slot.label(),
+                            display_mesh_label(&assign.glb_path),
+                        );
+                        self.avatar_slots[idx]
+                            .rebuild_gate
+                            .arm_cutscene_or_outfit(viper_rt::sys::now_ms());
+                    }
                 }
-                viper::log!(
-                    "model-replacement: partner {}'s outfit changed under '{}'; rebuilding isolated avatar",
-                    partner_slot.label(),
-                    display_mesh_label(&assign.glb_path),
-                );
-                self.avatar_slots[idx]
-                    .rebuild_gate
-                    .arm_cutscene_or_outfit(viper_rt::sys::now_ms());
             }
             self.avatar_slots[idx].restore(g);
         }
@@ -2485,20 +2489,24 @@ impl FrontendState {
                 .as_ref()
                 .is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path)
             {
-                if swap.hosts_still_worn(dh) {
-                    swap.tick_textures(g, &me);
-                    return true;
+                match swap.needs_rebuild_reason(dh) {
+                    None => {
+                        swap.tick_textures(g, &me);
+                        return true;
+                    }
+                    Some(reason) => {
+                        // RAGE9 rebuilt `CPedRenderData` / `RD_COMP_ENTRIES` (gun/duffel bag slung
+                        // on back, bed enter/exit, script outfit change) or swapped host drawables:
+                        // restore cleanly and re-apply once the new render data has settled.
+                        viper::log!(
+                            "model-replacement: the character's render data/outfit changed ({reason}) under '{}'; building the custom model again",
+                            display_mesh_label(&glb_path),
+                        );
+                        self.avatar_slots[pidx]
+                            .rebuild_gate
+                            .arm_cutscene_or_outfit(viper_rt::sys::now_ms());
+                    }
                 }
-                // The outfit was rebuilt under the swap (a clothing change, a reload): the hosts
-                // now hold original clothing. Take the old swap off and build it again on the new
-                // outfit once it has streamed in.
-                viper::log!(
-                    "model-replacement: the character's outfit changed under '{}'; building the custom model again",
-                    display_mesh_label(&glb_path),
-                );
-                self.avatar_slots[pidx]
-                    .rebuild_gate
-                    .arm_cutscene_or_outfit(viper_rt::sys::now_ms());
             }
             self.avatar_slots[pidx].restore(g);
         }
