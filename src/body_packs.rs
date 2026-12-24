@@ -1045,6 +1045,10 @@ const BODY_BONE_IDS: &[u32] = &[
     joaat_lower("skel_r_thigh"),
     joaat_lower("skel_l_calf"),
     joaat_lower("skel_r_calf"),
+    nm::BONE_L_FOOT,
+    nm::BONE_R_FOOT,
+    nm::BONE_L_TOE0,
+    nm::BONE_R_TOE0,
     joaat_lower("skel_l_clavicle"),
     joaat_lower("skel_r_clavicle"),
     joaat_lower("skel_l_upperarm"),
@@ -1092,6 +1096,32 @@ where
     } else {
         ComponentRole::Accessory
     }
+}
+
+/// Refines a `HeadOrHair` classification using the component's decoded bind-space Z bounds
+/// `(z_min, z_max)` and vertex count.
+///
+/// On Jason, lower-body / legs+feet (`comp[2]`, `v=4107, pal=65, z=-1.003..0.074`) can be
+/// misclassified as `HeadOrHair` from bone palette alone. Any substantial component
+/// (`vert_cap >= TARGETED_SLOT_MIN_VERTS`) whose entire geometry lies well below the neck/head
+/// (`z_max < 0.25`) cannot be a head, face, hair, eyes, teeth, or beard — it is `Body`!
+///
+/// Lucia's head (`z ~ 0.50..0.80`), long hair (`z_max >= 0.65`), eyes/lashes/earrings
+/// (`z_max >= 0.55`), Jason's head/beard (`z_max >= 0.60`), and tiny 3-vert placeholder
+/// components (`vert_cap < TARGETED_SLOT_MIN_VERTS`) are 100% untouched.
+pub fn refine_component_role_with_z_bounds(
+    role: ComponentRole,
+    vert_cap: u32,
+    z_bounds: Option<(f32, f32)>,
+) -> ComponentRole {
+    if role == ComponentRole::HeadOrHair && vert_cap >= TARGETED_SLOT_MIN_VERTS {
+        if let Some((z_min, z_max)) = z_bounds {
+            if z_min.is_finite() && z_max.is_finite() && z_max < 0.25 {
+                return ComponentRole::Body;
+            }
+        }
+    }
+    role
 }
 
 /// Returns `true` if skeleton bone `bi` is `ancestor_bi` or any descendant of it in RAGE9's
@@ -5585,6 +5615,79 @@ fn install_pack_on_ped(
                 .map(|bi| is_skel_head_descendant(bi as usize, &parents, head_bi))
                 .unwrap_or(false)
         });
+        // Geometry Z-bound guard: on Jason, lower-body / legs+feet (`comp[2]`, `v=4107`,
+        // `z=-1.003..0.074`) can classify as `HeadOrHair` from palette alone. Any substantial
+        // component whose entire vertex Z range sits below `0.25m` cannot be head/hair/face —
+        // promote it to `Body` so vanilla legs/feet are replaced & sampled for Vanilla Skin!
+        if role == ComponentRole::HeadOrHair
+            && vert_cap >= TARGETED_SLOT_MIN_VERTS
+            && pos_stride == 8
+            && plausible(gd.vb_gpu_addr)
+        {
+            let off0 = try_read::<u32>(vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+            let vn = (vert_cap as usize).min(NECK_MAX_HEAD_VERTS);
+            let mut z_bounds: Option<(f32, f32)> = None;
+            if vn > 0 && readable(gd.vb_gpu_addr, off0 + vn * 8) {
+                let step = (vn / 512).max(1);
+                let mut z_min = f32::MAX;
+                let mut z_max = f32::MIN;
+                let mut any = false;
+                if let Some(tpl) = unsafe { SoaTemplate::from_live(gd.vdecl, gd.vb) } {
+                    let axis_sel = tpl.header_u32[27];
+                    let lo = [
+                        f32::from_bits(tpl.header_u32[24]),
+                        f32::from_bits(tpl.header_u32[25]),
+                        f32::from_bits(tpl.header_u32[26]),
+                    ];
+                    let sc = [
+                        f32::from_bits(tpl.header_u32[28]),
+                        f32::from_bits(tpl.header_u32[29]),
+                        f32::from_bits(tpl.header_u32[30]),
+                    ];
+                    let mut vi = 0usize;
+                    while vi < vn {
+                        if let (Some(w0), Some(w1)) = (
+                            try_read::<u32>(gd.vb_gpu_addr + off0 + vi * 8),
+                            try_read::<u32>(gd.vb_gpu_addr + off0 + vi * 8 + 4),
+                        ) {
+                            let bp = crate::vanilla_skin::decode_rage9_position_bind(
+                                w0, w1, lo, sc, axis_sel,
+                            );
+                            if bp[2].is_finite() {
+                                z_min = z_min.min(bp[2]);
+                                z_max = z_max.max(bp[2]);
+                                any = true;
+                            }
+                        }
+                        vi += step;
+                    }
+                } else {
+                    let mut vi = 0usize;
+                    while vi < vn {
+                        let v = viper::native_mesh::decode_position(gd.vb_gpu_addr, off0, vi);
+                        if v[0].is_finite() {
+                            z_min = z_min.min(v[0]);
+                            z_max = z_max.max(v[0]);
+                            any = true;
+                        }
+                        vi += step;
+                    }
+                }
+                if any {
+                    z_bounds = Some((z_min, z_max));
+                }
+            }
+            let refined = refine_component_role_with_z_bounds(role, vert_cap, z_bounds);
+            if refined != role {
+                if let Some((z_min, z_max)) = z_bounds {
+                    viper::log!(
+                        "body_packs: reclassified comp[{i}] HeadOrHair -> Body (v={vert_cap}, pal={}, z={z_min:.3}..{z_max:.3})",
+                        stock_pal.len(),
+                    );
+                }
+                role = refined;
+            }
+        }
         // Belt-and-suspenders eye/cornea/lash/earring guard: ONLY tiny non-body accessories
         // (`vert_cap < 1000`, `pal <= 16`) sitting inside the head envelope (`>= head_z - 0.08m`)
         // are promoted to `HeadOrHair`, never shirt collars (`pal=122`) or upper-torso garments!
@@ -5743,7 +5846,7 @@ fn install_pack_on_ped(
             let mut is_toenail = false;
             if vert_cap <= 1600 {
                 let mut bb_opt: Option<([f32; 3], [f32; 3])> = None;
-                if let Some(tpl) = (unsafe { SoaTemplate::from_live(gd.vdecl, gd.vb) }) {
+                if let Some(tpl) = unsafe { SoaTemplate::from_live(gd.vdecl, gd.vb) } {
                     let off0 = try_read::<u32>(vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
                     let vn = (vert_cap as usize).min(1600);
                     if plausible(gd.vb_gpu_addr) && readable(gd.vb_gpu_addr, off0 + vn * 8) {
@@ -5877,7 +5980,7 @@ fn install_pack_on_ped(
             && vert_cap >= 500
         {
             if let Some(az) = ankle_z {
-                if let Some(tpl) = (unsafe { SoaTemplate::from_live(gd.vdecl, gd.vb) }) {
+                if let Some(tpl) = unsafe { SoaTemplate::from_live(gd.vdecl, gd.vb) } {
                     let off0 = try_read::<u32>(vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
                     let vn = (vert_cap as usize).min(4096);
                     if vn >= 16 && plausible(gd.vb_gpu_addr) && readable(gd.vb_gpu_addr, off0 + vn * 8) {
@@ -14265,5 +14368,56 @@ mod tests {
         }
         // Once all male genital bones are already present in stock_pal, no patch is forced.
         assert!(!part_needs_male_genital_palette_patch(true, &patched, &part_needed));
+    }
+
+    #[test]
+    fn jason_comp2_lower_body_reclassified_to_body_while_lucia_hair_stays_head_or_hair() {
+        // Jason's comp[2] (legs + feet: v=4107, z=-1.003..0.074) must reclassify to Body.
+        assert_eq!(
+            refine_component_role_with_z_bounds(
+                ComponentRole::HeadOrHair,
+                4107,
+                Some((-1.003, 0.074)),
+            ),
+            ComponentRole::Body
+        );
+        // Lucia's hair (z=0.45..0.82) and long hair hanging to chest (z=0.22..0.78) stay HeadOrHair.
+        assert_eq!(
+            refine_component_role_with_z_bounds(
+                ComponentRole::HeadOrHair,
+                8983,
+                Some((0.45, 0.82)),
+            ),
+            ComponentRole::HeadOrHair
+        );
+        assert_eq!(
+            refine_component_role_with_z_bounds(
+                ComponentRole::HeadOrHair,
+                6400,
+                Some((0.22, 0.78)),
+            ),
+            ComponentRole::HeadOrHair
+        );
+        // Jason's actual head (z=0.507..0.816) and beard/face skin (z=0.609..0.651) stay HeadOrHair.
+        assert_eq!(
+            refine_component_role_with_z_bounds(
+                ComponentRole::HeadOrHair,
+                3611,
+                Some((0.609, 0.651)),
+            ),
+            ComponentRole::HeadOrHair
+        );
+        // Tiny 3-vert placeholder components stay HeadOrHair regardless of Z.
+        assert_eq!(
+            refine_component_role_with_z_bounds(
+                ComponentRole::HeadOrHair,
+                3,
+                Some((-0.50, 0.0)),
+            ),
+            ComponentRole::HeadOrHair
+        );
+        // Foot/toe-only palettes classify directly as Body via BODY_BONE_IDS.
+        let foot_pal = [nm::BONE_L_FOOT, nm::BONE_R_FOOT, nm::BONE_L_TOE0];
+        assert_eq!(classify_component_slot(&foot_pal, 1200), ComponentRole::Body);
     }
 }

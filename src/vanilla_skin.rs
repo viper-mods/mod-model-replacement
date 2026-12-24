@@ -609,9 +609,9 @@ pub fn partition_detail_triangles_with_raw_masks(
 /// - When `is_male_anatomy == false` (all female VaM packs), executes the exact female
 ///   `VAGINA_CANAL`/`LABIA_MINORA` isolation path unchanged.
 /// - When `is_male_anatomy == true` (`MASK_FLAG_MALE_ANATOMY` / `PackPedTarget::Male` /
-///   `JASON_MODEL_KEY`), bypasses the female vulva/canal geometric cutout and keeps male
-///   `GENITALIA_GEOGRAFT` triangles (`>= 2` flagged vertices) on VaM detail while projecting
-///   Jason's torso, pubis, thighs, and glutes cleanly onto his vanilla skin.
+///   `JASON_MODEL_KEY`), returns 0 detail triangles so ALL male triangles (including
+///   `GENITALIA_GEOGRAFT` penis & scrotum) stay on Jason's real vanilla skin hosts rather than
+///   routing onto a flat synthetic VaM diffuse texture.
 #[allow(clippy::too_many_arguments)]
 pub fn partition_detail_triangles_with_raw_masks_and_gender(
     pos_bind: &[[f32; 3]],
@@ -631,6 +631,9 @@ pub fn partition_detail_triangles_with_raw_masks_and_gender(
     const VMSK_MUCOSA: u16 = VMSK_LABIA_MINORA | VMSK_CLITORIS | VMSK_VAGINA_CANAL;
     let tri_count = indices.len() / 3;
     let mut is_detail = vec![false; tri_count];
+    if is_male_anatomy {
+        return (is_detail, "male_vanilla_all");
+    }
     let mut by_mat = 0usize;
     for ti in 0..tri_count {
         if let Some(&mi) = tri_mats.get(ti) {
@@ -649,22 +652,6 @@ pub fn partition_detail_triangles_with_raw_masks_and_gender(
         // Neck-seam bevel appends collar vertices at the end of `pos_bind` (never genitalia), so
         // `gflags.len() <= pos_bind.len()` matches cleanly even after `+55v` bevel extrusion!
         if !gflags.is_empty() && gflags.len() <= pos_bind.len() {
-            if is_male_anatomy {
-                let mut hits = 0usize;
-                for (ti, tri) in indices.chunks_exact(3).enumerate() {
-                    let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                    let gcnt = (i0 < gflags.len() && gflags[i0]) as usize
-                        + (i1 < gflags.len() && gflags[i1]) as usize
-                        + (i2 < gflags.len() && gflags[i2]) as usize;
-                    if gcnt >= 2 {
-                        is_detail[ti] = true;
-                        hits += 1;
-                    }
-                }
-                if hits > 0 {
-                    return (is_detail, "masks_bin_male");
-                }
-            } else {
             // Measure the geograft's own bind-space crotch floor (`geo_z_min`), frontmost
             // pubis surface (`geo_y_min`, `-Y` = forward), and lateral center (`geo_x_mid`).
             // Restrict VaM detail strictly to true inner genitalia so the entire front pubis,
@@ -811,7 +798,6 @@ pub fn partition_detail_triangles_with_raw_masks_and_gender(
             }
             if hits > 0 {
                 return (is_detail, "masks_bin");
-            }
             }
         }
     }
@@ -3654,48 +3640,82 @@ mod tests {
     }
 
     #[test]
-    fn male_anatomy_vmsk_keeps_penis_scrotum_detail_and_torso_vanilla_without_affecting_female() {
-        // 4 triangles (12 verts):
-        // Tri 0: Anterior penis shaft (front -Y, wide X=0.025) — female filter would reject as pubis/side!
-        // Tri 1: Scrotum (low Z, wide X=0.030) — female filter would reject outside 1.2mm cleft!
-        // Tri 2: Weld triangle with only 1 geograft vert + 2 torso verts -> stays vanilla!
-        // Tri 3: Torso/pubis (0 geograft verts) -> stays vanilla!
+    fn male_anatomy_keeps_all_triangles_on_vanilla_skin_while_female_keeps_detail_isolation() {
+        // 5 triangles (15 verts): penis shaft (Q3), scrotum (Q1), 1-vert weld (Q2), 2 torso tris (Q0).
+        // `q3_tris.len() * 4 < tri_count` (`1 * 4 < 5`) triggers `vam_q3_uv` on female packs.
         let pos: Vec<[f32; 3]> = vec![
             [-0.025, -0.14, 0.05], [0.025, -0.14, 0.05], [0.0, -0.18, 0.06], // Tri 0: penis shaft
             [-0.030, -0.05, 0.00], [0.030, -0.05, 0.00], [0.0, -0.04, 0.02], // Tri 1: scrotum
             [0.0, -0.08, 0.07],    [-0.05, -0.09, 0.09], [0.05, -0.09, 0.09], // Tri 2: 1-vert weld
-            [-0.08, -0.10, 0.25],  [0.08, -0.10, 0.25],  [0.0, -0.10, 0.35], // Tri 3: torso
+            [-0.08, -0.10, 0.25],  [0.08, -0.10, 0.25],  [0.0, -0.10, 0.35], // Tri 3: torso A
+            [-0.08, -0.10, 0.35],  [0.08, -0.10, 0.35],  [0.0, -0.10, 0.45], // Tri 4: torso B
         ];
-        let idx: Vec<u32> = (0..12).collect();
-        let mut vmsk = Vec::with_capacity(32 + 12 * 8);
+        let idx: Vec<u32> = (0..15).collect();
+        // Include Q3 UVs that trigger `vam_q3_uv` on female packs (like simplified Matthew).
+        let uvs: Vec<[f32; 2]> = vec![
+            [0.75, 0.75], [0.76, 0.75], [0.75, 0.76], // Q3 (genitals)
+            [0.75, 0.25], [0.76, 0.25], [0.75, 0.26], // Q1
+            [0.25, 0.75], [0.26, 0.75], [0.25, 0.76], // Q2
+            [0.25, 0.25], [0.26, 0.25], [0.25, 0.26], // Q0
+            [0.25, 0.25], [0.26, 0.25], [0.25, 0.26], // Q0
+        ];
+        let mut vmsk = Vec::with_capacity(32 + 15 * 8);
         vmsk.extend_from_slice(b"VMSK");
         vmsk.extend_from_slice(&1u16.to_le_bytes());
         vmsk.extend_from_slice(&((1u16 << 1) | MASK_FLAG_MALE_ANATOMY).to_le_bytes());
-        vmsk.extend_from_slice(&12u32.to_le_bytes());
+        vmsk.extend_from_slice(&15u32.to_le_bytes());
         vmsk.resize(32, 0);
-        // Male packs tag only GENITALIA_GEOGRAFT (1 << 13) on penis/scrotum verts (0..6 and vert 6).
-        for vi in 0..12 {
+        for vi in 0..15 {
             let bits: u16 = if vi <= 6 { 1 << 13 } else { 0 };
             vmsk.extend_from_slice(&bits.to_le_bytes());
             vmsk.extend_from_slice(&[0u8; 6]);
         }
         assert!(parse_vmsk_is_male(&vmsk));
-        let gflags = parse_vmsk_genitalia_flags(&vmsk, 12).expect("male geograft flags");
+        let gflags = parse_vmsk_genitalia_flags(&vmsk, 15).expect("male geograft flags");
+
+        // Male anatomy (with VMSK and Q3 UVs): 0 detail_tris so entire body + penis uses Jason's vanilla skin.
         let (flags_male, src_male) = partition_detail_triangles_with_raw_masks_and_gender(
             &pos,
             &idx,
             &[],
             &[],
-            &[],
+            &uvs,
             Some(&gflags),
             None,
             [0.0, 0.0, 0.0],
             true,
         );
-        assert_eq!(src_male, "masks_bin_male");
-        assert!(flags_male[0], "anterior male penis shaft must stay VaM detail");
-        assert!(flags_male[1], "male scrotum must stay VaM detail");
-        assert!(!flags_male[2], "1-vert weld triangle must stay Jason vanilla skin");
-        assert!(!flags_male[3], "torso/pubis must stay Jason vanilla skin");
+        assert_eq!(src_male, "male_vanilla_all");
+        assert_eq!(flags_male.iter().filter(|&&d| d).count(), 0);
+
+        // Male anatomy (simplified mesh, vmsk=None, Q3 UVs present): still 0 detail_tris!
+        let (flags_male_simp, src_male_simp) = partition_detail_triangles_with_raw_masks_and_gender(
+            &pos,
+            &idx,
+            &[],
+            &[],
+            &uvs,
+            None,
+            None,
+            [0.0, 0.0, 0.0],
+            true,
+        );
+        assert_eq!(src_male_simp, "male_vanilla_all");
+        assert_eq!(flags_male_simp.iter().filter(|&&d| d).count(), 0);
+
+        // Female anatomy (is_male_anatomy == false) with Q3 UVs still isolates detail identically!
+        let (flags_fem, src_fem) = partition_detail_triangles_with_raw_masks_and_gender(
+            &pos,
+            &idx,
+            &[],
+            &[],
+            &uvs,
+            None,
+            None,
+            [0.0, 0.0, 0.0],
+            false,
+        );
+        assert_eq!(src_fem, "vam_q3_uv");
+        assert_eq!(flags_fem, vec![true, false, false, false, false]);
     }
 }
