@@ -1266,10 +1266,10 @@ const MIN_FABRIC_CLEARANCE: f32 = 0.0012;
 /// Glute dome clearance (`2.2 mm`) — hugs fishnet tights & thongs tightly around the butt while
 /// clearing curved glute triangles.
 const MIN_GLUTE_CLEARANCE: f32 = 0.0022;
-/// Breast / bust dome clearance (`14.0 mm`, ramping to `16.0 mm` at the nipple apex) so coarse
+/// Breast / bust dome clearance (`16.0 mm`, ramping to `20.0 mm` at the nipple apex) so coarse
 /// bikini cups and tops clear full convex VaM breasts & posed gravity sag without clipping!
-const MIN_BREAST_CLEARANCE: f32 = 0.0140;
-const MIN_NIPPLE_APEX_CLEARANCE: f32 = 0.0160;
+const MIN_BREAST_CLEARANCE: f32 = 0.0160;
+const MIN_NIPPLE_APEX_CLEARANCE: f32 = 0.0200;
 /// Maximum outward garment inflation (`10.5 cm`).
 const MAX_REFIT_OUT: f32 = 0.105;
 /// Maximum inward garment conformance (`2.8 cm`, pulling loose waistbands gently onto a slimmer
@@ -1822,10 +1822,10 @@ pub fn refit_clothing_geometry_ex(
             continue;
         }
         let p = add3(canon_pos[c], cur[c]);
-        if p[2] < 0.14 || p[2] > 0.44 || p[1] >= -0.02 || p[0].abs() > 0.22 {
+        if p[2] < 0.10 || p[2] > 0.46 || p[1] >= 0.02 || p[0].abs() > 0.22 {
             continue;
         }
-        if let Some(y_front) = vam_body.front_chest_min_y(p[0], p[2], 0.015) {
+        if let Some(y_front) = vam_body.front_chest_min_y(p[0], p[2], 0.022) {
             let clearance = region_fabric_clearance(p, [0.0, -1.0, 0.0]);
             let target_y = y_front - clearance;
             if p[1] > target_y {
@@ -1857,7 +1857,7 @@ pub fn refit_clothing_geometry_ex(
                 (pa[1] + pb[1] + pc[1]) / 3.0,
                 (pa[2] + pb[2] + pc[2]) / 3.0,
             ];
-            if cent[2] < 0.14 || cent[2] > 0.44 || cent[1] >= -0.02 || cent[0].abs() > 0.22 {
+            if cent[2] < 0.10 || cent[2] > 0.46 || cent[1] >= 0.02 || cent[0].abs() > 0.22 {
                 continue;
             }
             let samples = [
@@ -1868,7 +1868,7 @@ pub fn refit_clothing_geometry_ex(
             ];
             let mut min_dy = 0.0f32;
             for sp in samples {
-                if let Some(y_front) = vam_body.front_chest_min_y(sp[0], sp[2], 0.015) {
+                if let Some(y_front) = vam_body.front_chest_min_y(sp[0], sp[2], 0.022) {
                     let clearance = region_fabric_clearance(sp, [0.0, -1.0, 0.0]);
                     let target_y = y_front - clearance;
                     if sp[1] > target_y {
@@ -2284,7 +2284,7 @@ pub fn copy_bone_weights_into_vb(
         || !vam_body.has_skinning()
         || st16 != 4
         || fmt16 != 28
-        || (st20 != 4 && st20 != 16)
+        || (st20 != 4 && st20 != 8 && st20 != 16)
         || off16 < 128
         || off20 < 128
         || off16.checked_add(vn * 4).is_none_or(|e| e > vb_bytes.len())
@@ -2302,12 +2302,34 @@ pub fn copy_bone_weights_into_vb(
     // Map bone_id hash -> palette index in O(log P) via BTreeMap.
     let mut pal_lookup: BTreeMap<u32, u16> = BTreeMap::new();
     for (pi, &bid) in garment_palette.iter().enumerate() {
-        if pi <= u16::MAX as usize && (st20 == 16 || pi <= u8::MAX as usize) {
+        if pi <= u16::MAX as usize && (st20 != 4 || pi <= u8::MAX as usize) {
             pal_lookup.entry(bid).or_insert(pi as u16);
         }
     }
     if pal_lookup.is_empty() {
         return BoneWeightCopyStats::default();
+    }
+    // Alias VaM secondary breast bones (`SEC_*_Breast`, `BM_*_Bot_Breast`) onto whichever breast
+    // bone (`BM_L_Breast` / `BM_R_Breast` / `SEC_*`) is present in the garment's palette so
+    // bikini tops adopt live breast-bone motion instead of skipping (`mapped_w < 0.50`)!
+    const L_BREAST_FAMILY: [u32; 4] = [
+        crate::body_packs::joaat_lower("bm_l_breast"),
+        crate::body_packs::joaat_lower("sec_l_full_breast"),
+        crate::body_packs::joaat_lower("sec_l_mid_breast"),
+        crate::body_packs::joaat_lower("bm_l_bot_breast"),
+    ];
+    const R_BREAST_FAMILY: [u32; 4] = [
+        crate::body_packs::joaat_lower("bm_r_breast"),
+        crate::body_packs::joaat_lower("sec_r_full_breast"),
+        crate::body_packs::joaat_lower("sec_r_mid_breast"),
+        crate::body_packs::joaat_lower("bm_r_bot_breast"),
+    ];
+    for fam in [&L_BREAST_FAMILY, &R_BREAST_FAMILY] {
+        if let Some(target_pi) = fam.iter().find_map(|b| pal_lookup.get(b).copied()) {
+            for &b in fam {
+                pal_lookup.entry(b).or_insert(target_pi);
+            }
+        }
     }
 
     // Weld garment vertices at 1.0 mm so UV-seam twins receive bit-identical bone weights.
@@ -2442,6 +2464,8 @@ pub fn copy_bone_weights_into_vb(
                 }
                 let pidx = if st20 == 4 {
                     vb_bytes[i_at + k] as u16
+                } else if st20 == 8 {
+                    u16::from_le_bytes([vb_bytes[i_at + k * 2], vb_bytes[i_at + k * 2 + 1]])
                 } else {
                     let b = &vb_bytes[i_at + k * 4..i_at + k * 4 + 4];
                     u32::from_le_bytes([b[0], b[1], b[2], b[3]]).min(u16::MAX as u32) as u16
@@ -2472,6 +2496,10 @@ pub fn copy_bone_weights_into_vb(
         if st20 == 4 {
             for k in 0..4 {
                 vb_bytes[i_at + k] = out_i[k].min(255) as u8;
+            }
+        } else if st20 == 8 {
+            for k in 0..4 {
+                vb_bytes[i_at + k * 2..i_at + k * 2 + 2].copy_from_slice(&out_i[k].to_le_bytes());
             }
         } else {
             for k in 0..4 {
@@ -4147,11 +4175,11 @@ mod tests {
             c_glute * 1000.0
         );
 
-        // 4. Breast / nipple apex -> 16.0 mm clearance so bikini cups never clip at the breast!
+        // 4. Breast / nipple apex -> 20.0 mm clearance so bikini cups never clip at the breast!
         let c_nipple = region_fabric_clearance([0.09, -0.15, 0.28], [0.0, -1.0, 0.0]);
         assert!(
-            (c_nipple - 0.0160).abs() < 1e-4,
-            "breast nipple apex clearance should be 16.0 mm, got {:.2} mm",
+            (c_nipple - 0.0200).abs() < 1e-4,
+            "breast nipple apex clearance should be 20.0 mm, got {:.2} mm",
             c_nipple * 1000.0
         );
     }
@@ -4228,5 +4256,40 @@ mod tests {
             cup_cent_y <= -0.172,
             "coarse bikini cup (even with inverted lining normal) must clear nipple (-0.160) by >=12mm, got y={cup_cent_y:.4}"
         );
+
+        // 3. Breast-bone family aliasing + `st20 == 8` (4 x u16 indices): VaM breast skinned to
+        //    `sec_l_full_breast` copies cleanly onto a bikini top whose palette only contains
+        //    `bm_l_breast` (instead of skipping with `w_copy = 0/0`!).
+        let bm_l = crate::body_packs::joaat_lower("bm_l_breast");
+        let sec_l = crate::body_packs::joaat_lower("sec_l_full_breast");
+        let spine3 = crate::body_packs::joaat_lower("skel_spine3");
+        let bust_grid_skinned = BodySurfaceGrid::build_from_flat_indices_with_skinning(
+            &bust_vam_pos,
+            &bust_vam_nrm,
+            &[0, 1, 2],
+            vec![[sec_l, spine3, 0, 0]; 3],
+            vec![[0.80, 0.20, 0.0, 0.0]; 3],
+        );
+        let gar_pal = [spine3, bm_l];
+        let mut vb8 = vec![0u8; 256];
+        // off16=128 (3*4=12 bytes), off20=160 (3*8=24 bytes, st20=8)
+        let wstats = copy_bone_weights_into_vb(
+            &mut vb8,
+            128,
+            4,
+            28,
+            160,
+            8,
+            0,
+            0,
+            &gar_pal,
+            &[[0.09, -0.175, 0.28], [0.085, -0.175, 0.275], [0.095, -0.175, 0.285]],
+            &[[0.0, -1.0, 0.0]; 3],
+            &bust_grid_skinned,
+            Some(-0.88),
+        );
+        assert_eq!(wstats.copied_verts, 3, "all 3 bikini cup verts must adopt aliased breast weight");
+        let dom_idx = u16::from_le_bytes([vb8[160], vb8[161]]);
+        assert_eq!(dom_idx, 1, "dominant bone must be pal[1] (bm_l_breast)");
     }
 }

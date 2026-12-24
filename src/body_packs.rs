@@ -7879,6 +7879,7 @@ fn install_pack_on_ped(
             let mut comp_nrm_upd = 0usize;
             let mut comp_w_copied = 0usize;
             let mut comp_w_blended = 0usize;
+            let mut comp_w_skipped = 0usize;
             let mut comp_out_mm = 0.0f32;
             let mut comp_in_mm = 0.0f32;
 
@@ -8183,6 +8184,7 @@ fn install_pack_on_ped(
                                     );
                                     comp_w_copied += wstats.copied_verts;
                                     comp_w_blended += wstats.blended_verts;
+                                    comp_w_skipped += wstats.skipped_unmapped_verts;
                                 }
                                 comp_geoms_refit.push((dg.mi, dg.gi, new_vb, blo, bhi));
                                 comp_moved += geom_moved;
@@ -8219,8 +8221,21 @@ fn install_pack_on_ped(
             }
 
             if !comp_geoms_refit.is_empty() {
+                let (mut y_lo, mut y_hi, mut z_lo, mut z_hi) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+                for p in &comp_orig_pos {
+                    if p[1].is_finite() && p[2].is_finite() {
+                        y_lo = y_lo.min(p[1]);
+                        y_hi = y_hi.max(p[1]);
+                        z_lo = z_lo.min(p[2]);
+                        z_hi = z_hi.max(p[2]);
+                    }
+                }
+                let (st16_0, fmt16_0, st20_0) = decoded_geoms
+                    .first()
+                    .map(|g| (g.st16, g.fmt16, g.st20))
+                    .unwrap_or((0, 0, 0));
                 viper::log!(
-                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), opaque_geoms={opaque_geom_cnt}/{total_geom_cnt}, has_cloth={}, bmask={bmask0:#x}, moved={}v, nrm_upd={}, w_copy={}/{}, out_max={:.1}mm, in_max={:.1}mm)",
+                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), opaque_geoms={opaque_geom_cnt}/{total_geom_cnt}, has_cloth={}, bmask={bmask0:#x}, y={y_lo:.2}..{y_hi:.2}, z={z_lo:.2}..{z_hi:.2}, st16={st16_0}/f{fmt16_0}/st20={st20_0}, moved={}v, nrm_upd={}, w_copy={}/{}(skip={comp_w_skipped}), out_max={:.1}mm, in_max={:.1}mm)",
                     cc.idx,
                     comp_geoms_refit.len(),
                     cc.has_cloth,
