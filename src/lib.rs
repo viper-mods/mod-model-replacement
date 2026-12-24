@@ -107,7 +107,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.115";
+pub const MOD_VERSION: &str = "0.4.3-beta.116";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -697,15 +697,25 @@ struct CachedNativeGlb {
 struct LaunchGate {
     settled_frames: u32,
     ready: bool,
+    /// Separate native-mesh readiness counter that settles on `probed && has_live_ped &&
+    /// has_components` even during cutscenes (isolated cloned drawables + `evaluate_restore_safety`
+    /// are cutscene-safe, while `fallback_d3d12` / `overlay_hide` still wait for `world_settled`).
+    native_settled_frames: u32,
+    native_ready: bool,
 }
 
 impl LaunchGate {
     const fn new() -> Self {
-        Self { settled_frames: 0, ready: false }
+        Self {
+            settled_frames: 0,
+            ready: false,
+            native_settled_frames: 0,
+            native_ready: false,
+        }
     }
 
-    /// Advances the gate by one tick and returns whether external `.glb` / `.vrm` application is
-    /// safe to run.
+    /// Advances the gate by one tick and returns whether non-cutscene overlay/fallback rendering
+    /// is safe to run.
     fn tick(
         &mut self,
         probed: bool,
@@ -713,6 +723,16 @@ impl LaunchGate {
         has_live_ped: bool,
         has_components: bool,
     ) -> bool {
+        if probed && has_live_ped && has_components {
+            if !self.native_ready {
+                self.native_settled_frames = self.native_settled_frames.saturating_add(1);
+                if self.native_settled_frames >= LAUNCH_SETTLE_FRAMES {
+                    self.native_ready = true;
+                }
+            }
+        } else {
+            self.native_settled_frames = 0;
+        }
         if !probed || cutscene_active || !has_live_ped || !has_components {
             self.settled_frames = 0;
             return self.ready && !cutscene_active && has_live_ped;
@@ -724,6 +744,11 @@ impl LaunchGate {
             }
         }
         self.ready
+    }
+
+    #[inline]
+    fn is_native_ready(&self, has_live_ped: bool, has_components: bool) -> bool {
+        self.native_ready && has_live_ped && has_components
     }
 
     #[cfg(test)]
@@ -926,13 +951,17 @@ const MAX_CACHED_NATIVE_GLBS: usize = 4;
 const PARTNER_PROTAGONIST_MAX_DIST_SQ: f32 = 150.0 * 150.0;
 
 /// Returns `true` when `tick_native_mesh` should run on this frame.
-/// Once a custom `.glb`/`.vrm` swap is already active on the live protagonist, keep ticking it
-/// right through cutscenes (matching GTA V / FiveM and `body_packs`) so seamless/in-world
-/// cutscenes never revert to vanilla Jason or stall on post-cutscene rebuilds. Brand-new installs
-/// still wait for `world_settled` (non-cutscene gameplay).
+/// Isolated cloned drawables (`EnhancedAvatarSwap` + `evaluate_restore_safety`) run safely inside
+/// cutscenes once the ped has live streamed components (`native_ready`), so custom `.glb`/`.vrm`
+/// models load and rebuild live during cutscenes instead of waiting for gameplay to resume.
 #[inline]
-fn should_tick_native_mesh(world_settled: bool, has_live_ped: bool, has_active_swap: bool) -> bool {
-    world_settled || (has_active_swap && has_live_ped)
+fn should_tick_native_mesh(
+    world_settled: bool,
+    native_ready: bool,
+    has_live_ped: bool,
+    has_active_swap: bool,
+) -> bool {
+    world_settled || (has_live_ped && (has_active_swap || native_ready))
 }
 
 struct FrontendState {
@@ -2327,18 +2356,9 @@ impl FrontendState {
                     }
                     Some(reason) => {
                         let now_ms = viper_rt::sys::now_ms();
-                        if g.cutscene_active() {
-                            // Never tear down the custom avatar mid-cutscene when RAGE9 changes
-                            // outfits: keep original pieces hidden & refresh shader routing in
-                            // place, and defer any full rebuild until gameplay resumes.
-                            swap.tick_cutscene_keepalive(dh);
-                            self.avatar_slots[idx]
-                                .rebuild_gate
-                                .arm_cutscene_or_outfit(now_ms);
-                            return;
-                        }
+                        let ctx = if g.cutscene_active() { " (cutscene)" } else { "" };
                         viper::log!(
-                            "model-replacement: partner {}'s render data/outfit changed ({reason}) under '{}'; rebuilding isolated avatar",
+                            "model-replacement: partner {}'s render data/outfit changed ({reason}{ctx}) under '{}'; rebuilding isolated avatar",
                             partner_slot.label(),
                             display_mesh_label(&assign.glb_path),
                         );
@@ -2351,9 +2371,6 @@ impl FrontendState {
             self.avatar_slots[idx].restore(g);
         }
 
-        if g.cutscene_active() {
-            return;
-        }
         let now_ms = viper_rt::sys::now_ms();
         if self.avatar_slots[idx].rebuild_gate.tick(now_ms) {
             return;
@@ -2525,21 +2542,13 @@ impl FrontendState {
                     }
                     Some(reason) => {
                         let now_ms = viper_rt::sys::now_ms();
-                        if g.cutscene_active() {
-                            // Never tear down the custom avatar mid-cutscene when RAGE9 changes
-                            // outfits: keep original pieces hidden & refresh shader routing in
-                            // place, and defer any full rebuild until gameplay resumes.
-                            swap.tick_cutscene_keepalive(dh);
-                            self.avatar_slots[pidx]
-                                .rebuild_gate
-                                .arm_cutscene_or_outfit(now_ms);
-                            return true;
-                        }
-                        // RAGE9 rebuilt `CPedRenderData` / `RD_COMP_ENTRIES` (gun/duffel bag slung
-                        // on back, bed enter/exit, script outfit change) or swapped host drawables:
-                        // restore cleanly and re-apply once the new render data has settled.
+                        let ctx = if g.cutscene_active() { " (cutscene)" } else { "" };
+                        // RAGE9 rebuilt `CPedRenderData` / `RD_COMP_ENTRIES` (cutscene outfit
+                        // change, gun/duffel bag slung on back, bed enter/exit, script outfit
+                        // change) or swapped host drawables: restore safely (`evaluate_restore_safety`)
+                        // and re-apply once the new render data has settled (even mid-cutscene!).
                         viper::log!(
-                            "model-replacement: the character's render data/outfit changed ({reason}) under '{}'; building the custom model again",
+                            "model-replacement: the character's render data/outfit changed ({reason}{ctx}) under '{}'; building the custom model again",
                             display_mesh_label(&glb_path),
                         );
                         self.avatar_slots[pidx]
@@ -2559,12 +2568,6 @@ impl FrontendState {
             self.restore_native_swap(g);
         }
 
-        // Defer *new* installs while a cutscene is active (e.g. opening cutscene or right after a
-        // cutscene genuinely rebuilt the ped's outfit) so allocation/upload runs once gameplay resumes.
-        if g.cutscene_active() {
-            return false;
-        }
-
         let now_ms = viper_rt::sys::now_ms();
         if self.avatar_slots[pidx].rebuild_gate.tick(now_ms) {
             return false;
@@ -2574,6 +2577,11 @@ impl FrontendState {
         }
 
         if self.avatar_slots[pidx].failed_ped == Some(ped_ptr) || self.native_swap_failed_ped == Some(ped_ptr) {
+            return false;
+        }
+        // Only install when the protagonist actually has streamed component drawables (skips
+        // 0-drawable dummy peds during black-screen cutscene fades / loading transitions).
+        if viper::native_mesh::ped_component_drawables(&me).is_empty() {
             return false;
         }
 
@@ -3412,9 +3420,10 @@ pub fn register(m: &mut Mod) {
                 has_live_ped,
                 has_components,
             );
+            let native_ready = s.launch_gate.is_native_ready(has_live_ped, has_components);
             crate::live_ptrs::phase(10, viper_rt::sys::now_us().saturating_sub(gate_t0));
             let has_active_swap = s.has_any_active_native_swap();
-            let native_active = if should_tick_native_mesh(world_settled, has_live_ped, has_active_swap) {
+            let native_active = if should_tick_native_mesh(world_settled, native_ready, has_live_ped, has_active_swap) {
                 ph!(11, s.tick_native_mesh(g))
             } else {
                 false
@@ -9477,15 +9486,31 @@ mod tests {
     }
 
     #[test]
-    fn should_tick_native_mesh_keeps_active_swap_through_cutscenes_but_defers_new_installs() {
+    fn should_tick_native_mesh_allows_cutscene_installs_once_native_ready() {
         // Active swap on a live ped stays alive right through a cutscene (world_settled=false).
-        assert!(should_tick_native_mesh(false, true, true));
-        // No live ped -> do not tick even if swap exists.
-        assert!(!should_tick_native_mesh(false, false, true));
-        // No active swap during cutscene / pre-settle -> wait for world_settled.
-        assert!(!should_tick_native_mesh(false, true, false));
+        assert!(should_tick_native_mesh(false, false, true, true));
+        // No live ped -> never tick even if swap or native_ready is true.
+        assert!(!should_tick_native_mesh(false, true, false, true));
+        assert!(!should_tick_native_mesh(false, true, false, false));
+        // Pre-settle / loading screen (world_settled=false, native_ready=false, no swap) -> defer!
+        assert!(!should_tick_native_mesh(false, false, true, false));
+        // Cutscene with live streamed ped (world_settled=false, native_ready=true) -> ALLOWED to
+        // install and rebuild isolated cloned avatars right inside cutscenes!
+        assert!(should_tick_native_mesh(false, true, true, false));
         // Settled gameplay -> tick normally to install/maintain swap.
-        assert!(should_tick_native_mesh(true, true, false));
+        assert!(should_tick_native_mesh(true, true, true, false));
+
+        // Verify LaunchGate unlocks `is_native_ready` during a cutscene once probed + live ped
+        // with components settles for LAUNCH_SETTLE_FRAMES, while keeping `world_settled` false
+        // for fallback overlay rendering.
+        let mut gate = LaunchGate::new();
+        for _ in 0..(LAUNCH_SETTLE_FRAMES - 1) {
+            assert!(!gate.tick(true, true, true, true));
+            assert!(!gate.is_native_ready(true, true));
+        }
+        assert!(!gate.tick(true, true, true, true)); // still false for fallback overlay during cutscene
+        assert!(gate.is_native_ready(true, true)); // unlocked for isolated cloned native avatars!
+        assert!(!gate.is_native_ready(true, false)); // blocked if components vanish during fade
     }
 
     #[test]

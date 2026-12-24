@@ -5658,42 +5658,6 @@ impl EnhancedAvatarSwap {
         None
     }
 
-    /// Lightweight (< 0.1 ms) cutscene keepalive called when `g.cutscene_active()` is true and
-    /// RAGE9 changed outfits / rebuilt `CPedRenderData` mid-cutscene. Instead of tearing down the
-    /// custom avatar and reverting to vanilla for the entire cutscene, we keep original pieces
-    /// hidden and refresh the live shader-group / cloned-drawable routing table in place.
-    pub fn tick_cutscene_keepalive(&mut self, dh: usize) {
-        if !plausible(dh) {
-            return;
-        }
-        let _ = self.keep_hidden.enforce(dh, &self.hosts);
-        if self.used_ped_tex_hooks {
-            self.refresh_sg_map(dh);
-            let rds = crate::live_ptrs::render_data_ptrs(dh);
-            for &rdp in &rds {
-                let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
-                let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize)
-                    .min(MAX_PED_COMPONENTS);
-                if !plausible(ep) {
-                    continue;
-                }
-                for &h in &self.hosts {
-                    if h < cc {
-                        let head = unsafe {
-                            rd::<usize>(
-                                ep + h * nm::COMP_ENTRY_STRIDE
-                                    + crate::ped_tex::RENDER_ENTRY_ALT_LIST,
-                            )
-                        };
-                        if plausible(head) {
-                            crate::ped_tex::note_alt_list(head, h);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Returns `Some(reason)` when RAGE9 has rebuilt `CPedRenderData` / `RD_COMP_ENTRIES`
     /// (gun/duffel bag slung on back, bed enter/exit, script outfit change) or replaced/cleared
     /// the host drawables under this custom model, signaling the caller to restore and cleanly
