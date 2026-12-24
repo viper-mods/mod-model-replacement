@@ -2023,4 +2023,154 @@ mod tests {
         clear_owner_pack_mat_lender(jason_dh);
         set_owner_alt_suppress(jason_dh, 0, &[]);
     }
+
+    #[test]
+    fn dual_owner_install_reapply_and_restore_preserves_all_four_tables() {
+        let _g = GLOBAL_LOCK.lock().unwrap();
+        let owner_a = 0x2624_886C0; // Jason
+        let owner_b = 0x2624_885C0; // Lucia
+        let rd_a1 = 0x27DB_D1EF0;
+        let rd_a2 = 0x27DB_D9990;
+        let rd_b = 0x27DB_EE0D0;
+        let mask_a: u64 = (1 << 10) | (1 << 2) | (1 << 6);
+        let mask_b: u64 = (1 << 9) | (1 << 7) | (1 << 8);
+        let alt_a_head = 0x1D00_A10000;
+        let alt_a_head2 = 0x1D00_A20000;
+        let alt_b_head = 0x1D00_B10000;
+
+        // Clean slate
+        clear_owner_pack_sg_map(owner_a);
+        clear_owner_pack_sg_map(owner_b);
+        clear_owner_pack_mat_lender(owner_a);
+        clear_owner_pack_mat_lender(owner_b);
+        set_owner_alt_suppress(owner_a, 0, &[]);
+        set_owner_alt_suppress(owner_b, 0, &[]);
+
+        // 1. Install A (Jason)
+        set_owner_pack_sg_drw_entry_map(
+            owner_a,
+            &[
+                (0x3100_0010, 0x4100_0010, 0, 0x5100_0010, 0),
+                (0x3100_0002, 0x4100_0002, 0, 0x5100_0002, 0),
+                (0x3100_0006, 0x4100_0006, 0, 0x5100_0006, 0),
+            ],
+        );
+        set_owner_pack_mat_lender(
+            owner_a,
+            owner_a,
+            rd_a1,
+            10,
+            &[(owner_a, 10, false), (owner_a, 2, true), (owner_a, 6, true)],
+        );
+        set_owner_alt_suppress(owner_a, mask_a, &[]);
+        begin_alt_snapshot();
+        assert!(note_alt_list(alt_a_head, 10));
+
+        // 2. Install B (Lucia) -> BOTH A and B must remain active in all 4 tables!
+        set_owner_pack_sg_drw_entry_map(
+            owner_b,
+            &[
+                (0x3200_0009, 0x4200_0009, 0, 0x5200_0009, 0),
+                (0x3200_0007, 0x4200_0007, 0, 0x5200_0007, 0),
+                (0x3200_0008, 0x4200_0008, 0, 0x5200_0008, 0),
+            ],
+        );
+        set_owner_pack_mat_lender(
+            owner_b,
+            owner_b,
+            rd_b,
+            9,
+            &[(owner_b, 9, false), (owner_b, 7, true), (owner_b, 8, true)],
+        );
+        set_owner_alt_suppress(owner_b, mask_b, &[]);
+        begin_alt_snapshot();
+        assert!(note_alt_list(alt_b_head, 9));
+
+        // Verify both active in PACK_SG_BANKS, PACK_MAT_BANKS, ALT_HOST_MASK, ALT_LIST_BANKS
+        {
+            let sg_bank = &PACK_SG_BANKS[PACK_SG_ACTIVE.load(Ordering::Acquire) & 1];
+            let sg_n = sg_bank.count.load(Ordering::Acquire);
+            let clones: alloc::vec::Vec<usize> = (0..sg_n).map(|i| sg_bank.slots[i][3].load(Relaxed)).collect();
+            assert!(clones.contains(&0x5100_0010) && clones.contains(&0x5100_0002) && clones.contains(&0x5100_0006));
+            assert!(clones.contains(&0x5200_0009) && clones.contains(&0x5200_0007) && clones.contains(&0x5200_0008));
+
+            let mat_bank = &PACK_MAT_BANKS[PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1];
+            let ln = mat_bank.lender_count.load(Ordering::Acquire);
+            let lenders: alloc::vec::Vec<(usize, usize)> = (0..ln)
+                .map(|i| (mat_bank.lenders[i][0].load(Relaxed), mat_bank.lenders[i][1].load(Relaxed)))
+                .collect();
+            assert!(lenders.contains(&(owner_a, rd_a1)));
+            assert!(lenders.contains(&(owner_b, rd_b)));
+
+            let mask = ALT_HOST_MASK.load(Ordering::Acquire) as u64;
+            assert_eq!(mask & (mask_a | mask_b), mask_a | mask_b);
+            assert_eq!(alt_list_host(alt_a_head), Some(10));
+            assert_eq!(alt_list_host(alt_b_head), Some(9));
+        }
+
+        // 3. Re-apply A (same owner_a, new cloned drws & rd_a2) -> B stays intact, zero slot leaks!
+        set_owner_pack_sg_drw_entry_map(
+            owner_a,
+            &[(0x3100_0010, 0x4100_0010, 0, 0x5100_9999, 0)],
+        );
+        set_owner_pack_mat_lender(owner_a, owner_a, rd_a2, 10, &[(owner_a, 10, false)]);
+        set_owner_alt_suppress(owner_a, 1u64 << 10, &[]);
+        begin_alt_snapshot();
+        assert!(note_alt_list(alt_a_head2, 10));
+        assert!(!note_alt_list(alt_b_head, 9)); // B's head is still present!
+
+        {
+            let sg_bank = &PACK_SG_BANKS[PACK_SG_ACTIVE.load(Ordering::Acquire) & 1];
+            let sg_n = sg_bank.count.load(Ordering::Acquire);
+            let a_slots = (0..sg_n).filter(|&i| sg_bank.slots[i][5].load(Relaxed) == owner_a).count();
+            let b_slots = (0..sg_n).filter(|&i| sg_bank.slots[i][5].load(Relaxed) == owner_b).count();
+            assert_eq!(a_slots, 1, "re-applying A must replace A's old slots without leaking");
+            assert_eq!(b_slots, 3, "re-applying A must leave B's slots intact");
+
+            let mat_bank = &PACK_MAT_BANKS[PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1];
+            let ln = mat_bank.lender_count.load(Ordering::Acquire);
+            let a_lenders: alloc::vec::Vec<usize> = (0..ln)
+                .filter(|&i| mat_bank.lenders[i][4].load(Relaxed) == owner_a)
+                .map(|i| mat_bank.lenders[i][1].load(Relaxed))
+                .collect();
+            let b_lenders: alloc::vec::Vec<usize> = (0..ln)
+                .filter(|&i| mat_bank.lenders[i][4].load(Relaxed) == owner_b)
+                .map(|i| mat_bank.lenders[i][1].load(Relaxed))
+                .collect();
+            assert_eq!(a_lenders, alloc::vec![rd_a2]);
+            assert_eq!(b_lenders, alloc::vec![rd_b]);
+
+            assert_eq!(alt_list_host(alt_a_head2), Some(10));
+            assert_eq!(alt_list_host(alt_b_head), Some(9));
+        }
+
+        // 4. Restore A -> B remains 100% intact across all 4 tables!
+        clear_owner_pack_sg_map(owner_a);
+        clear_owner_pack_mat_lender(owner_a);
+        set_owner_alt_suppress(owner_a, 0, &[]);
+
+        {
+            let sg_bank = &PACK_SG_BANKS[PACK_SG_ACTIVE.load(Ordering::Acquire) & 1];
+            let sg_n = sg_bank.count.load(Ordering::Acquire);
+            assert_eq!((0..sg_n).filter(|&i| sg_bank.slots[i][5].load(Relaxed) == owner_a).count(), 0);
+            assert_eq!((0..sg_n).filter(|&i| sg_bank.slots[i][5].load(Relaxed) == owner_b).count(), 3);
+
+            let mat_bank = &PACK_MAT_BANKS[PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1];
+            let ln = mat_bank.lender_count.load(Ordering::Acquire);
+            assert_eq!((0..ln).filter(|&i| mat_bank.lenders[i][4].load(Relaxed) == owner_a).count(), 0);
+            assert_eq!((0..ln).filter(|&i| mat_bank.lenders[i][4].load(Relaxed) == owner_b).count(), 1);
+
+            let mask = ALT_HOST_MASK.load(Ordering::Acquire) as u64;
+            assert_eq!(mask & mask_b, mask_b);
+            assert_eq!(mask & mask_a, 0);
+            assert_eq!(alt_list_host(alt_b_head), Some(9));
+        }
+
+        // 5. Restore B -> cleanly empty
+        clear_owner_pack_sg_map(owner_b);
+        clear_owner_pack_mat_lender(owner_b);
+        set_owner_alt_suppress(owner_b, 0, &[]);
+        assert_eq!(ALT_HOST_MASK.load(Ordering::Acquire), 0);
+        assert_eq!(alt_list_host(alt_b_head), None);
+    }
 }

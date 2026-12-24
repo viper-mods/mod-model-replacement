@@ -5029,14 +5029,33 @@ impl PedPackSwap {
     /// rebuilt, discards stale shader-group backups without touching freed heap memory and also
     /// reverts the NEW `CPedRenderData`'s cached `pmaps` from `merged_u16` back to `orig_u16` so
     /// the subsequent reapply finds `pmaps=1/1`!
+    fn cleanup_despawned(&mut self) {
+        crate::soft_surface::clear_surface(self.ped_addr);
+        if self.used_ped_tex_hooks {
+            ped_tex::set_owner_alt_suppress(self.dh, 0, &[]);
+            ped_tex::clear_owner_pack_sg_map(self.dh);
+            ped_tex::clear_owner_pack_mat_lender(self.dh);
+            for &sg in &self.host_sgs {
+                ped_tex::clear_pack_sg(sg);
+            }
+            self.used_ped_tex_hooks = false;
+        }
+        for c in self.cloned_drws.drain(..) {
+            crate::deferred_retire::retire_cloned_host_drawable(c);
+        }
+        for cc in self.cloned_clothing_drws.drain(..) {
+            crate::deferred_retire::retire_cloned_clothing_drawable(cc);
+        }
+    }
+
     fn restore_for_ped(&mut self, ped: Option<&Ped<'_>>) {
         // Clear published soft-body surface under the seqlock FIRST before freeing any GPU buffers!
         crate::soft_surface::clear_surface(self.ped_addr);
         let was_live = self.is_live();
         if self.used_ped_tex_hooks {
-            ped_tex::set_alt_suppress(0, &[]);
-            ped_tex::set_pack_sg_map(&[]);
-            ped_tex::set_pack_mat_lender(0, 0, 0, &[]);
+            ped_tex::set_owner_alt_suppress(self.dh, 0, &[]);
+            ped_tex::clear_owner_pack_sg_map(self.dh);
+            ped_tex::clear_owner_pack_mat_lender(self.dh);
             for &sg in &self.host_sgs {
                 ped_tex::clear_pack_sg(sg);
             }
@@ -9779,11 +9798,13 @@ fn install_pack_on_ped(
     };
 
     if used_ped_tex_hooks {
-        ped_tex::set_pack_sg_drw_entry_map(&pack_sg_overrides);
+        ped_tex::set_owner_pack_sg_drw_entry_map(dh, &pack_sg_overrides);
         if let Some(lcomp) = mat_lender_comp {
-            ped_tex::set_pack_mat_lender(dh, rd_ptr, lcomp, &pack_mat_targets);
+            ped_tex::set_owner_pack_mat_lender(dh, dh, rd_ptr, lcomp, &pack_mat_targets);
         } else if !pack_mat_targets.is_empty() {
-            ped_tex::set_pack_mat_lender(dh, rd_ptr, 0, &pack_mat_targets);
+            ped_tex::set_owner_pack_mat_lender(dh, dh, rd_ptr, 0, &pack_mat_targets);
+        } else {
+            ped_tex::clear_owner_pack_mat_lender(dh);
         }
         if !cloned_drws.is_empty() || !cloned_clothing_drws.is_empty() {
             let cloth_comps: Vec<usize> = cloned_clothing_drws.iter().map(|c| c.comp_idx).collect();
@@ -9793,7 +9814,7 @@ fn install_pack_on_ped(
             // Pass `&[]` for `host_drws` so we ONLY suppress this ped's per-ped `alt_list` heads
             // (`*(entry + 0x50)`) for BOTH body hosts AND refitted `ClonedClothingDrawable`s, and
             // NEVER suppress the shared `orig_drw` on nearby NPCs!
-            ped_tex::set_alt_suppress(host_mask, &[]);
+            ped_tex::set_owner_alt_suppress(dh, host_mask, &[]);
             ped_tex::begin_alt_snapshot();
             let mut noted_alt = 0usize;
             for rdp in render_data_ptrs(dh) {
@@ -9821,6 +9842,8 @@ fn install_pack_on_ped(
                 ped_tex::get_comp_hook_active(),
                 ped_tex::alt_hook_active(),
             );
+        } else {
+            ped_tex::set_owner_alt_suppress(dh, 0, &[]);
         }
     }
 
@@ -11252,7 +11275,6 @@ fn refresh_swap_alt_lists_fast(swap: &mut PedPackSwap, dh: usize) {
     {
         return;
     }
-    ped_tex::begin_alt_snapshot();
     for rdp in crate::live_ptrs::render_data_ptrs(dh) {
         let ep = unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_ENTRIES) as *const usize) };
         let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize)
@@ -12755,13 +12777,20 @@ impl BodyPackManager {
         // - If `CPedRenderData` just rebuilt (`!is_same_render_data`), bypass the 100 ms throttle
         //   immediately so fast-cache rebind runs on Frame 0 instead of flashing vanilla for 6–12 frames!
         let mut urgent_rebind = false;
+        let mut alt_snapshot_started = false;
         for target in TargetSlot::ALL {
             if let Some(slot) = self.slots[target.index()].as_mut() {
                 if let Some(ref mut sw) = slot.swap {
                     if let Some(ped) = resolve_target_ped(g, target, slot.pinned_npc_addr, false) {
                         let cur_dh = crate::live_ptrs::ped_draw_handler(&ped);
                         if sw.is_same_render_data(cur_dh) {
-                            if sw.used_ped_tex_hooks && !sw.cloned_drws.is_empty() {
+                            if sw.used_ped_tex_hooks
+                                && (!sw.cloned_drws.is_empty() || !sw.cloned_clothing_drws.is_empty())
+                            {
+                                if !alt_snapshot_started {
+                                    ped_tex::begin_alt_snapshot();
+                                    alt_snapshot_started = true;
+                                }
                                 refresh_swap_alt_lists_fast(sw, cur_dh);
                             }
                         } else {
@@ -12794,7 +12823,14 @@ impl BodyPackManager {
             };
 
             let Some(ped) = resolve_target_ped(g, target, slot.pinned_npc_addr, false) else {
-                slot.swap = None;
+                if let Some(mut old) = slot.swap.take() {
+                    let old_ped = old.ped_addr;
+                    old.cleanup_despawned();
+                    let _ = g.emit(
+                        "mr:body_pack_changed",
+                        viper::Args::new().with(old_ped as i64).with(false),
+                    );
+                }
                 continue;
             };
             let ped_addr = ped.entity().address();

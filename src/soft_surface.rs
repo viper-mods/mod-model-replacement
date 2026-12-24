@@ -113,17 +113,22 @@ pub struct MrBodySurfaceDesc {
 // external readers follow the seqlock protocol.
 unsafe impl Sync for MrBodySurfaceDesc {}
 
+/// Maximum simultaneous peds with published soft-body surfaces / genital rigs (e.g. Jason + Lucia + NPCs).
+pub const MR_MAX_SOFT_PEDS: usize = 8;
+
 struct SurfaceCell(UnsafeCell<MrBodySurfaceDesc>);
 unsafe impl Sync for SurfaceCell {}
 
-static SURFACE_DESC: SurfaceCell = SurfaceCell(UnsafeCell::new(MrBodySurfaceDesc {
-    generation: AtomicU32::new(0),
-    abi_ver: MR_BODY_SURFACE_ABI_VER as u32,
-    part_count: 0,
-    _pad0: 0,
-    ped_addr: 0,
-    parts: [MrBodyPartDesc::empty(); MR_BODY_SURFACE_MAX_PARTS],
-}));
+static SURFACE_DESCS: [SurfaceCell; MR_MAX_SOFT_PEDS] = [const {
+    SurfaceCell(UnsafeCell::new(MrBodySurfaceDesc {
+        generation: AtomicU32::new(0),
+        abi_ver: MR_BODY_SURFACE_ABI_VER as u32,
+        part_count: 0,
+        _pad0: 0,
+        ped_addr: 0,
+        parts: [MrBodyPartDesc::empty(); MR_BODY_SURFACE_MAX_PARTS],
+    }))
+}; MR_MAX_SOFT_PEDS];
 
 /// Owned CPU backing storage for one published part's reference arrays.
 pub struct SoftPartBacking {
@@ -148,7 +153,8 @@ pub struct SoftPartBacking {
 struct BackingCell(UnsafeCell<Vec<SoftPartBacking>>);
 unsafe impl Sync for BackingCell {}
 
-static SURFACE_BACKING: BackingCell = BackingCell(UnsafeCell::new(Vec::new()));
+static SURFACE_BACKINGS: [BackingCell; MR_MAX_SOFT_PEDS] =
+    [const { BackingCell(UnsafeCell::new(Vec::new())) }; MR_MAX_SOFT_PEDS];
 
 /// Formats a compact per-part region-mask summary for diagnostics logging on install.
 pub fn summarize_regions(parts: &[SoftPartBacking]) -> String {
@@ -178,13 +184,33 @@ pub fn summarize_regions(parts: &[SoftPartBacking]) -> String {
 }
 
 /// Publishes a live body pack's per-part soft-body surface descriptors under the seqlock.
-/// Returns the stable pointer to `MrBodySurfaceDesc`.
+/// Returns the stable pointer to that ped's `MrBodySurfaceDesc` slot.
 pub fn publish_surface(ped_addr: usize, mut parts: Vec<SoftPartBacking>) -> usize {
     if parts.len() > MR_BODY_SURFACE_MAX_PARTS {
         parts.truncate(MR_BODY_SURFACE_MAX_PARTS);
     }
     unsafe {
-        let desc = &mut *SURFACE_DESC.0.get();
+        let mut slot_idx = 0usize;
+        let mut found = false;
+        for i in 0..MR_MAX_SOFT_PEDS {
+            let d = &*SURFACE_DESCS[i].0.get();
+            if d.ped_addr == ped_addr {
+                slot_idx = i;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            for i in 0..MR_MAX_SOFT_PEDS {
+                let d = &*SURFACE_DESCS[i].0.get();
+                if d.ped_addr == 0 && d.part_count == 0 {
+                    slot_idx = i;
+                    break;
+                }
+            }
+        }
+
+        let desc = &mut *SURFACE_DESCS[slot_idx].0.get();
         // Enter write section: even -> odd.
         let prev = desc.generation.load(Ordering::Relaxed);
         let odd = (prev + 1) | 1;
@@ -193,7 +219,7 @@ pub fn publish_surface(ped_addr: usize, mut parts: Vec<SoftPartBacking>) -> usiz
 
         // Move new backing into static storage first so its heap addresses are stable,
         // keeping the old backing alive until after the seqlock closes.
-        let backing_slot = &mut *SURFACE_BACKING.0.get();
+        let backing_slot = &mut *SURFACE_BACKINGS[slot_idx].0.get();
         let old_backing = core::mem::replace(backing_slot, parts);
 
         desc.abi_ver = MR_BODY_SURFACE_ABI_VER as u32;
@@ -231,30 +257,32 @@ pub fn publish_surface(ped_addr: usize, mut parts: Vec<SoftPartBacking>) -> usiz
 }
 
 /// Clears the published soft-body surface under the seqlock (when restoring/unloading/rebuilding).
-/// Pass `ped_addr = 0` to clear unconditionally, or a specific ped address to clear only if it matches.
+/// Pass `ped_addr = 0` to clear all slots unconditionally, or a specific ped address to clear only its slot.
 pub fn clear_surface(ped_addr: usize) {
     unsafe {
-        let desc = &mut *SURFACE_DESC.0.get();
-        if ped_addr != 0 && desc.ped_addr != ped_addr {
-            return;
+        for i in 0..MR_MAX_SOFT_PEDS {
+            let desc = &mut *SURFACE_DESCS[i].0.get();
+            if ped_addr != 0 && desc.ped_addr != ped_addr {
+                continue;
+            }
+            if desc.ped_addr == 0 && desc.part_count == 0 {
+                continue;
+            }
+            let prev = desc.generation.load(Ordering::Relaxed);
+            let odd = (prev + 1) | 1;
+            desc.generation.store(odd, Ordering::Release);
+            fence(Ordering::SeqCst);
+
+            desc.ped_addr = 0;
+            desc.part_count = 0;
+            desc.parts = [MrBodyPartDesc::empty(); MR_BODY_SURFACE_MAX_PARTS];
+
+            fence(Ordering::SeqCst);
+            desc.generation.store(odd.wrapping_add(1), Ordering::Release);
+
+            let backing_slot = &mut *SURFACE_BACKINGS[i].0.get();
+            backing_slot.clear();
         }
-        if desc.ped_addr == 0 && desc.part_count == 0 {
-            return;
-        }
-        let prev = desc.generation.load(Ordering::Relaxed);
-        let odd = (prev + 1) | 1;
-        desc.generation.store(odd, Ordering::Release);
-        fence(Ordering::SeqCst);
-
-        desc.ped_addr = 0;
-        desc.part_count = 0;
-        desc.parts = [MrBodyPartDesc::empty(); MR_BODY_SURFACE_MAX_PARTS];
-
-        fence(Ordering::SeqCst);
-        desc.generation.store(odd.wrapping_add(1), Ordering::Release);
-
-        let backing_slot = &mut *SURFACE_BACKING.0.get();
-        backing_slot.clear();
     }
     clear_genital_rig(ped_addr);
 }
@@ -302,21 +330,43 @@ unsafe impl Sync for MrGenitalRigDesc {}
 struct GenitalRigCell(UnsafeCell<MrGenitalRigDesc>);
 unsafe impl Sync for GenitalRigCell {}
 
-static GENITAL_RIG_DESC: GenitalRigCell = GenitalRigCell(UnsafeCell::new(MrGenitalRigDesc {
-    generation: AtomicU32::new(0),
-    abi_ver: MR_GENITAL_RIG_ABI_VER as u32,
-    bone_count: 0,
-    _pad0: 0,
-    ped_addr: 0,
-    bones: [MrGenitalBoneSlot::empty(); MR_GENITAL_RIG_MAX_BONES],
-}));
+static GENITAL_RIG_DESCS: [GenitalRigCell; MR_MAX_SOFT_PEDS] = [const {
+    GenitalRigCell(UnsafeCell::new(MrGenitalRigDesc {
+        generation: AtomicU32::new(0),
+        abi_ver: MR_GENITAL_RIG_ABI_VER as u32,
+        bone_count: 0,
+        _pad0: 0,
+        ped_addr: 0,
+        bones: [MrGenitalBoneSlot::empty(); MR_GENITAL_RIG_MAX_BONES],
+    }))
+}; MR_MAX_SOFT_PEDS];
 
 /// Publishes the 18-bone GPU-skinned genital rig descriptor under its seqlock.
 /// Only bumps `generation` when `ped_addr` or any bone slot actually changed.
 pub fn publish_genital_rig(ped_addr: usize, slots: &[MrGenitalBoneSlot]) -> usize {
     let n = slots.len().min(MR_GENITAL_RIG_MAX_BONES);
     unsafe {
-        let desc = &mut *GENITAL_RIG_DESC.0.get();
+        let mut slot_idx = 0usize;
+        let mut found = false;
+        for i in 0..MR_MAX_SOFT_PEDS {
+            let d = &*GENITAL_RIG_DESCS[i].0.get();
+            if d.ped_addr == ped_addr {
+                slot_idx = i;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            for i in 0..MR_MAX_SOFT_PEDS {
+                let d = &*GENITAL_RIG_DESCS[i].0.get();
+                if d.ped_addr == 0 && d.bone_count == 0 {
+                    slot_idx = i;
+                    break;
+                }
+            }
+        }
+
+        let desc = &mut *GENITAL_RIG_DESCS[slot_idx].0.get();
         let prev = desc.generation.load(Ordering::Acquire);
         if (prev & 1) == 0
             && desc.ped_addr == ped_addr
@@ -344,26 +394,29 @@ pub fn publish_genital_rig(ped_addr: usize, slots: &[MrGenitalBoneSlot]) -> usiz
 }
 
 /// Clears the published genital rig descriptor under its seqlock.
+/// Pass `ped_addr = 0` to clear all slots, or a specific ped address to clear only its slot.
 pub fn clear_genital_rig(ped_addr: usize) {
     unsafe {
-        let desc = &mut *GENITAL_RIG_DESC.0.get();
-        if ped_addr != 0 && desc.ped_addr != ped_addr {
-            return;
-        }
-        if desc.ped_addr == 0 && desc.bone_count == 0 {
-            return;
-        }
-        let prev = desc.generation.load(Ordering::Relaxed);
-        let odd = (prev + 1) | 1;
-        desc.generation.store(odd, Ordering::Release);
-        fence(Ordering::SeqCst);
+        for i in 0..MR_MAX_SOFT_PEDS {
+            let desc = &mut *GENITAL_RIG_DESCS[i].0.get();
+            if ped_addr != 0 && desc.ped_addr != ped_addr {
+                continue;
+            }
+            if desc.ped_addr == 0 && desc.bone_count == 0 {
+                continue;
+            }
+            let prev = desc.generation.load(Ordering::Relaxed);
+            let odd = (prev + 1) | 1;
+            desc.generation.store(odd, Ordering::Release);
+            fence(Ordering::SeqCst);
 
-        desc.ped_addr = 0;
-        desc.bone_count = 0;
-        desc.bones = [MrGenitalBoneSlot::empty(); MR_GENITAL_RIG_MAX_BONES];
+            desc.ped_addr = 0;
+            desc.bone_count = 0;
+            desc.bones = [MrGenitalBoneSlot::empty(); MR_GENITAL_RIG_MAX_BONES];
 
-        fence(Ordering::SeqCst);
-        desc.generation.store(odd.wrapping_add(1), Ordering::Release);
+            fence(Ordering::SeqCst);
+            desc.generation.store(odd.wrapping_add(1), Ordering::Release);
+        }
     }
 }
 
@@ -373,16 +426,17 @@ pub fn get_genital_rig_for_ped(ped_addr: i64) -> (i64, i64) {
         return (MR_GENITAL_RIG_ABI_VER, 0);
     }
     unsafe {
-        let desc = &*GENITAL_RIG_DESC.0.get();
-        let g = desc.generation.load(Ordering::Acquire);
-        if (g & 1) != 0 {
-            return (MR_GENITAL_RIG_ABI_VER, 0);
+        for i in 0..MR_MAX_SOFT_PEDS {
+            let desc = &*GENITAL_RIG_DESCS[i].0.get();
+            let g = desc.generation.load(Ordering::Acquire);
+            if (g & 1) != 0 {
+                continue;
+            }
+            if desc.ped_addr == ped_addr as usize && desc.bone_count > 0 {
+                return (MR_GENITAL_RIG_ABI_VER, desc as *const MrGenitalRigDesc as i64);
+            }
         }
-        if desc.ped_addr == ped_addr as usize && desc.bone_count > 0 {
-            (MR_GENITAL_RIG_ABI_VER, desc as *const MrGenitalRigDesc as i64)
-        } else {
-            (MR_GENITAL_RIG_ABI_VER, 0)
-        }
+        (MR_GENITAL_RIG_ABI_VER, 0)
     }
 }
 
@@ -1113,16 +1167,17 @@ pub fn get_surface_for_ped(ped_addr: i64) -> (i64, i64) {
         return (MR_BODY_SURFACE_ABI_VER, 0);
     }
     unsafe {
-        let desc = &*SURFACE_DESC.0.get();
-        let g = desc.generation.load(Ordering::Acquire);
-        if (g & 1) != 0 {
-            return (MR_BODY_SURFACE_ABI_VER, 0);
+        for i in 0..MR_MAX_SOFT_PEDS {
+            let desc = &*SURFACE_DESCS[i].0.get();
+            let g = desc.generation.load(Ordering::Acquire);
+            if (g & 1) != 0 {
+                continue;
+            }
+            if desc.ped_addr == ped_addr as usize && desc.part_count > 0 {
+                return (MR_BODY_SURFACE_ABI_VER, desc as *const MrBodySurfaceDesc as i64);
+            }
         }
-        if desc.ped_addr == ped_addr as usize && desc.part_count > 0 {
-            (MR_BODY_SURFACE_ABI_VER, desc as *const MrBodySurfaceDesc as i64)
-        } else {
-            (MR_BODY_SURFACE_ABI_VER, 0)
-        }
+        (MR_BODY_SURFACE_ABI_VER, 0)
     }
 }
 
@@ -1136,27 +1191,30 @@ pub fn flush_soft_surface(ped_addr: i64, part_mask: i64) -> bool {
         return false;
     }
     unsafe {
-        let desc = &*SURFACE_DESC.0.get();
-        let g0 = desc.generation.load(Ordering::Acquire);
-        if (g0 & 1) != 0 || desc.ped_addr != ped_addr as usize || desc.part_count == 0 {
-            return false;
-        }
-        let n = (desc.part_count as usize).min(MR_BODY_SURFACE_MAX_PARTS);
-        let flush_all = part_mask == 0 || part_mask == -1;
-        let mut touched = false;
-        for i in 0..n {
-            let p = desc.parts[i];
-            let bit_i = 1i64.checked_shl(i as u32).unwrap_or(0);
-            let bit_comp = 1i64.checked_shl(p.comp_idx).unwrap_or(0);
-            let selected = flush_all || ((part_mask & bit_i) != 0) || ((part_mask & bit_comp) != 0);
-            if !selected || p.vb_sga == 0 {
+        for slot_idx in 0..MR_MAX_SOFT_PEDS {
+            let desc = &*SURFACE_DESCS[slot_idx].0.get();
+            let g0 = desc.generation.load(Ordering::Acquire);
+            if (g0 & 1) != 0 || desc.ped_addr != ped_addr as usize || desc.part_count == 0 {
                 continue;
             }
-            let _ = crate::sga_flush::flush_buffer_quiet(p.vb_sga, "mr_soft_surface_flush");
-            touched = true;
+            let n = (desc.part_count as usize).min(MR_BODY_SURFACE_MAX_PARTS);
+            let flush_all = part_mask == 0 || part_mask == -1;
+            let mut touched = false;
+            for i in 0..n {
+                let p = desc.parts[i];
+                let bit_i = 1i64.checked_shl(i as u32).unwrap_or(0);
+                let bit_comp = 1i64.checked_shl(p.comp_idx).unwrap_or(0);
+                let selected = flush_all || ((part_mask & bit_i) != 0) || ((part_mask & bit_comp) != 0);
+                if !selected || p.vb_sga == 0 {
+                    continue;
+                }
+                let _ = crate::sga_flush::flush_buffer_quiet(p.vb_sga, "mr_soft_surface_flush");
+                touched = true;
+            }
+            let g1 = desc.generation.load(Ordering::Acquire);
+            return touched && g0 == g1;
         }
-        let g1 = desc.generation.load(Ordering::Acquire);
-        touched && g0 == g1
+        false
     }
 }
 
@@ -1867,5 +1925,63 @@ mod tests {
             male[3] & (REGION_VAGINA_CANAL | REGION_LABIA_MINORA | REGION_LABIA_MAJORA),
             0
         );
+    }
+
+    #[test]
+    fn dual_protagonist_soft_surface_and_genital_rig_do_not_clobber_each_other() {
+        clear_surface(0);
+        let jason_ped: usize = 0x2624_886C0;
+        let lucia_ped: usize = 0x2624_885C0;
+
+        let make_part = |comp_idx: u32| SoftPartBacking {
+            comp_idx,
+            vb_sga: 0x1000_0000 + comp_idx as usize,
+            vb_cpu: 0x2000_0000 + comp_idx as usize,
+            vb_bytes_len: 64,
+            geom_addr: 0x3000_0000,
+            pos_off: 0,
+            nrm_off: 16,
+            vert_count: 1,
+            axes: [2, 1, 0],
+            vb_lo: [0.0; 3],
+            vb_scale: [1.0; 3],
+            is_discrete: 1,
+            pos_bind: vec![[0.0, 0.0, 0.0]],
+            nrm_bind: vec![[0.0, 0.0, 1.0]],
+            region_mask: vec![REGION_GLUTE_L],
+            tri_indices: vec![0, 0, 0],
+        };
+        let lucia_bone = MrGenitalBoneSlot {
+            bone_tag: 0xDEAD_BEEF,
+            role: GENITAL_ROLE_VAGINA,
+            chain_idx: 0,
+            _pad: [0; 2],
+            bind_pos_pelvis: [0.0, -0.02, -0.10],
+        };
+
+        // 1. Publish Lucia surface + genital rig
+        let lucia_surf_ptr = publish_surface(lucia_ped, vec![make_part(9)]);
+        let lucia_rig_ptr = publish_genital_rig(lucia_ped, &[lucia_bone]);
+        assert_eq!(get_surface_for_ped(lucia_ped as i64), (MR_BODY_SURFACE_ABI_VER, lucia_surf_ptr as i64));
+        assert_eq!(get_genital_rig_for_ped(lucia_ped as i64), (MR_GENITAL_RIG_ABI_VER, lucia_rig_ptr as i64));
+
+        // 2. Publish Jason surface (and clear_genital_rig for Jason) -> Lucia MUST remain intact!
+        let jason_surf_ptr = publish_surface(jason_ped, vec![make_part(10)]);
+        clear_genital_rig(jason_ped);
+        assert_ne!(jason_surf_ptr, lucia_surf_ptr);
+        assert_eq!(get_surface_for_ped(jason_ped as i64), (MR_BODY_SURFACE_ABI_VER, jason_surf_ptr as i64));
+        assert_eq!(get_surface_for_ped(lucia_ped as i64), (MR_BODY_SURFACE_ABI_VER, lucia_surf_ptr as i64));
+        assert_eq!(get_genital_rig_for_ped(lucia_ped as i64), (MR_GENITAL_RIG_ABI_VER, lucia_rig_ptr as i64));
+
+        // 3. Clear Jason -> Lucia MUST remain intact!
+        clear_surface(jason_ped);
+        assert_eq!(get_surface_for_ped(jason_ped as i64), (MR_BODY_SURFACE_ABI_VER, 0));
+        assert_eq!(get_surface_for_ped(lucia_ped as i64), (MR_BODY_SURFACE_ABI_VER, lucia_surf_ptr as i64));
+        assert_eq!(get_genital_rig_for_ped(lucia_ped as i64), (MR_GENITAL_RIG_ABI_VER, lucia_rig_ptr as i64));
+
+        // 4. Clear Lucia -> cleanly empty
+        clear_surface(lucia_ped);
+        assert_eq!(get_surface_for_ped(lucia_ped as i64), (MR_BODY_SURFACE_ABI_VER, 0));
+        assert_eq!(get_genital_rig_for_ped(lucia_ped as i64), (MR_GENITAL_RIG_ABI_VER, 0));
     }
 }
