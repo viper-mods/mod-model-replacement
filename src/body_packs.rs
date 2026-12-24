@@ -8082,13 +8082,22 @@ fn install_pack_on_ped(
             // across `grmGeometry` sub-meshes receives bit-identical displacement, 360-degree
             // Laplacian smoothing, and seamless lighting normals!
             if !decoded_geoms.is_empty() {
-                let (comp_refitted_pos, rstats) = crate::clothing_fit::refit_clothing_geometry(
+                // Enable snug skin-hugging conform for sheer/fishnet tights (`opaque_geom_cnt == 0`)
+                // and small intimate underwear (g-strings, thongs, panties, bikini bottoms) so they
+                // never float 5–10 mm off the thighs/pelvis like a puffy cage!
+                let tight_conform = opaque_geom_cnt == 0
+                    || !crate::clothing_fit::garment_is_large_enough_for_culling(
+                        &comp_orig_pos,
+                        comp_joint_tris.len(),
+                    );
+                let (comp_refitted_pos, rstats) = crate::clothing_fit::refit_clothing_geometry_ex(
                     &comp_orig_pos,
                     &comp_orig_nrm,
                     &comp_joint_tris,
                     &vanilla_body_grid,
                     &vam_body_grid,
                     ankle_z,
+                    tight_conform,
                 );
                 comp_attempted_moved = rstats.moved_verts;
                 let joint_nrm_field = if can_clone_drawable && rstats.moved_verts > 0 {
