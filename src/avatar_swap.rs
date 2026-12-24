@@ -6223,6 +6223,9 @@ impl EnhancedAvatarSwap {
             if !ready {
                 return;
             }
+            // Cache VirtualQuery regions for the one-time emissive shader + initial texture bind
+            // so VODKA/LARP does not burn hundreds of uncached VirtualQueryEx syscalls here.
+            let _region_cache = crate::live_ptrs::ScopedRegionCacheGuard::enter();
             // Collect ONLY live shader groups from `dh_now` before initial texture/emissive bind!
             // If RAGE9 rebuilt `CPedRenderData` between install and texture upload completion
             // (CrAcKy beta.98: partner Lucia `rd=0x2699bdf60` rebuilt 0.58s after install),
@@ -6703,38 +6706,48 @@ impl EnhancedAvatarSwap {
             && render_data_ptrs(self.dh).contains(&self.rd_ptr)
             && crate::live_ptrs::is_readable(self.rd_ptr + nm::RD_COMP_ENTRIES, 8)
             && unsafe { rd::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) } == self.entries_ptr;
+        // CRITICAL (CrAcKy beta.114 crash at 490.935s on `host_drawable_changed`):
+        // When isolated cloned drawables are active (`!self.cloned_drws.is_empty()`), `self.parts`
+        // is empty so `self.is_live()` was vacuously `true` even after RAGE9 swapped and freed a
+        // host drawable in-place on the same `CPedRenderData`! Verify every installed host
+        // drawable is still mounted on `self.dh` before touching any `gtaDrawable`/`grmShaderGroup`
+        // or calling `restore_ped_components(&self.comp_guard)` (which would write freed drawable
+        // pointers back into `CPedRenderData`!).
+        let hosts_worn = same_rd && self.hosts_worn_plain(self.dh);
+        let safety = evaluate_restore_safety(
+            ped_alive,
+            same_rd,
+            !self.cloned_drws.is_empty(),
+            self.is_live(),
+            hosts_worn,
+        );
+        let all_live = safety.host_drawables_live;
 
         // 1. Restore all captured shader slots BEFORE releasing custom runtime textures (only if
-        //    `CPedRenderData` is still intact; otherwise discard to release streaming refs safely).
+        //    both `CPedRenderData` AND every installed host drawable are still intact; otherwise
+        //    discard to avoid writing into freed `grmShaderGroup`s!).
         self.tex_backup.slots.clear();
-        // After an outfit change the host drawables (and their shader groups) may already be
-        // streamed out and freed: writing saved texture slots into them corrupted freed memory
-        // (crash right after a clothing change). Only restore into drawables still holding our
-        // parts.
-        let all_live = self.is_live();
-        // CRITICAL: `grmShaderGroup`s live inside static `DwdStore` drawables, NOT `CPedRenderData`!
-        // When an outfit changes (`!same_rd`) while host drawables are still streamed in (`all_live`),
-        // we MUST compare-and-restore every live `grmShaderGroup` slot still pointing to our owned
-        // `ped_standard_emissive_layer` shader BEFORE releasing custom `RuntimeTexture`s — otherwise
-        // the render thread draws a live shader group referencing freed textures (CrAcKy beta.69 crash!).
         unsafe {
             let _ = restore_emissive_sg_slots(
                 &mut self.saved_sg_shaders,
                 self.custom_emissive_shader,
-                same_rd,
+                safety.rd_live,
                 all_live,
                 pal_mem_writable,
             );
         }
-        if same_rd && all_live {
+        if safety.rd_live && all_live {
             self.shader_guard.restore();
         } else {
             self.shader_guard.discard();
         }
         self.custom_emissive_shader = None;
 
-        // 1b. Restore strand hair masks only when `CPedRenderData` is still live.
-        if same_rd {
+        // 1b. Restore `CPedRenderData`-owned strand hair masks, GPU skinning buffers, metadata,
+        //     component flags, and hidden masks whenever `CPedRenderData` itself is still live
+        //     (even if a host drawable was replaced in-place via `host_drawable_changed`!), and
+        //     always retire/defer-free our heap-allocated skin remap / active-bone buffers.
+        if safety.rd_live {
             for (rdp, orig_mask) in self.saved_hair_masks.drain(..) {
                 if crate::live_ptrs::is_readable(rdp + RD_HAIR_ACTIVE_MASK, 8) {
                     unsafe {
@@ -6747,7 +6760,8 @@ impl EnhancedAvatarSwap {
         }
 
         // 2. Restore patched geometry shader indices, frustum bounds, bone palettes + cached
-        //    `pmaps`, VBs + MDs, LODs + HD shader groups, and visibility mask.
+        //    `pmaps`, VBs + MDs, LODs + HD shader groups, and `comp_guard` ONLY when all host
+        //    drawables are verified live!
         if all_live {
             for (drw, orig) in self.saved_drw_bounds.drain(..) {
                 if pal_mem_writable(drw + DRAWABLE_CULL_SPHERE, 48) {
@@ -6779,7 +6793,7 @@ impl EnhancedAvatarSwap {
             let mut reverted = (0usize, 0usize);
             for sp in self.saved_palettes.drain(..) {
                 unsafe {
-                    if same_rd {
+                    if safety.rd_live {
                         for (pm, orig) in sp.pmaps {
                             if crate::live_ptrs::is_readable(pm, orig.len() * 2) {
                                 for (k, &bi) in orig.iter().enumerate() {
@@ -6820,31 +6834,6 @@ impl EnhancedAvatarSwap {
                     let _ = sga_flush::flush_buffer_quiet(buf, "avatar_restore_remap_revert");
                 }
             }
-            // CRITICAL ORDERING: shrink `active_counts` (`u32_backup`) BEFORE restoring
-            // `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
-            if same_rd {
-                discard_rebuilt_skin_backups(
-                    &self.saved_active_bone_bufs,
-                    &self.saved_skin_remap_bufs,
-                    &mut self.gpu_skin_u32_backup,
-                    &mut self.gpu_skin_u16_backup,
-                );
-                unsafe {
-                    restore_gpu_skin_u32_backup(&mut self.gpu_skin_u32_backup);
-                    restore_gpu_skin_u16_backup(&mut self.gpu_skin_u16_backup);
-                }
-            } else {
-                self.gpu_skin_u16_backup.clear();
-                self.gpu_skin_u32_backup.clear();
-            }
-            unsafe {
-                restore_native_skin_remap_buffers(
-                    if ped_alive { self.dh } else { 0 },
-                    same_rd,
-                    &mut self.saved_skin_remap_bufs,
-                );
-                restore_active_bone_buffers(same_rd, &mut self.saved_active_bone_bufs);
-            }
             for (drw, orig_bm) in self.saved_bucket_masks.drain(..) {
                 if pal_mem_writable(drw + nm::DRAWABLE_BUCKET_MASKS, 16) {
                     unsafe { wr::<[u32; 4]>(drw + nm::DRAWABLE_BUCKET_MASKS, orig_bm) };
@@ -6858,38 +6847,11 @@ impl EnhancedAvatarSwap {
             for p in &self.parts {
                 p.restore();
             }
-            if same_rd {
-                let live_rds = render_data_ptrs(self.dh);
-                let meta_ranges = live_rd_meta_ranges(&live_rds);
-                let tables = live_rd_comp_table_ranges(&live_rds);
-                for (dst, orig) in self.saved_meta.drain(..) {
-                    if addr_in_aligned_ranges(dst, 16, 16, &meta_ranges)
-                        && crate::live_ptrs::is_readable(dst, 16)
-                    {
-                        unsafe {
-                            wr::<[u8; 16]>(dst, orig);
-                        }
-                    }
-                }
-                for (addr, orig_f) in self.saved_comp_flags.drain(..) {
-                    if addr_in_ranges(addr, 1, &tables)
-                        && valid_user_addr(addr)
-                        && crate::live_ptrs::is_readable(addr, 1)
-                    {
-                        unsafe { wr::<u8>(addr, orig_f) };
-                    }
-                }
-                for (rdp, orig_hm) in self.saved_hidden_masks.drain(..) {
-                    if live_rds.contains(&rdp)
-                        && crate::live_ptrs::is_readable(rdp + nm::RD_HIDDEN_MASK, 8)
-                    {
-                        unsafe { wr::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK, orig_hm) };
-                    }
-                }
+            if safety.rd_live {
                 restore_ped_components(&self.comp_guard);
             }
             let mut bufs = core::mem::take(&mut self.sga_bufs);
-            if !same_rd {
+            if !safety.rd_live {
                 // Never flush a freed `CPedRenderData`'s `RD_SKIN_REMAP_BUF` after an outfit rebuild!
                 bufs.retain(|&(_, tag)| tag != "skin_remap");
             }
@@ -6897,11 +6859,10 @@ impl EnhancedAvatarSwap {
                 let _ = sga_flush::flush_buffers(&bufs, "avatar_restore");
             }
         } else {
-            // Some part was no longer ours (its drawable changed), which used to leave EVERY other
-            // part holding the custom model: those shared garment drawables then showed pieces of
-            // it on whoever wore them next (a piece floating by the next model). Restore each part
-            // that is still ours, and flush its buffers.
-            // Read before the parts are restored (a restored part no longer reads as ours).
+            // Some host drawable was replaced/freed (e.g. `host_drawable_changed` or
+            // `render_data_rebuilt`): NEVER touch freed `gtaDrawable`/`grmModel`/`grmShaderGroup`
+            // pointers or restore stale `comp_guard` drawable pointers! Only restore legacy
+            // non-cloned `HostPatch` parts that still prove `.live()`.
             let live_pals: Vec<usize> = self
                 .parts
                 .iter()
@@ -6921,8 +6882,6 @@ impl EnhancedAvatarSwap {
                     }
                 }
             }
-            // Their bone palettes go back too, or the original pieces skin to the model's bones
-            // (only for models of parts still ours: the others may be freed).
             for sp in self.saved_palettes.drain(..) {
                 if !live_pals.contains(&sp.pal_ptr) {
                     continue;
@@ -6932,7 +6891,7 @@ impl EnhancedAvatarSwap {
                         unsafe { wr::<u32>(sp.pal_ptr + k * 4, id) };
                     }
                 }
-                if same_rd {
+                if safety.rd_live {
                     for (pm, orig) in sp.pmaps {
                         if crate::live_ptrs::is_readable(pm, orig.len() * 2) {
                             for (k, &bi) in orig.iter().enumerate() {
@@ -6948,6 +6907,64 @@ impl EnhancedAvatarSwap {
                     self.parts.len(),
                 );
                 let _ = sga_flush::flush_buffers(&bufs, "avatar_restore_partial");
+            }
+        }
+
+        // 2b. Always restore `CPedRenderData`-owned skinning buffers, metadata, component flags,
+        //     and hidden masks when `safety.rd_live` is true (and defer-free our heap-allocated
+        //     native skin remap / active-bone buffers even when `!safety.rd_live`).
+        //     CRITICAL ORDERING: shrink `active_counts` (`u32_backup`) BEFORE restoring
+        //     `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
+        if safety.rd_live {
+            discard_rebuilt_skin_backups(
+                &self.saved_active_bone_bufs,
+                &self.saved_skin_remap_bufs,
+                &mut self.gpu_skin_u32_backup,
+                &mut self.gpu_skin_u16_backup,
+            );
+            unsafe {
+                restore_gpu_skin_u32_backup(&mut self.gpu_skin_u32_backup);
+                restore_gpu_skin_u16_backup(&mut self.gpu_skin_u16_backup);
+            }
+        } else {
+            self.gpu_skin_u16_backup.clear();
+            self.gpu_skin_u32_backup.clear();
+        }
+        unsafe {
+            restore_native_skin_remap_buffers(
+                if ped_alive { self.dh } else { 0 },
+                safety.rd_live,
+                &mut self.saved_skin_remap_bufs,
+            );
+            restore_active_bone_buffers(safety.rd_live, &mut self.saved_active_bone_bufs);
+        }
+        if safety.rd_live {
+            let live_rds = render_data_ptrs(self.dh);
+            let meta_ranges = live_rd_meta_ranges(&live_rds);
+            let tables = live_rd_comp_table_ranges(&live_rds);
+            for (dst, orig) in self.saved_meta.drain(..) {
+                if addr_in_aligned_ranges(dst, 16, 16, &meta_ranges)
+                    && crate::live_ptrs::is_readable(dst, 16)
+                {
+                    unsafe {
+                        wr::<[u8; 16]>(dst, orig);
+                    }
+                }
+            }
+            for (addr, orig_f) in self.saved_comp_flags.drain(..) {
+                if addr_in_ranges(addr, 1, &tables)
+                    && valid_user_addr(addr)
+                    && crate::live_ptrs::is_readable(addr, 1)
+                {
+                    unsafe { wr::<u8>(addr, orig_f) };
+                }
+            }
+            for (rdp, orig_hm) in self.saved_hidden_masks.drain(..) {
+                if live_rds.contains(&rdp)
+                    && crate::live_ptrs::is_readable(rdp + nm::RD_HIDDEN_MASK, 8)
+                {
+                    unsafe { wr::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK, orig_hm) };
+                }
             }
         }
         for c in self.cloned_drws.drain(..) {
@@ -6995,6 +7012,37 @@ impl EnhancedAvatarSwap {
         }
         self.held_dicts = false;
         self.tex_bound = false;
+    }
+}
+
+/// Pure restore-safety decision for `EnhancedAvatarSwap::restore`: separates
+/// `CPedRenderData`-owned state (`rd_live`) from `gtaDrawable`/`grmShaderGroup`-owned state
+/// (`host_drawables_live`) so an in-place `host_drawable_changed` on a cloned-drawable swap
+/// NEVER writes into freed `DwdStore` drawables/shader groups or restores stale `comp_guard`
+/// drawable pointers back into `CPedRenderData`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RestoreSafety {
+    pub rd_live: bool,
+    pub host_drawables_live: bool,
+}
+
+#[inline]
+pub(crate) fn evaluate_restore_safety(
+    ped_alive: bool,
+    same_rd: bool,
+    has_cloned_drws: bool,
+    parts_all_live: bool,
+    hosts_worn: bool,
+) -> RestoreSafety {
+    let rd_live = ped_alive && same_rd;
+    let host_drawables_live = if has_cloned_drws {
+        rd_live && hosts_worn
+    } else {
+        parts_all_live && (!rd_live || hosts_worn)
+    };
+    RestoreSafety {
+        rd_live,
+        host_drawables_live,
     }
 }
 
@@ -8410,6 +8458,60 @@ mod tests {
                 &[(4, 0), (5, 0), (6, 0)],
             ),
             None
+        );
+    }
+
+    #[test]
+    fn restore_safety_blocks_freed_drawable_writes_on_host_drawable_changed() {
+        use super::{evaluate_restore_safety, RestoreSafety};
+
+        // 1. Normal restore on cloned-drawable swap (ped alive, same RD, all hosts still worn).
+        assert_eq!(
+            evaluate_restore_safety(true, true, true, true, true),
+            RestoreSafety {
+                rd_live: true,
+                host_drawables_live: true,
+            }
+        );
+
+        // 2. CrAcKy beta.114 crash (`host_drawable_changed`): ped alive, SAME CPedRenderData,
+        //    cloned drawables (`parts` empty -> `parts_all_live=true` vacuously!), but one host
+        //    drawable was replaced/freed (`hosts_worn=false`). Must still restore CPedRenderData
+        //    fields (`rd_live=true`) while BLOCKING all drawable/shader/comp_guard writes!
+        assert_eq!(
+            evaluate_restore_safety(true, true, true, true, false),
+            RestoreSafety {
+                rd_live: true,
+                host_drawables_live: false,
+            }
+        );
+
+        // 3. `render_data_rebuilt`: ped alive, new CPedRenderData (`same_rd=false`).
+        assert_eq!(
+            evaluate_restore_safety(true, false, true, true, false),
+            RestoreSafety {
+                rd_live: false,
+                host_drawables_live: false,
+            }
+        );
+
+        // 4. Despawned partner ped (`ped_alive=false`).
+        assert_eq!(
+            evaluate_restore_safety(false, false, true, true, false),
+            RestoreSafety {
+                rd_live: false,
+                host_drawables_live: false,
+            }
+        );
+
+        // 5. Legacy non-cloned swap (`has_cloned_drws=false`): host swapped on same RD also
+        //    blocks full restore so partial per-part `.live()` path runs instead.
+        assert_eq!(
+            evaluate_restore_safety(true, true, false, true, false),
+            RestoreSafety {
+                rd_live: true,
+                host_drawables_live: false,
+            }
         );
     }
 }

@@ -107,7 +107,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.114";
+pub const MOD_VERSION: &str = "0.4.3-beta.115";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -2468,7 +2468,15 @@ impl FrontendState {
             if self.avatar_slots[ProtagonistSlot::Other.index()].swap.is_some() {
                 self.restore_avatar_slot(g, ProtagonistSlot::Other);
             }
+            let t_partner0 = viper_rt::sys::now_ms();
             self.tick_partner_protagonist_mesh(g, &me, partner_slot, partner_model);
+            let t_partner1 = viper_rt::sys::now_ms();
+            // If partner work did a heavy build OR first-time emissive/texture bind (>= 50 ms),
+            // stagger any player-slot rebuild to a subsequent tick so dual-protagonist work never
+            // stacks onto a single frame.
+            if t_partner1.saturating_sub(t_partner0) >= 50 {
+                self.last_avatar_install_ms = t_partner1;
+            }
         } else {
             // Non-lead player: release Jason/Lucia slots if unused.
             if self.avatar_slots[ProtagonistSlot::Jason.index()].swap.is_some() {
