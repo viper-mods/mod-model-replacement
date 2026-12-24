@@ -1084,6 +1084,9 @@ unsafe extern "C" fn setter_hook(tbl: usize, sg: usize, comp: u32, flag: u32) ->
         l[1].store(comp as usize, Relaxed);
     }
     let mut matched = false;
+    if !crate::avatar_swap::is_canonical_user_ptr(sg) {
+        return r;
+    }
     let n = MAP_COUNT.load(Ordering::Acquire).min(SLOTS);
     for m in &MAP[..n] {
         // Keyed by shader group: a host drawable's group is shared by every ped wearing it, and
@@ -1160,6 +1163,9 @@ unsafe extern "C" fn setter_hook(tbl: usize, sg: usize, comp: u32, flag: u32) ->
 
 /// Sets the textures on `sg` now (same calls as the hook).
 pub fn apply(sg: usize, d: usize, b: usize, sp: usize) {
+    if !crate::avatar_swap::validate_live_shader_group(sg) {
+        return;
+    }
     let base = viper_rt::hooks::game_base();
     GAME_BASE.store(base, Relaxed);
     let set: SetTex = unsafe { core::mem::transmute(base + SET_TEX_RVA) };

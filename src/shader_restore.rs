@@ -274,7 +274,7 @@ impl ShaderSlotGuard {
             for si in 0..sh_cnt {
                 let shader =
                     unsafe { core::ptr::read_unaligned((sh_arr + si * 8) as *const usize) };
-                if !plausible(shader) {
+                if !crate::avatar_swap::validate_live_shader(shader) {
                     continue;
                 }
                 for &var_hash in hashes {

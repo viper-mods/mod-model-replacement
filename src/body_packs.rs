@@ -7243,37 +7243,10 @@ fn install_pack_on_ped(
                         return (baked, "baked_g2f_mask");
                     }
                 }
-                if is_male_target {
-                    let mut shaft_w = vec![0.0f32; n];
-                    let mut scrotum_w = vec![0.0f32; n];
-                    for (vi, &(ws, js)) in wsorted.iter().enumerate() {
-                        let mut s_sum = 0.0f32;
-                        let mut sc_sum = 0.0f32;
-                        for k in 0..4 {
-                            let w = ws[k];
-                            if w <= 0.0 {
-                                continue;
-                            }
-                            let bid = joint_ids.get(js[k] as usize).copied().flatten().unwrap_or(0);
-                            if is_male_penis_shaft_bone_id(bid) {
-                                s_sum += w;
-                            } else if is_male_scrotum_bone_id(bid) {
-                                sc_sum += w;
-                            }
-                        }
-                        shaft_w[vi] = s_sum;
-                        scrotum_w[vi] = sc_sum;
-                    }
-                    let shaft_tris = crate::vanilla_skin::classify_male_penis_shaft_triangles(
-                        &work_indices,
-                        vmsk_slice,
-                        &shaft_w,
-                        &scrotum_w,
-                    );
-                    if shaft_tris.iter().any(|&d| d) {
-                        return (shaft_tris, "male_penis_shaft");
-                    }
-                }
+                // Male targets (`is_male_target == true`) use `detail_tris = 0` (`"male_vanilla_all"`)
+                // so the entire body stays on Jason's vanilla skin and `male_genital_ci = Some(comp[6])`
+                // routes Matthew's `VMSK_GENITALIA` penis+scrotum triangles onto Jason's native vanilla
+                // penis host `comp[6]` (zero VaM color mismatch, zero torso tattoos).
                 crate::vanilla_skin::partition_detail_triangles_with_raw_masks_and_gender(
                     &pos_bind,
                     &work_indices,
@@ -9353,7 +9326,10 @@ fn install_pack_on_ped(
         } else {
             cand.sgs.first().copied().unwrap_or(0)
         };
-        let Some(sh_idx) = sg_diffuse_shader(sg) else {
+        let Some(sh_idx) = crate::avatar_swap::validate_live_shader_group(sg)
+            .then(|| sg_diffuse_shader(sg))
+            .flatten()
+        else {
             continue;
         };
         let compat_count = built_parts
@@ -9427,7 +9403,9 @@ fn install_pack_on_ped(
         } else {
             cand.sgs.first().copied().unwrap_or(0)
         };
-        let own_diff_sh = sg_diffuse_shader(own_sg);
+        let own_diff_sh = crate::avatar_swap::validate_live_shader_group(own_sg)
+            .then(|| sg_diffuse_shader(own_sg))
+            .flatten();
         let orig_sh = drawable_first_shader_index(cand.drw);
         let own_bmask = try_read::<[u32; 4]>(cand.drw + nm::DRAWABLE_BUCKET_MASKS).unwrap_or([0; 4]);
         let cloth_ptr = try_read::<usize>(entry0 + COMP_ENTRY_CLOTH_PTR).unwrap_or(0);
@@ -10069,6 +10047,9 @@ fn bind_all_pack_textures_on_sg(
     n_bump: Option<usize>,
     n_zero: Option<usize>,
 ) -> usize {
+    if !crate::avatar_swap::validate_live_shader_group(sg) {
+        return 0;
+    }
     let bindings = TextureBindings {
         diffuse: Some(diff_ptr),
         bump: bump_ptr,
@@ -11376,7 +11357,7 @@ fn tick_swap_textures(
                         .map(|o| rdu(entry + o))
                         .chain(drw_sg)
                     {
-                        if plausible(sg) && !sgs.contains(&sg) {
+                        if crate::avatar_swap::validate_live_shader_group(sg) && !sgs.contains(&sg) {
                             sgs.push(sg);
                         }
                     }
@@ -11598,11 +11579,50 @@ fn tick_swap_textures(
     }
     crate::avatar_swap::SKIN_TRUST.store(false, core::sync::atomic::Ordering::Relaxed);
     if any_skin_rebuilt {
-        // RAGE9 just rebuilt skin/component tables in-place: drop cached `(shader, slot)` entries
-        // and defer the shader-group texture walk until the rebuild settles (prevents dereferencing
-        // freed/recycled `grcInstanceData` pointers at `game+0x4ee12b8`!).
+        // RAGE9 just rebuilt skin/component tables in-place: drop cached `(shader, slot)` entries,
+        // prune freed install-time `host_sgs` / `ped_tex` / `shader_guard` entries, and defer the
+        // shader-group texture walk until the rebuild settles (prevents dereferencing freed/recycled
+        // `grmShaderGroup*` / `grcInstanceData` pointers in `grcEffectVars_LookupVar`!).
         swap.slot_cache = Default::default();
         swap.last_walk_ms = now_ms;
+        let comp_slot = viper::native_mesh::NATIVE_COMP_SLOT.load(core::sync::atomic::Ordering::Relaxed);
+        let rdu = |a: usize| unsafe { core::ptr::read_unaligned(a as *const usize) };
+        let mut live_sgs: Vec<usize> = Vec::new();
+        for rdp in crate::live_ptrs::render_data_ptrs(dh) {
+            let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize).min(MAX_PED_COMPS);
+            let ep = rdu(rdp + nm::RD_COMP_ENTRIES);
+            if !plausible(ep) {
+                continue;
+            }
+            for &h in &swap.vam_tex_hosts {
+                if h >= cc {
+                    continue;
+                }
+                let entry = ep + h * nm::COMP_ENTRY_STRIDE;
+                let drw = rdu(entry + comp_slot);
+                let drw_sg = plausible(drw)
+                    .then(|| rdu(drw + nm::DRAWABLE_SHADER_GROUP))
+                    .filter(|sg| swap.host_sgs.contains(sg));
+                for sg in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW]
+                    .into_iter()
+                    .map(|o| rdu(entry + o))
+                    .chain(drw_sg)
+                {
+                    if crate::avatar_swap::validate_live_shader_group(sg) && !live_sgs.contains(&sg) {
+                        live_sgs.push(sg);
+                    }
+                }
+            }
+        }
+        let (dead_sgs, _added_sgs) = crate::avatar_swap::reconcile_live_host_sgs(&mut swap.host_sgs, &live_sgs);
+        if swap.used_ped_tex_hooks {
+            for dead_sg in &dead_sgs {
+                crate::ped_tex::clear_pack_sg(*dead_sg);
+            }
+        }
+        if !dead_sgs.is_empty() {
+            let _ = swap.shader_guard.prune_dead_shaders_for_groups(&live_sgs);
+        }
     }
     let t_a = viper_rt::sys::now_us();
     if !walk_due || any_skin_rebuilt {
@@ -11682,6 +11702,9 @@ fn tick_swap_textures(
             }
         }
         if drifted {
+            if !crate::avatar_swap::validate_live_shader_group(sg) {
+                continue;
+            }
             let t_rb = viper_rt::sys::now_us();
             crate::live_ptrs::TRUST_LIVE.store(true, core::sync::atomic::Ordering::Relaxed);
             let (bump_ptr, spec_ptr, n_detail, n_bump, n_zero) = *resolved.get_or_insert_with(|| {

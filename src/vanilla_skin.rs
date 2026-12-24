@@ -2262,11 +2262,12 @@ pub fn detect_upper_torso_landmarks(
 ///   verbatim with zero change.
 /// - When `is_male_target == true` (male / Jason): skips the female 4.5–8.5 cm breast-hemisphere
 ///   apex detector (`find_chest_apex`) because flat male pectorals have no 3D breast apex on
-///   vanilla Jason's mesh (causing `find_chest_apex` to lock onto mismatched pec/ribcage slopes
-///   and shift painted nipples up to 65 mm upward/outward into the side of the pec!). Instead,
-///   direct 3D skeleton-fitted projection aligns vanilla Jason's painted nipples accurately, and
-///   only an abdominal navel strictly below the inter-pectoral sternum (`z <= z_hi - 0.36`,
-///   clamped to `±15 mm X / ±25 mm Z`) is warped.
+///   vanilla Jason's mesh, and instead applies a gentle symmetrical male nipple landmark nudge
+///   moving Jason's painted nipples **+1.5 cm upward (+Z)** and **1.0 cm inward toward the
+///   sternum (`-X` on left `x > 0`, `+X` on right `x < 0`)** relative to Matthew's 3D pec contour
+///   (query `delta = (±0.010, 0.0, -0.015)` with smooth `sigma = 0.055 m` Gaussian falloff).
+///   Also aligns an abdominal navel strictly below the inter-pectoral sternum (`z <= z_hi - 0.36`,
+///   clamped to `±15 mm X / ±25 mm Z`).
 pub fn detect_upper_torso_landmarks_for_gender(
     vam_pos: &[[f32; 3]],
     vam_nrm: &[[f32; 3]],
@@ -2277,6 +2278,10 @@ pub fn detect_upper_torso_landmarks_for_gender(
     if !is_male_target {
         return detect_upper_torso_landmarks(vam_pos, vam_nrm, vanilla_grid, z_hi);
     }
+    const MALE_NIP_UP_M: f32 = 0.015; // +1.5 cm upward (+Z)
+    const MALE_NIP_INWARD_M: f32 = 0.010; // 1.0 cm inward toward sternum
+    const MALE_NIP_SIGMA_M: f32 = 0.055; // smooth 5.5 cm Gaussian over each pec
+
     let z_navel_lo = z_hi - 0.50;
     let z_navel_hi = z_hi - 0.36;
     let find_male_navel = |pts: &[[f32; 3]]| -> Option<([f32; 3], f32)> {
@@ -2335,7 +2340,63 @@ pub fn detect_upper_torso_landmarks_for_gender(
         .collect();
 
     let mut warp = SurfaceLandmarkWarp::default();
-    let mut summary = String::from("male_chest_direct");
+    let mut summary = String::from("male_chest_nudge");
+
+    // Locate left (`+X`) and right (`-X`) front pectoral surface anchors on `vam_front_pts` so
+    // the 3D Gaussian peak (`w = 1.0`) sits directly on Matthew's 3D chest surface.
+    // Sign convention (`SurfaceLandmarkWarp::apply` computes `q = p + delta * w` to sample vanilla):
+    // - `delta.z = -MALE_NIP_UP_M (-0.015)` -> a VaM vertex 1.5 cm HIGHER queries 1.5 cm LOWER on
+    //   Jason's vanilla chest, moving the painted nipple **+1.5 cm UPWARD (+Z)**!
+    // - Left (`side = +1.0`, `x > 0`): `delta.x = +MALE_NIP_INWARD_M (+0.010)` -> a VaM vertex
+    //   1.0 cm INWARD (`-X`) queries 1.0 cm OUTWARD (`+X`) on Jason, moving the painted nipple
+    //   **1.0 cm INWARD toward the sternum**!
+    // - Right (`side = -1.0`, `x < 0`): `delta.x = -MALE_NIP_INWARD_M (-0.010)` -> a VaM vertex
+    //   1.0 cm INWARD (`+X`) queries 1.0 cm OUTWARD (`-X`) on Jason, moving the painted nipple
+    //   **1.0 cm INWARD toward the sternum**!
+    let z_pec_target = z_hi - 0.22;
+    for (label, side) in [("nipL", 1.0f32), ("nipR", -1.0f32)] {
+        let x_target = side * 0.105;
+        let mut sum = [0.0f32; 3];
+        let mut cnt = 0usize;
+        for &p in &vam_front_pts {
+            if p[1] < -0.05
+                && (p[0] - x_target).abs() <= 0.045
+                && (p[2] - z_pec_target).abs() <= 0.045
+            {
+                sum[0] += p[0];
+                sum[1] += p[1];
+                sum[2] += p[2];
+                cnt += 1;
+            }
+        }
+        let anchor = if cnt > 0 {
+            let inv = 1.0 / cnt as f32;
+            [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+        } else {
+            // Fallback to nearest front chest vertex on that side.
+            vam_front_pts
+                .iter()
+                .copied()
+                .filter(|p| p[1] < -0.05 && p[0] * side > 0.03)
+                .min_by(|a, b| {
+                    let da = (a[0] - x_target) * (a[0] - x_target)
+                        + (a[2] - z_pec_target) * (a[2] - z_pec_target);
+                    let db = (b[0] - x_target) * (b[0] - x_target)
+                        + (b[2] - z_pec_target) * (b[2] - z_pec_target);
+                    da.total_cmp(&db)
+                })
+                .unwrap_or([x_target, -0.12, z_pec_target])
+        };
+        let delta = [side * MALE_NIP_INWARD_M, 0.0, -MALE_NIP_UP_M];
+        warp.anchors.push((anchor, delta, MALE_NIP_SIGMA_M));
+        summary.push_str(&alloc::format!(
+            " {label}=({:+.1},{:+.1},{:+.1})mm",
+            delta[0] * 1000.0,
+            delta[1] * 1000.0,
+            delta[2] * 1000.0,
+        ));
+    }
+
     if let (Some((vp, vi)), Some((gp, gi))) =
         (find_male_navel(&vam_front_pts), find_male_navel(&van_pts))
     {
@@ -4172,11 +4233,53 @@ mod tests {
         let grid = VanillaSurfaceGrid::build(van_samples);
         let (male_warp, male_summary) =
             detect_upper_torso_landmarks_for_gender(&vam_pos, &vam_nrm, &grid, 0.54, true);
-        assert!(
-            male_warp.anchors.is_empty(),
-            "male chest must not emit female breast-apex nipple warps, got {male_summary}"
+        assert_eq!(
+            male_warp.anchors.len(),
+            2,
+            "male chest must emit exactly 2 gentle symmetrical nipple nudge anchors, got {male_summary}"
         );
-        assert!(male_summary.starts_with("male_chest_direct"));
+        assert!(male_summary.starts_with("male_chest_nudge"));
+        // Left anchor (`x > 0`): delta = (+10mm X, 0, -15mm Z) -> moves painted nipple +15mm UP & 10mm INWARD!
+        assert!((male_warp.anchors[0].1[0] - 0.010).abs() < 1e-5);
+        assert!((male_warp.anchors[0].1[2] - (-0.015)).abs() < 1e-5);
+        // Right anchor (`x < 0`): delta = (-10mm X, 0, -15mm Z) -> moves painted nipple +15mm UP & 10mm INWARD!
+        assert!((male_warp.anchors[1].1[0] - (-0.010)).abs() < 1e-5);
+        assert!((male_warp.anchors[1].1[2] - (-0.015)).abs() < 1e-5);
+
+        // Sign-verification: where on VaM's mesh does a painted vanilla nipple at
+        // `van_nip_l = (+0.115, -0.12, 0.305)` / `van_nip_r = (-0.115, -0.12, 0.305)` land?
+        // Applying `male_warp.apply(p_desired, [0, -1, 0])` at `p_desired_l = (+0.105, -0.12, 0.320)`
+        // (1.0 cm INWARD and 1.5 cm HIGHER than `van_nip_l`) MUST query near `van_nip_l`!
+        let p_desired_l = [male_warp.anchors[0].0[0], male_warp.anchors[0].0[1], male_warp.anchors[0].0[2]];
+        let q_l = male_warp.apply(p_desired_l, [0.0, -1.0, 0.0]);
+        assert!(
+            q_l[0] > p_desired_l[0] + 0.009,
+            "left pec query must sample further outward (+X) so painted nipple shifts INWARD (-X): p={p_desired_l:?} -> q={q_l:?}"
+        );
+        assert!(
+            q_l[2] < p_desired_l[2] - 0.014,
+            "left pec query must sample lower (-Z) so painted nipple shifts UPWARD (+Z): p={p_desired_l:?} -> q={q_l:?}"
+        );
+
+        let p_desired_r = [male_warp.anchors[1].0[0], male_warp.anchors[1].0[1], male_warp.anchors[1].0[2]];
+        let q_r = male_warp.apply(p_desired_r, [0.0, -1.0, 0.0]);
+        assert!(
+            q_r[0] < p_desired_r[0] - 0.009,
+            "right pec query must sample further outward (-X) so painted nipple shifts INWARD (+X): p={p_desired_r:?} -> q={q_r:?}"
+        );
+        assert!(
+            q_r[2] < p_desired_r[2] - 0.014,
+            "right pec query must sample lower (-Z) so painted nipple shifts UPWARD (+Z): p={p_desired_r:?} -> q={q_r:?}"
+        );
+
+        // Sternum symmetry: at `x = 0`, left (+10mm) and right (-10mm) X nudges cancel to ~0!
+        let sternum = [0.0, p_desired_l[1], p_desired_l[2]];
+        let q_sternum = male_warp.apply(sternum, [0.0, -1.0, 0.0]);
+        assert!(
+            q_sternum[0].abs() < 1e-4,
+            "sternum X must remain symmetric (zero lateral drift), got {:.4}",
+            q_sternum[0]
+        );
 
         let (female_warp, female_summary) =
             detect_upper_torso_landmarks_for_gender(&vam_pos, &vam_nrm, &grid, 0.54, false);

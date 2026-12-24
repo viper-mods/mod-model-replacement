@@ -1067,6 +1067,160 @@ pub(crate) fn reconcile_live_host_sgs(
     (dead, added)
 }
 
+/// Canonical x86_64 4-byte-aligned user-mode pointer check.
+/// Rejects null, low sentinels, and kernel/non-canonical addresses (e.g. `0xffff_a7e9_f0c1_8348`
+/// read from x86-64 machine code when a freed/rebuilt `grmShader`'s `+0x00` became a C++ vtable).
+#[inline]
+pub(crate) fn is_canonical_user_ptr(p: usize) -> bool {
+    p >= 0x1_0000 && p < 0x0000_7FFF_FFFF_0000 && (p & 3) == 0
+}
+
+/// Pure, testable validator for a live RAGE9 `grmShader*` before ANY call into
+/// `grcEffect::LookupVar` (`0x04F2_9860` -> `grcEffectVars_LookupVar` `0x04F2_98B0`).
+///
+/// Validates the full pointer chain:
+/// `sh` -> `sh->m_Data` (`+0x10`, `grcInstanceData*`) AND
+/// `sh` -> `sh->m_Template` (`+0x00`) -> `tpl->m_Effect` (`+0x00`) -> `eff->m_Locals` (`+0x50`)
+/// + `eff->m_LocalCount` (`+0x04`).
+///
+/// Catches freed/recycled `grmShader*` slots where `+0x00` was overwritten by a C++ vtable whose
+/// first method pointer (`eff`, e.g. `0x7ffc77dd2400`) is readable DLL `.text` code whose `+0x50`
+/// holds machine code bytes (e.g. `0xffff_a7e9_f0c1_8348`) that crash `grcEffectVars_LookupVar`!
+pub(crate) fn validate_live_shader_with(
+    sh: usize,
+    read_bytes: &impl Fn(usize, &mut [u8]) -> bool,
+) -> bool {
+    let read_usize = |addr: usize| -> Option<usize> {
+        let mut buf = [0u8; 8];
+        read_bytes(addr, &mut buf).then(|| u64::from_le_bytes(buf) as usize)
+    };
+    if !is_canonical_user_ptr(sh) {
+        return false;
+    }
+    let mut sh_hdr = [0u8; 0x30];
+    if !read_bytes(sh, &mut sh_hdr) {
+        return false;
+    }
+    let tpl = u64::from_le_bytes(sh_hdr[nm::SHADER_TEMPLATE..nm::SHADER_TEMPLATE + 8].try_into().unwrap()) as usize;
+    let data = u64::from_le_bytes(sh_hdr[nm::SHADER_DATA..nm::SHADER_DATA + 8].try_into().unwrap()) as usize;
+    if !is_canonical_user_ptr(data) {
+        return false;
+    }
+    let mut data_hdr = [0u8; 0x30];
+    if !read_bytes(data, &mut data_hdr) {
+        return false;
+    }
+    if !is_canonical_user_ptr(tpl) {
+        return false;
+    }
+    let Some(eff) = read_usize(tpl) else {
+        return false;
+    };
+    if !is_canonical_user_ptr(eff) {
+        return false;
+    }
+    let mut eff_hdr = [0u8; 0x100];
+    if !read_bytes(eff, &mut eff_hdr) {
+        return false;
+    }
+    let lcnt = eff_hdr[nm::EFFECT_LOCAL_COUNT] as usize;
+    let locals = u64::from_le_bytes(
+        eff_hdr[nm::EFFECT_LOCALS..nm::EFFECT_LOCALS + 8]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    if lcnt > 128 {
+        return false;
+    }
+    if lcnt == 0 {
+        if locals == 0 {
+            return true;
+        }
+        if !is_canonical_user_ptr(locals) {
+            return false;
+        }
+        let mut probe = [0u8; 16];
+        return read_bytes(locals, &mut probe);
+    }
+    if !is_canonical_user_ptr(locals) {
+        return false;
+    }
+    let mut first = [0u8; 16];
+    let mut last = [0u8; 16];
+    let last_addr = match locals.checked_add((lcnt - 1) * 16) {
+        Some(a) => a,
+        None => return false,
+    };
+    read_bytes(locals, &mut first) && read_bytes(last_addr, &mut last)
+}
+
+/// Validates a live RAGE9 `grmShader*` using real `VirtualQuery` (`viper::native_vehicle::is_readable`,
+/// bypassing `TRUST_LIVE` so freed/rebuilt shader pointers can NEVER slip past during texture bind).
+pub(crate) fn validate_live_shader(sh: usize) -> bool {
+    validate_live_shader_with(sh, &|addr, dst| {
+        if !is_canonical_user_ptr(addr) || !viper::native_vehicle::is_readable(addr, dst.len()) {
+            return false;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
+    })
+}
+
+/// Pure, testable validator for a live RAGE9 `grmShaderGroup*` before ANY call into
+/// `bind_shader_group_textures`, `bind_shader_group_texture_hashes`, `sg_diffuse_shader`, or
+/// `ped_tex::apply` (all of which walk every shader in `sg` and invoke `grcEffectVars_LookupVar`).
+pub(crate) fn validate_live_shader_group_with(
+    sg: usize,
+    read_bytes: &impl Fn(usize, &mut [u8]) -> bool,
+) -> bool {
+    if !is_canonical_user_ptr(sg) {
+        return false;
+    }
+    let mut sg_hdr = [0u8; 0x20];
+    if !read_bytes(sg, &mut sg_hdr) {
+        return false;
+    }
+    let sh_arr = u64::from_le_bytes(sg_hdr[nm::SG_SHADERS..nm::SG_SHADERS + 8].try_into().unwrap()) as usize;
+    let sh_cnt = u16::from_le_bytes(sg_hdr[nm::SG_COUNT..nm::SG_COUNT + 2].try_into().unwrap()) as usize;
+    if sh_cnt == 0 || sh_cnt > 64 || !is_canonical_user_ptr(sh_arr) {
+        return false;
+    }
+    let mut valid_shaders = 0usize;
+    for si in 0..sh_cnt {
+        let mut sh_buf = [0u8; 8];
+        let Some(slot_addr) = sh_arr.checked_add(si * 8) else {
+            return false;
+        };
+        if !read_bytes(slot_addr, &mut sh_buf) {
+            return false;
+        }
+        let sh = u64::from_le_bytes(sh_buf) as usize;
+        if sh == 0 {
+            continue;
+        }
+        if !validate_live_shader_with(sh, read_bytes) {
+            return false;
+        }
+        valid_shaders += 1;
+    }
+    valid_shaders > 0
+}
+
+/// Validates a live RAGE9 `grmShaderGroup*` using real `VirtualQuery` (bypasses `TRUST_LIVE`).
+pub(crate) fn validate_live_shader_group(sg: usize) -> bool {
+    validate_live_shader_group_with(sg, &|addr, dst| {
+        if !is_canonical_user_ptr(addr) || !viper::native_vehicle::is_readable(addr, dst.len()) {
+            return false;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
+    })
+}
+
 /// Replaces `*(rdp + RD_SKIN_REMAP_BUF)` with a freshly allocated native RAGE9 `R16_UINT`
 /// `sgaBuffer*` created by `sga::CreateBuffer` (`0x140AD0AD0`) holding the patched remap table,
 /// updates `*(dh + DH_SKIN_CTX_REMAP_BUF)` if it cached `orig_a8`, and restores `orig_a8`'s CPU
@@ -2429,13 +2583,22 @@ impl SlotCache {
     /// The shader's sampler slots. `shader` must be live (a group the ped draws with now); a
     /// new shader or a changed effect is looked up once, then reused.
     pub(crate) fn slots(&mut self, shader: usize) -> [Option<u16>; PED_SAMPLER_HASHES.len()] {
+        if !is_canonical_user_ptr(shader) {
+            return [None; PED_SAMPLER_HASHES.len()];
+        }
         let tpl = unsafe { rd::<usize>(shader + nm::SHADER_TEMPLATE) };
-        let eff = if plausible(tpl) { unsafe { rd::<usize>(tpl) } } else { 0 };
+        let eff = if is_canonical_user_ptr(tpl) { unsafe { rd::<usize>(tpl) } } else { 0 };
+        if !is_canonical_user_ptr(eff) {
+            return [None; PED_SAMPLER_HASHES.len()];
+        }
         if let Some(e) = self.entries.iter().find(|e| e.0 == shader && e.1 == eff) {
             return e.2;
         }
+        if !validate_live_shader(shader) {
+            return [None; PED_SAMPLER_HASHES.len()];
+        }
         let mut slots = [None; PED_SAMPLER_HASHES.len()];
-        // A shader of a group the ped draws with now: the game's own lookup, no system calls.
+        // Validated live shader: safe to resolve via `grcEffect::LookupVar` once, then cached.
         for (k, &h) in PED_SAMPLER_HASHES.iter().enumerate() {
             slots[k] = viper::native_mesh::shader_var_slot(shader, h, VAR_TYPE_TEXTURE);
         }
@@ -2559,7 +2722,7 @@ pub(crate) fn collect_sg_texture_hashes(sg: usize) -> Vec<u32> {
 pub(crate) fn inspect_sg_summary(sgs: &[usize]) -> (bool, usize, bool) {
     const SKIN_MARKERS: [u32; 3] = [0x5078_6037, 0xF758_9342, 0x7190_CD19];
     for &sg in sgs {
-        if !plausible(sg) || !crate::live_ptrs::is_readable(sg, 0x20) {
+        if !validate_live_shader_group(sg) {
             continue;
         }
         let has_diff = sg_diffuse_shader(sg).is_some();
@@ -2614,6 +2777,9 @@ fn bind_alt_diffuse_or_shine2(
     shine2_zero: Option<usize>,
     backup: &mut ShaderTextureBackup,
 ) -> usize {
+    if !validate_live_shader_group(sg) {
+        return 0;
+    }
     let target = if sg_diffuse_shader(sg).is_some() {
         match shine2_zero {
             Some(z) => z,
@@ -5513,6 +5679,9 @@ impl EnhancedAvatarSwap {
         n_bump: Option<usize>,
         n_zero: Option<usize>,
     ) -> usize {
+        if !validate_live_shader_group(sg) {
+            return 0;
+        }
         let bindings = TextureBindings {
             diffuse: Some(diff_ptr),
             bump: bump_ptr,
@@ -7657,6 +7826,92 @@ mod tests {
         assert!(dead2.is_empty());
         assert!(added2.is_empty());
         assert_eq!(tracked, live_after_rebuild);
+    }
+
+    #[test]
+    fn validate_live_shader_group_rejects_freed_vtable_thunk_and_accepts_live_sg() {
+        // Regression for bobinson Lucia-switch crash (`crashes.log` unix time 1798089651):
+        // `0xc0000005` at `grcEffectVars_LookupVar` (`+0x4f298b0`) with `rcx = 0xffffa7e9f0c18348`,
+        // `rdx = 0xc8e8c282` (`DiffuseTex`), `rdi = 0x7ffc77dd2400` (readable DLL `.text` thunk
+        // reached through a freed/recycled `grmShader*`'s `+0x00` vtable!).
+        use super::{validate_live_shader_group_with, validate_live_shader_with};
+        use alloc::collections::BTreeMap;
+
+        let mut mem: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let write_u64 = |m: &mut BTreeMap<usize, Vec<u8>>, base: usize, off: usize, v: u64| {
+            m.get_mut(&base).unwrap()[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u16 = |m: &mut BTreeMap<usize, Vec<u8>>, base: usize, off: usize, v: u16| {
+            m.get_mut(&base).unwrap()[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+
+        let sg: usize = 0x1_3000_0000;
+        let sh_arr: usize = 0x1_3000_1000;
+        let sh: usize = 0x1_3000_2000;
+        let data: usize = 0x1_3000_3000;
+        let tpl: usize = 0x1_3000_4000;
+        let eff: usize = 0x1_3000_5000;
+        let locals: usize = 0x1_3000_6000;
+
+        mem.insert(sg, vec![0u8; 0x20]);
+        mem.insert(sh_arr, vec![0u8; 0x10]);
+        mem.insert(sh, vec![0u8; 0x30]);
+        mem.insert(data, vec![0u8; 0x30]);
+        mem.insert(tpl, vec![0u8; 0x10]);
+        mem.insert(eff, vec![0u8; 0x100]);
+        mem.insert(locals, vec![0u8; 12 * 16]);
+
+        write_u64(&mut mem, sg, nm::SG_SHADERS, sh_arr as u64);
+        write_u16(&mut mem, sg, nm::SG_COUNT, 1);
+        write_u64(&mut mem, sh_arr, 0, sh as u64);
+        write_u64(&mut mem, sh, nm::SHADER_TEMPLATE, tpl as u64);
+        write_u64(&mut mem, sh, nm::SHADER_DATA, data as u64);
+        write_u64(&mut mem, tpl, 0, eff as u64);
+        mem.get_mut(&eff).unwrap()[nm::EFFECT_LOCAL_COUNT] = 12;
+        write_u64(&mut mem, eff, nm::EFFECT_LOCALS, locals as u64);
+
+        fn read_mem(m: &BTreeMap<usize, Vec<u8>>, addr: usize, dst: &mut [u8]) -> bool {
+            for (&base, buf) in m.iter() {
+                if addr >= base && addr + dst.len() <= base + buf.len() {
+                    let o = addr - base;
+                    dst.copy_from_slice(&buf[o..o + dst.len()]);
+                    return true;
+                }
+            }
+            false
+        }
+
+        assert!(validate_live_shader_with(sh, &|a, d| read_mem(&mem, a, d)));
+        assert!(validate_live_shader_group_with(sg, &|a, d| read_mem(&mem, a, d)));
+
+        // Now corrupt `tpl -> eff` into the exact readable DLL thunk (`0x7ffc77dd2400`) whose
+        // `+0x50` holds the x86-64 machine-code bytes `0xffff_a7e9_f0c1_8348` from `crashes.log`!
+        let fake_dll_thunk: usize = 0x7ffc_77dd_2400;
+        let mut mem_corrupt = mem.clone();
+        mem_corrupt.insert(fake_dll_thunk, vec![0x90u8; 0x100]);
+        mem_corrupt.get_mut(&fake_dll_thunk).unwrap()[nm::EFFECT_LOCAL_COUNT] = 12;
+        write_u64(
+            &mut mem_corrupt,
+            fake_dll_thunk,
+            nm::EFFECT_LOCALS,
+            0xffff_a7e9_f0c1_8348u64,
+        );
+        write_u64(&mut mem_corrupt, tpl, 0, fake_dll_thunk as u64);
+        assert!(
+            !validate_live_shader_with(sh, &|a, d| read_mem(&mem_corrupt, a, d)),
+            "must reject freed shader whose eff->m_Locals is non-canonical machine code"
+        );
+        assert!(
+            !validate_live_shader_group_with(sg, &|a, d| read_mem(&mem_corrupt, a, d)),
+            "must reject SG containing any corrupted/freed shader"
+        );
+
+        // Even if `lcnt == 0`, non-canonical `locals` must STILL be rejected!
+        mem_corrupt.get_mut(&fake_dll_thunk).unwrap()[nm::EFFECT_LOCAL_COUNT] = 0;
+        assert!(!validate_live_shader_with(sh, &|a, d| read_mem(&mem_corrupt, a, d)));
+
+        // Non-canonical `sg` itself must be rejected.
+        assert!(!validate_live_shader_group_with(0xffff_a7e9_f0c1_8348, &|a, d| read_mem(&mem, a, d)));
     }
 
     #[test]
