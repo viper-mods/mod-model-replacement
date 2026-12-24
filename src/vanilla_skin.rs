@@ -1259,17 +1259,45 @@ pub fn classify_male_penis_shaft_triangles(
     out
 }
 
-/// Classifies male genitalia (`GENITALIA_GEOGRAFT` penis + scrotum) triangles so they can be
-/// routed exclusively to Jason's vanilla penis host (`comp[6]`).
+/// Classifies male genitalia (**ONLY penis shaft + scrotum**, strictly excluding the flat
+/// `SKEL_Pelvis`-weighted upper pubis skirt!) triangles so they can be routed exclusively to
+/// Jason's vanilla penis host (`comp[6]`), keeping the pubis 100% seamless on `comp[2]`.
+///
+/// When `genital_weights` is provided (summed per-vertex weight on `MH_C_Penis*` + `MH_C_Scrotum`
+/// + `MH_L/R_Testicle`), a vertex qualifies iff its genital bone weight is `>= 0.25` (and inside
+/// `vmsk_genitalia` when `vmsk_genitalia` is also supplied), and a triangle is routed to `comp[6]`
+/// iff `>= 2` of its vertices qualify and its centroid sits within `0.14m` of `pelvis_pos[0]`.
 pub fn classify_male_genital_triangles(
     pos_bind: &[[f32; 3]],
     indices: &[u32],
     vmsk_genitalia: Option<&[bool]>,
+    genital_weights: Option<&[f32]>,
     pelvis_pos: [f32; 3],
 ) -> Vec<bool> {
     let tri_count = indices.len() / 3;
     let mut out = vec![false; tri_count];
-    if let Some(gflags) = vmsk_genitalia.filter(|g| !g.is_empty()) {
+    let gflags = vmsk_genitalia.filter(|g| !g.is_empty());
+    if let Some(gw) = genital_weights.filter(|w| !w.is_empty()) {
+        let is_genital_vert = |vi: usize| -> bool {
+            let in_geo = gflags.map_or(true, |g| g.get(vi).copied().unwrap_or(false));
+            let w = gw.get(vi).copied().unwrap_or(0.0);
+            in_geo && w >= 0.25
+        };
+        for (ti, tri) in indices.chunks_exact(3).enumerate() {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let g_cnt = is_genital_vert(i0) as u8
+                + is_genital_vert(i1) as u8
+                + is_genital_vert(i2) as u8;
+            if g_cnt >= 2 {
+                let cx = (pos_bind[i0][0] + pos_bind[i1][0] + pos_bind[i2][0]) * (1.0 / 3.0);
+                if (cx - pelvis_pos[0]).abs() <= 0.14 {
+                    out[ti] = true;
+                }
+            }
+        }
+        return out;
+    }
+    if let Some(gflags) = gflags {
         for (ti, tri) in indices.chunks_exact(3).enumerate() {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             let g_cnt = gflags.get(i0).copied().unwrap_or(false) as u8
@@ -4159,12 +4187,63 @@ mod tests {
         ];
         let indices = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
         let gflags = vec![true, true, true, false, false, false, false, false, false];
-        let mg_tris = classify_male_genital_triangles(&pos, &indices, Some(&gflags), [0.0; 3]);
+        let gweights = vec![0.9, 0.8, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mg_tris =
+            classify_male_genital_triangles(&pos, &indices, Some(&gflags), Some(&gweights), [0.0; 3]);
         assert_eq!(mg_tris, vec![true, false, false]);
         let mut tri_host = vec![2usize, 2, 0];
         let routed = apply_male_genital_host_override(&mut tri_host, &mg_tris, 4);
         assert_eq!(routed, 1);
         assert_eq!(tri_host, vec![4, 2, 0]);
+    }
+
+    #[test]
+    fn male_genital_classifier_routes_only_shaft_and_scrotum_keeping_pubis_skirt_on_comp2() {
+        // 5 triangles:
+        // tri 0 (verts 0..3): penis shaft (VMSK=true, MH_C_Penis01/02 >= 0.25) -> comp[6] (true)
+        // tri 1 (verts 3..6): scrotum/testicles (VMSK=true, MH_C_Scrotum/Testicle >= 0.25) -> comp[6] (true)
+        // tri 2 (verts 6..9): upper pubis skirt (VMSK=true, SKEL_Pelvis-only, gw=0.0..0.10) -> stays on comp[2] (false!)
+        // tri 3 (verts 9..12): pubis border (VMSK=true, only 1 vert has gw>=0.25) -> stays on comp[2] (false!)
+        // tri 4 (verts 12..15): lower thigh (VMSK=false, gw=0.0) -> stays on comp[2] (false)
+        let pos = vec![
+            [0.00, -0.11, -0.13], [0.02, -0.11, -0.13], [0.01, -0.12, -0.16], // tri 0: shaft
+            [0.00, -0.08, -0.17], [0.02, -0.08, -0.17], [0.01, -0.09, -0.19], // tri 1: scrotum
+            [0.00, -0.10, -0.04], [0.03, -0.10, -0.04], [0.01, -0.10, -0.06], // tri 2: pubis skirt (Hips-1)
+            [0.00, -0.10, -0.08], [0.02, -0.10, -0.08], [0.01, -0.10, -0.10], // tri 3: border (1 genital vert)
+            [0.10, -0.05, -0.40], [0.12, -0.05, -0.40], [0.11, -0.05, -0.45], // tri 4: thigh
+        ];
+        let indices: Vec<u32> = (0..15).collect();
+        let gflags = vec![
+            true, true, true,
+            true, true, true,
+            true, true, true,
+            true, true, true,
+            false, false, false,
+        ];
+        let gweights = vec![
+            0.95, 1.00, 0.85,
+            0.70, 0.80, 0.30,
+            0.00, 0.05, 0.10, // pubis skirt: SKEL_Pelvis-weighted -> < 0.25!
+            0.40, 0.10, 0.00, // border: only 1 vert >= 0.25
+            0.00, 0.00, 0.00,
+        ];
+        let mg_tris = classify_male_genital_triangles(
+            &pos,
+            &indices,
+            Some(&gflags),
+            Some(&gweights),
+            [0.0; 3],
+        );
+        assert_eq!(mg_tris, vec![true, true, false, false, false]);
+        let mut tri_host = vec![2usize, 2, 2, 2, 2];
+        let routed = apply_male_genital_host_override(&mut tri_host, &mg_tris, 4);
+        assert_eq!(routed, 2);
+        assert_eq!(tri_host, vec![4, 4, 2, 2, 2]);
+
+        // Even when simplified (vmsk_genitalia == None), bone weights still keep pubis skirt on comp[2]!
+        let mg_tris_no_vmsk =
+            classify_male_genital_triangles(&pos, &indices, None, Some(&gweights), [0.0; 3]);
+        assert_eq!(mg_tris_no_vmsk, vec![true, true, false, false, false]);
     }
 
     #[test]

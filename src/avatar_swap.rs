@@ -1208,6 +1208,89 @@ pub(crate) fn validate_live_shader_group_with(
     valid_shaders > 0
 }
 
+/// Pure, testable reader for a live RAGE9 `grmShaderGroup*`'s `(grmShader*, grcInstanceData*)`
+/// pairs during texture-drift upkeep walks.
+///
+/// Validates EVERY pointer in the chain (`sg` -> `sh_arr` -> `sh` -> `data` at `sh + 0x10`)
+/// before dereferencing, and rejects garbage `sh_cnt > 64` (instead of clamping to 64).
+/// Prevents `0xc0000005` crashes when an inactive protagonist's `grmShaderGroup*` is recycled
+/// during character switching while `outfit_unchanged` is still `true` (e.g. `r12 = 0x3e800000000`
+/// passing `plausible()` and faulting at `[r12 + 0x10] = 0x3e800000010`).
+pub(crate) fn read_live_shader_data_entries_with(
+    sg: usize,
+    read_bytes: &impl Fn(usize, &mut [u8]) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if !is_canonical_user_ptr(sg) {
+        return out;
+    }
+    let mut sg_hdr = [0u8; 0x20];
+    if !read_bytes(sg, &mut sg_hdr) {
+        return out;
+    }
+    let sh_arr =
+        u64::from_le_bytes(sg_hdr[nm::SG_SHADERS..nm::SG_SHADERS + 8].try_into().unwrap()) as usize;
+    let sh_cnt =
+        u16::from_le_bytes(sg_hdr[nm::SG_COUNT..nm::SG_COUNT + 2].try_into().unwrap()) as usize;
+    if sh_cnt == 0 || sh_cnt > 64 || !is_canonical_user_ptr(sh_arr) {
+        return out;
+    }
+    let Some(arr_bytes) = sh_cnt.checked_mul(8) else {
+        return out;
+    };
+    let mut arr_probe = [0u8; 8];
+    let Some(last_slot) = sh_arr.checked_add(arr_bytes - 8) else {
+        return out;
+    };
+    if !read_bytes(sh_arr, &mut arr_probe) || !read_bytes(last_slot, &mut arr_probe) {
+        return out;
+    }
+    for si in 0..sh_cnt {
+        let Some(slot_addr) = sh_arr.checked_add(si * 8) else {
+            break;
+        };
+        let mut sh_buf = [0u8; 8];
+        if !read_bytes(slot_addr, &mut sh_buf) {
+            continue;
+        }
+        let sh = u64::from_le_bytes(sh_buf) as usize;
+        if !is_canonical_user_ptr(sh) {
+            continue;
+        }
+        let mut sh_hdr = [0u8; 0x30];
+        if !read_bytes(sh, &mut sh_hdr) {
+            continue;
+        }
+        let data =
+            u64::from_le_bytes(sh_hdr[nm::SHADER_DATA..nm::SHADER_DATA + 8].try_into().unwrap())
+                as usize;
+        if !is_canonical_user_ptr(data) {
+            continue;
+        }
+        let mut data_hdr = [0u8; 0x30];
+        if !read_bytes(data, &mut data_hdr) {
+            continue;
+        }
+        out.push((sh, data));
+    }
+    out
+}
+
+/// Live wrapper for [`read_live_shader_data_entries_with`] using `is_canonical_user_ptr` +
+/// `viper::native_vehicle::is_readable` (bypasses `TRUST_LIVE` so freed/recycled shaders during
+/// character switch can NEVER fault on `[sh + 0x10]`).
+pub(crate) fn read_live_shader_data_entries(sg: usize) -> Vec<(usize, usize)> {
+    read_live_shader_data_entries_with(sg, &|addr, dst| {
+        if !is_canonical_user_ptr(addr) || !viper::native_vehicle::is_readable(addr, dst.len()) {
+            return false;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
+    })
+}
+
 /// Validates a live RAGE9 `grmShaderGroup*` using real `VirtualQuery` (bypasses `TRUST_LIVE`).
 pub(crate) fn validate_live_shader_group(sg: usize) -> bool {
     validate_live_shader_group_with(sg, &|addr, dst| {
@@ -6357,15 +6440,7 @@ impl EnhancedAvatarSwap {
                     continue;
                 }
             }
-            for si in 0..sh_cnt {
-                let sh = unsafe { rd::<usize>(sh_arr + si * 8) };
-                if !plausible(sh) {
-                    continue;
-                }
-                let data = unsafe { rd::<usize>(sh + nm::SHADER_DATA) };
-                if !plausible(data) {
-                    continue;
-                }
+            for (sh, data) in read_live_shader_data_entries(sg) {
                 for slot in self.slot_cache.slots(sh).into_iter().flatten() {
                     {
                         let cur_view = crate::sga_flush::safe_instance_get_texture_view(data, slot)
@@ -6381,6 +6456,9 @@ impl EnhancedAvatarSwap {
                 }
             }
             if drifted {
+                if !validate_live_shader_group(sg) {
+                    continue;
+                }
                 let t_rb = viper_rt::sys::now_us();
                 // A group of the live entries: no system call per pointer while re-binding.
                 crate::live_ptrs::TRUST_LIVE.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -8029,5 +8107,74 @@ mod tests {
             classify_skin_buf_restore(true, new_a8, orig_a8, 0),
             SkinBufRestoreAction::Skip
         );
+    }
+
+    #[test]
+    fn read_live_shader_data_entries_guards_unmapped_shader_ptr_and_garbage_count() {
+        use super::read_live_shader_data_entries_with;
+        // Regression for bobinson character-switch crash (`crashes.log` unix 1798092426,
+        // `0xc0000005` at `viper_model_replacement.dll+0x10bf3d` reading `0x3e800000010`):
+        // When Lucia's `grmShaderGroup` is recycled while `outfit_unchanged` is still true,
+        // `sh_arr[3]` held `r12 = 0x3e800000000` (a canonical 4-byte-aligned unmapped pointer!).
+        const SG_ADDR: usize = 0x0000_0001_3422_E600;
+        const SH_ARR_ADDR: usize = 0x0000_0001_3422_F000;
+        const VALID_SH: usize = 0x0000_0001_3423_0000;
+        const VALID_DATA: usize = 0x0000_0001_3423_1000;
+        const UNMAPPED_SH: usize = 0x0000_03E8_0000_0000; // exact crashing r12!
+        const UNMAPPED_DATA: usize = 0x0000_03E8_0000_1000;
+        const SH_BAD_DATA: usize = 0x0000_0001_3423_2000;
+
+        let mut sg_hdr = [0u8; 0x20];
+        sg_hdr[nm::SG_SHADERS..nm::SG_SHADERS + 8].copy_from_slice(&(SH_ARR_ADDR as u64).to_le_bytes());
+        sg_hdr[nm::SG_COUNT..nm::SG_COUNT + 2].copy_from_slice(&3u16.to_le_bytes());
+
+        let mut sh_arr = [0u8; 24];
+        sh_arr[0..8].copy_from_slice(&(VALID_SH as u64).to_le_bytes());
+        sh_arr[8..16].copy_from_slice(&(UNMAPPED_SH as u64).to_le_bytes());
+        sh_arr[16..24].copy_from_slice(&(SH_BAD_DATA as u64).to_le_bytes());
+
+        let mut valid_sh_hdr = [0u8; 0x30];
+        valid_sh_hdr[nm::SHADER_DATA..nm::SHADER_DATA + 8]
+            .copy_from_slice(&(VALID_DATA as u64).to_le_bytes());
+        let mut bad_data_sh_hdr = [0u8; 0x30];
+        bad_data_sh_hdr[nm::SHADER_DATA..nm::SHADER_DATA + 8]
+            .copy_from_slice(&(UNMAPPED_DATA as u64).to_le_bytes());
+        let valid_data_hdr = [0u8; 0x30];
+
+        let read_mem = |addr: usize, dst: &mut [u8]| -> bool {
+            let regions: &[(usize, &[u8])] = &[
+                (SG_ADDR, &sg_hdr),
+                (SH_ARR_ADDR, &sh_arr),
+                (VALID_SH, &valid_sh_hdr),
+                (SH_BAD_DATA, &bad_data_sh_hdr),
+                (VALID_DATA, &valid_data_hdr),
+            ];
+            for &(base, bytes) in regions {
+                if addr >= base && addr + dst.len() <= base + bytes.len() {
+                    let off = addr - base;
+                    dst.copy_from_slice(&bytes[off..off + dst.len()]);
+                    return true;
+                }
+            }
+            false
+        };
+
+        // Valid shader is returned; unmapped `0x3e800000000` and shader with unmapped `data`
+        // are safely skipped without dereferencing `[sh + 0x10]`!
+        let entries = read_live_shader_data_entries_with(SG_ADDR, &read_mem);
+        assert_eq!(entries, vec![(VALID_SH, VALID_DATA)]);
+
+        // Recycled `sg` with garbage `sh_cnt > 64` (e.g. `0x1234`, previously clamped to 64!)
+        // must be rejected outright.
+        let mut garbage_sg = sg_hdr;
+        garbage_sg[nm::SG_COUNT..nm::SG_COUNT + 2].copy_from_slice(&0x1234u16.to_le_bytes());
+        let entries_garbage = read_live_shader_data_entries_with(SG_ADDR, &|addr, dst| {
+            if addr == SG_ADDR && dst.len() <= garbage_sg.len() {
+                dst.copy_from_slice(&garbage_sg[..dst.len()]);
+                return true;
+            }
+            read_mem(addr, dst)
+        });
+        assert!(entries_garbage.is_empty());
     }
 }

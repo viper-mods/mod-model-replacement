@@ -7456,10 +7456,29 @@ fn install_pack_on_ped(
                     let vmsk_slice = (!was_simplified)
                         .then(|| loaded.vmsk_genitalia.as_deref())
                         .flatten();
+                    let genital_weights: Vec<f32> = wsorted
+                        .iter()
+                        .map(|&(ws, js)| {
+                            let mut sum = 0.0f32;
+                            for k in 0..4 {
+                                if ws[k] > 0.0 {
+                                    let bid = asset_bone_ids
+                                        .get(js[k] as usize)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    if is_male_genital_bone_id(bid) {
+                                        sum += ws[k];
+                                    }
+                                }
+                            }
+                            sum
+                        })
+                        .collect();
                     let mg_tris = crate::vanilla_skin::classify_male_genital_triangles(
                         &pos_bind,
                         &work_indices,
                         vmsk_slice,
+                        Some(&genital_weights),
                         pelvis_anchor,
                     );
                     let routed = crate::vanilla_skin::apply_male_genital_host_override(
@@ -11578,6 +11597,10 @@ fn tick_swap_textures(
         }
     }
     crate::avatar_swap::SKIN_TRUST.store(false, core::sync::atomic::Ordering::Relaxed);
+    let live_readable = |addr: usize, len: usize| -> bool {
+        crate::avatar_swap::is_canonical_user_ptr(addr)
+            && viper::native_vehicle::is_readable(addr, len)
+    };
     if any_skin_rebuilt {
         // RAGE9 just rebuilt skin/component tables in-place: drop cached `(shader, slot)` entries,
         // prune freed install-time `host_sgs` / `ped_tex` / `shader_guard` entries, and defer the
@@ -11589,9 +11612,12 @@ fn tick_swap_textures(
         let rdu = |a: usize| unsafe { core::ptr::read_unaligned(a as *const usize) };
         let mut live_sgs: Vec<usize> = Vec::new();
         for rdp in crate::live_ptrs::render_data_ptrs(dh) {
+            if !live_readable(rdp, nm::RD_COMP_ENTRIES + 8) {
+                continue;
+            }
             let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize).min(MAX_PED_COMPS);
             let ep = rdu(rdp + nm::RD_COMP_ENTRIES);
-            if !plausible(ep) {
+            if cc == 0 || !live_readable(ep, cc * nm::COMP_ENTRY_STRIDE) {
                 continue;
             }
             for &h in &swap.vam_tex_hosts {
@@ -11600,7 +11626,7 @@ fn tick_swap_textures(
                 }
                 let entry = ep + h * nm::COMP_ENTRY_STRIDE;
                 let drw = rdu(entry + comp_slot);
-                let drw_sg = plausible(drw)
+                let drw_sg = live_readable(drw, nm::DRAWABLE_SHADER_GROUP + 8)
                     .then(|| rdu(drw + nm::DRAWABLE_SHADER_GROUP))
                     .filter(|sg| swap.host_sgs.contains(sg));
                 for sg in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW]
@@ -11641,9 +11667,12 @@ fn tick_swap_textures(
     let rdu = |a: usize| unsafe { core::ptr::read_unaligned(a as *const usize) };
     let mut live_sgs: Vec<usize> = Vec::new();
     for rdp in crate::live_ptrs::render_data_ptrs(dh) {
+        if !live_readable(rdp, nm::RD_COMP_ENTRIES + 8) {
+            continue;
+        }
         let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize).min(MAX_PED_COMPS);
         let ep = rdu(rdp + nm::RD_COMP_ENTRIES);
-        if !plausible(ep) {
+        if cc == 0 || !live_readable(ep, cc * nm::COMP_ENTRY_STRIDE) {
             continue;
         }
         for &h in &swap.vam_tex_hosts {
@@ -11653,13 +11682,15 @@ fn tick_swap_textures(
             let entry = ep + h * nm::COMP_ENTRY_STRIDE;
             // The worn drawable's own group only when it is one we bound at install.
             let drw = rdu(entry + comp_slot);
-            let drw_sg = plausible(drw).then(|| rdu(drw + nm::DRAWABLE_SHADER_GROUP)).filter(|sg| swap.host_sgs.contains(sg));
+            let drw_sg = live_readable(drw, nm::DRAWABLE_SHADER_GROUP + 8)
+                .then(|| rdu(drw + nm::DRAWABLE_SHADER_GROUP))
+                .filter(|sg| swap.host_sgs.contains(sg));
             for sg in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW]
                 .into_iter()
                 .map(|o| rdu(entry + o))
                 .chain(drw_sg)
             {
-                if plausible(sg) && !live_sgs.contains(&sg) {
+                if crate::avatar_swap::is_canonical_user_ptr(sg) && !live_sgs.contains(&sg) {
                     live_sgs.push(sg);
                 }
             }
@@ -11670,25 +11701,12 @@ fn tick_swap_textures(
     let mut resolved: Option<(Option<usize>, Option<usize>, Option<usize>, Option<usize>, Option<usize>)> = None;
 
     for sg in live_sgs {
-        if !outfit_unchanged && !readable(sg, 0x20) {
-            continue;
-        }
-        // Groups of the live entries: plain reads (validated above during outfit transitions).
-        let sh_arr = rdu(sg + nm::SG_SHADERS);
-        let sh_cnt = (unsafe { core::ptr::read_unaligned((sg + nm::SG_COUNT) as *const u16) } as usize).min(64);
-        if sh_cnt == 0 || !plausible(sh_arr) || (!outfit_unchanged && !readable(sh_arr, sh_cnt * 8)) {
-            continue;
-        }
+        // Always validate `sg` -> `sh_arr` -> `sh` -> `data` (`sh + 0x10`) with real VirtualQuery
+        // (bypassing `TRUST_LIVE` and regardless of `outfit_unchanged`): during a character switch
+        // RAGE9 can recycle an inactive protagonist's `grmShaderGroup` while `last_sig` still
+        // matches, leaving garbage canonical pointers like `0x3e800000000` in `sh_arr`!
         let mut drifted = false;
-        for si in 0..sh_cnt {
-            let sh = rdu(sh_arr + si * 8);
-            if !plausible(sh) || (!outfit_unchanged && !readable(sh, 0x30)) {
-                continue;
-            }
-            let data = rdu(sh + nm::SHADER_DATA);
-            if !plausible(data) || (!outfit_unchanged && !readable(data, 0x30)) {
-                continue;
-            }
+        for (sh, data) in crate::avatar_swap::read_live_shader_data_entries(sg) {
             for slot in swap.slot_cache.slots(sh).into_iter().flatten() {
                 if let Some(cur_view) = sga_flush::safe_instance_get_texture_view(data, slot) {
                     if plausible(cur_view) && !OUR_VIEWS.contains(cur_view) {
