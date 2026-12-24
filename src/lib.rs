@@ -107,7 +107,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.113";
+pub const MOD_VERSION: &str = "0.4.3-beta.114";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -967,6 +967,10 @@ struct FrontendState {
     /// Lucia can wear different `.vrm`/`.glb` avatars simultaneously with independent lifecycle,
     /// rebuild gates, and per-ped `ped_tex` isolation.
     avatar_slots: [AvatarSlot; 3],
+    /// Timestamp (`ms`) of the most recent `EnhancedAvatarSwap::install_prebuilt` call across all
+    /// protagonist slots, used to stagger dual-protagonist rebuilds (at least 250 ms apart) so
+    /// Jason + Lucia never rebuild back-to-back on the exact same frame and stall the GPU.
+    last_avatar_install_ms: u64,
     native_swap: Option<viper::native_mesh::NativePedMeshSwap>,
     native_swap_bufs: Vec<(usize, &'static str)>,
     native_shader_guard: shader_restore::ShaderSlotGuard,
@@ -2322,6 +2326,17 @@ impl FrontendState {
                         return;
                     }
                     Some(reason) => {
+                        let now_ms = viper_rt::sys::now_ms();
+                        if g.cutscene_active() {
+                            // Never tear down the custom avatar mid-cutscene when RAGE9 changes
+                            // outfits: keep original pieces hidden & refresh shader routing in
+                            // place, and defer any full rebuild until gameplay resumes.
+                            swap.tick_cutscene_keepalive(dh);
+                            self.avatar_slots[idx]
+                                .rebuild_gate
+                                .arm_cutscene_or_outfit(now_ms);
+                            return;
+                        }
                         viper::log!(
                             "model-replacement: partner {}'s render data/outfit changed ({reason}) under '{}'; rebuilding isolated avatar",
                             partner_slot.label(),
@@ -2329,7 +2344,7 @@ impl FrontendState {
                         );
                         self.avatar_slots[idx]
                             .rebuild_gate
-                            .arm_cutscene_or_outfit(viper_rt::sys::now_ms());
+                            .arm_cutscene_or_outfit(now_ms);
                     }
                 }
             }
@@ -2339,7 +2354,11 @@ impl FrontendState {
         if g.cutscene_active() {
             return;
         }
-        if self.avatar_slots[idx].rebuild_gate.tick(viper_rt::sys::now_ms()) {
+        let now_ms = viper_rt::sys::now_ms();
+        if self.avatar_slots[idx].rebuild_gate.tick(now_ms) {
+            return;
+        }
+        if avatar_install_staggered(self.last_avatar_install_ms, now_ms) {
             return;
         }
         if self.avatar_slots[idx].failed_ped == Some(dh) {
@@ -2368,7 +2387,7 @@ impl FrontendState {
             self.native_tex_seq
         );
         let cached = &self.cached_native_glbs[cache_idx];
-        match avatar_swap::EnhancedAvatarSwap::install_prebuilt(
+        let install_res = avatar_swap::EnhancedAvatarSwap::install_prebuilt(
             g,
             &partner_ped,
             &cached.prebuilt,
@@ -2378,7 +2397,9 @@ impl FrontendState {
             match_joints,
             None,
             cached.morph_bank.as_ref(),
-        ) {
+        );
+        self.last_avatar_install_ms = viper_rt::sys::now_ms();
+        match install_res {
             Ok(swap) => {
                 let _ = partner_ped.reset_alpha();
                 let note = &swap.install_note;
@@ -2495,6 +2516,17 @@ impl FrontendState {
                         return true;
                     }
                     Some(reason) => {
+                        let now_ms = viper_rt::sys::now_ms();
+                        if g.cutscene_active() {
+                            // Never tear down the custom avatar mid-cutscene when RAGE9 changes
+                            // outfits: keep original pieces hidden & refresh shader routing in
+                            // place, and defer any full rebuild until gameplay resumes.
+                            swap.tick_cutscene_keepalive(dh);
+                            self.avatar_slots[pidx]
+                                .rebuild_gate
+                                .arm_cutscene_or_outfit(now_ms);
+                            return true;
+                        }
                         // RAGE9 rebuilt `CPedRenderData` / `RD_COMP_ENTRIES` (gun/duffel bag slung
                         // on back, bed enter/exit, script outfit change) or swapped host drawables:
                         // restore cleanly and re-apply once the new render data has settled.
@@ -2504,7 +2536,7 @@ impl FrontendState {
                         );
                         self.avatar_slots[pidx]
                             .rebuild_gate
-                            .arm_cutscene_or_outfit(viper_rt::sys::now_ms());
+                            .arm_cutscene_or_outfit(now_ms);
                     }
                 }
             }
@@ -2525,7 +2557,11 @@ impl FrontendState {
             return false;
         }
 
-        if self.avatar_slots[pidx].rebuild_gate.tick(viper_rt::sys::now_ms()) {
+        let now_ms = viper_rt::sys::now_ms();
+        if self.avatar_slots[pidx].rebuild_gate.tick(now_ms) {
+            return false;
+        }
+        if avatar_install_staggered(self.last_avatar_install_ms, now_ms) {
             return false;
         }
 
@@ -2565,7 +2601,7 @@ impl FrontendState {
         };
         if use_multi {
             let cached = &self.cached_native_glbs[cache_idx];
-            match avatar_swap::EnhancedAvatarSwap::install_prebuilt(
+            let install_res = avatar_swap::EnhancedAvatarSwap::install_prebuilt(
                 g,
                 &me,
                 &cached.prebuilt,
@@ -2575,7 +2611,9 @@ impl FrontendState {
                 match_joints,
                 pre_hide.as_ref(),
                 cached.morph_bank.as_ref(),
-            ) {
+            );
+            self.last_avatar_install_ms = viper_rt::sys::now_ms();
+            match install_res {
                 Ok(swap) => {
                     if pre_hide.is_some() {
                         // The model's own visibility guard holds the originals now.
@@ -3127,6 +3165,7 @@ pub fn register(m: &mut Mod) {
         no_ragdoll: false,
         keep_timer: 0,
         avatar_slots: [AvatarSlot::empty(), AvatarSlot::empty(), AvatarSlot::empty()],
+        last_avatar_install_ms: 0,
         native_swap: None,
         native_swap_bufs: Vec::new(),
         native_shader_guard: shader_restore::ShaderSlotGuard::default(),
@@ -6429,6 +6468,30 @@ const PAGE_PROTAGONIST_STORY: u32 = 16;
 const PAGE_PROTAGONIST_ALL_PEDS: u32 = 17;
 const PAGE_BODY_PACKS: u32 = 18;
 const PAGE_BODY_PACK_DETAIL: u32 = 19;
+const PAGE_BODY_PACK_SETTINGS: u32 = 20;
+const PAGE_BODY_PACK_SKIN_TONE: u32 = 21;
+const PAGE_BODY_PACK_DEBUG: u32 = 22;
+
+/// Minimum gap (`ms`) between consecutive `EnhancedAvatarSwap::install_prebuilt` builds across
+/// protagonist slots so Jason + Lucia never rebuild back-to-back on the same frame.
+const AVATAR_INSTALL_STAGGER_MS: u64 = 250;
+
+#[inline]
+fn avatar_install_staggered(last_install_ms: u64, now_ms: u64) -> bool {
+    last_install_ms != 0 && now_ms.saturating_sub(last_install_ms) < AVATAR_INSTALL_STAGGER_MS
+}
+
+#[inline]
+fn is_body_pack_studio_page(pid: u32) -> bool {
+    matches!(
+        pid,
+        PAGE_BODY_PACKS
+            | PAGE_BODY_PACK_DETAIL
+            | PAGE_BODY_PACK_SETTINGS
+            | PAGE_BODY_PACK_SKIN_TONE
+            | PAGE_BODY_PACK_DEBUG
+    )
+}
 
 /// How far "Pick nearby character" looks, in metres.
 const NEARBY_RADIUS: f32 = 30.0;
@@ -6511,15 +6574,15 @@ fn claim_screen_page(p: &mut Page) {
     *p = page.drawn_by_mod();
 }
 
-/// Metadata for the 5 graphical Skin Tone Tuner sliders on `PAGE_BODY_PACKS`:
+/// Metadata for the 5 graphical Skin Tone Tuner sliders on `PAGE_BODY_PACK_SKIN_TONE`:
 /// `(label, field, min, max, default_vanilla)`.
 fn skin_slider_meta(row: usize) -> Option<(&'static str, body_packs::SkinTuneField, f32, f32, f32)> {
     match row {
-        9 => Some(("Skin Brightness", body_packs::SkinTuneField::Luma, 0.40, 1.50, body_packs::SKIN_TUNE_DEFAULT_LUMA)),
-        10 => Some(("Skin Red (R)", body_packs::SkinTuneField::R, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_R)),
-        11 => Some(("Skin Green (G)", body_packs::SkinTuneField::G, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_G)),
-        12 => Some(("Skin Blue (B)", body_packs::SkinTuneField::B, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_B)),
-        13 => Some(("Skin Matte / Roughness", body_packs::SkinTuneField::Rough, 0.50, 1.00, body_packs::SKIN_TUNE_DEFAULT_ROUGH)),
+        1 => Some(("Skin Brightness", body_packs::SkinTuneField::Luma, 0.40, 1.50, body_packs::SKIN_TUNE_DEFAULT_LUMA)),
+        2 => Some(("Skin Red (R)", body_packs::SkinTuneField::R, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_R)),
+        3 => Some(("Skin Green (G)", body_packs::SkinTuneField::G, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_G)),
+        4 => Some(("Skin Blue (B)", body_packs::SkinTuneField::B, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_B)),
+        5 => Some(("Skin Matte / Roughness", body_packs::SkinTuneField::Rough, 0.50, 1.00, body_packs::SKIN_TUNE_DEFAULT_ROUGH)),
         _ => None,
     }
 }
@@ -6534,9 +6597,9 @@ fn skin_tune_value(t: body_packs::SkinTune, field: body_packs::SkinTuneField) ->
     }
 }
 
-/// Builds the graphical [`studio_ui::SliderSpec`] table for `p` (rows 8..=12 on `PAGE_BODY_PACKS`).
+/// Builds the graphical [`studio_ui::SliderSpec`] table for `p` (rows 1..=5 on `PAGE_BODY_PACK_SKIN_TONE`).
 pub(crate) fn page_slider_specs(p: &Page) -> Vec<Option<studio_ui::SliderSpec>> {
-    if p.id != PAGE_BODY_PACKS {
+    if p.id != PAGE_BODY_PACK_SKIN_TONE {
         return Vec::new();
     }
     let t = body_packs::current_skin_tune();
@@ -6563,8 +6626,8 @@ pub(crate) fn page_slider_specs(p: &Page) -> Vec<Option<studio_ui::SliderSpec>> 
 pub(crate) fn page_to_screen_view_with_top(p: &Page) -> (usize, screen::View) {
     let sliders = page_slider_specs(p);
     let at = p.selected();
-    let (sub, hints) = if p.id == PAGE_BODY_PACKS {
-        let preset_lbl = format!("Body Packs > {}", body_packs::current_skin_tone().label());
+    let (sub, hints) = if p.id == PAGE_BODY_PACK_SKIN_TONE {
+        let preset_lbl = format!("Skin Tone > {}", body_packs::current_skin_tone().label());
         if skin_slider_meta(at).is_some() {
             (
                 preset_lbl,
@@ -6576,6 +6639,11 @@ pub(crate) fn page_to_screen_view_with_top(p: &Page) -> (usize, screen::View) {
                 "Click/Enter select  RMB outside=orbit  MMB=height  Wheel=zoom  B/Esc back",
             )
         }
+    } else if is_body_pack_studio_page(p.id) {
+        (
+            String::from("Body Packs"),
+            "Click/Enter select  RMB outside=orbit  MMB=height  Wheel=zoom  B/Esc back",
+        )
     } else if p.search.is_some() {
         (String::new(), "Type to search  Click/Enter select  B/Esc back")
     } else {
@@ -7250,80 +7318,30 @@ impl ReplaceMenu {
     fn body_packs_page(&self) -> Page {
         let s = self.shared.borrow();
         let pd = s.body_packs.diagnostics();
-        let mode_lbl = if s.body_packs.full_mode {
-            "Full (Head+Body)"
-        } else {
-            "Hybrid (Keep Head+Hair)"
-        };
+        let mode_short = if s.body_packs.full_mode { "Full" } else { "Hybrid" };
+        let clothes_short = if clothing_fit::wear_vanilla_clothing() { "Clothes ON" } else { "Nude" };
         let mut rows = vec![
             Row::action("Rescan mods\\body_packs\\")
                 .detail(format!("{} found", s.body_packs.packs().len()))
-                .description("Scans <game>\\mods\\body_packs\\*\\body_pack.json for custom character & body packs."),
-            Row::toggle("Full Swap Mode (OFF = Hybrid)", s.body_packs.full_mode)
-                .detail(mode_lbl)
-                .description("OFF (Recommended Hybrid): preserves retail GTA VI Head, FaceEngine facial expressions & strand hair while swapping body drawables. ON: swaps head + body."),
+                .description("Scans mods\\body_packs\\ (including Male\\ and Female\\ subfolders) for custom character & body packs."),
             Row::action("Restore Vanilla Body (All)")
                 .detail(format!("{} active", pd.active_slots))
                 .description("Restores all active Body Pack swaps back to retail GTA VI meshes."),
-            Row::action("Debug Overlay")
-                .detail(s.body_packs.debug_overlay.label())
-                .description("Cycles live 3D alignment overlay: Off -> Skeleton + Bounds (live bones + AABB + pelvis/head crosshairs) -> Vertex Cloud + Bones (host-colored vertex dots: cyan/lime/magenta/yellow)."),
-            Row::action("Live Pack Diagnostics")
-                .detail(format!("Watchdog: {}", pd.total_watchdog_reapplies))
-                .description(format!("{} — {}", pd.primary_summary, pd.primary_detail)),
-            Row::toggle(
-                "Disable game overlay textures",
-                body_packs::DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed),
-            )
-            .description("Neutralise game ped_skin overlay/cavity/mask slots (ON by default) with flat mid-grey [128,128,128,255] to prevent dark blotches while keeping diffuse sRGB-decoded and detail normals flat."),
-            Row::toggle(
-                "Unbind pack spec map",
-                body_packs::DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed),
-            )
-            .description("Debug A/B (off by default): the pack's specular map is replaced by a neutral one."),
-            Row::toggle(
-                "Skin Micro-Pores",
-                body_packs::SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed),
-            )
-            .description("Overlay Layer 1 (ON by default): binds a seamless 256x256 organic skin micro-pore normal map to DetailBump (0x0CD27763) for close-up skin grain matching Lucia's neck."),
-            Row::action("Skin Tone Match")
+            Row::submenu("Swap & Clothing Options")
+                .detail(format!("{mode_short} · {clothes_short}"))
+                .description("Hybrid/Full swap mode, Skin Source Mode (Vanilla vs VaM), Vanilla Clothing toggle, and Persist Body Packs across saves."),
+            Row::submenu("Skin Tone & Shading")
                 .detail(body_packs::current_skin_tone().label())
-                .description("Head-to-body linear skin tone preset (syncs sliders below). Click or Left/Right cycles live: Auto -> Original VaM -> Cooler -> Warmer -> Lighter -> Darker."),
-            Row::action("Skin Brightness")
-                .detail(format!("{:.2}", body_packs::current_skin_tune().luma))
-                .description("Live linear skin brightness (0.40..1.50, default 0.82). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
-            Row::action("Skin Red (R)")
-                .detail(format!("{:.2}", body_packs::current_skin_tune().r))
-                .description("Live linear Red channel gain (0.30..1.40, default 0.62). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
-            Row::action("Skin Green (G)")
-                .detail(format!("{:.2}", body_packs::current_skin_tune().g))
-                .description("Live linear Green channel gain (0.30..1.40, default 0.78). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
-            Row::action("Skin Blue (B)")
-                .detail(format!("{:.2}", body_packs::current_skin_tune().b))
-                .description("Live linear Blue channel gain (0.30..1.40, default 0.86). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
-            Row::action("Skin Matte / Roughness")
-                .detail(format!("{:.2}", body_packs::current_skin_tune().rough))
-                .description("Live PBR skin roughness (0.50=glossy, 0.86=matte default, 1.00=ultra-matte). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
-            Row::action("Log Current Skin Tone")
-                .detail("Save to log")
-                .description("Writes [SKIN_TONE_MATCH] pack=<id> luma=... r=... g=... b=... rough=... to viper-model-replacement.log and shows a toast with the exact 5 numbers."),
-            Row::action("Skin Source Mode")
-                .detail(vanilla_skin::current_skin_mode().label())
-                .description("Switch between Vanilla Skin (Hybrid) (default — reuses ped's live vanilla skin + overlays on body, VaM textures on detail zones) and VaM Skin (external VaM textures + calibrated tone)."),
-            Row::action("Vanilla Clothing")
-                .detail(if clothing_fit::wear_vanilla_clothing() { "ON" } else { "OFF" })
-                .description("ON (default): keep native GTA VI shirts, pants, dresses, shoes & accessories visible over the replacement body and smoothly tuck covered body mesh inside garments. OFF: hide all clothing (nude mode)."),
-            Row::toggle("Persist Body Packs", s.persist_body_packs)
-                .description("Independent of ped replacement rules: automatically remembers applied Body Packs (Current Player / Lucia / Jason + Skin Mode / Clothing options) and re-applies them across save loads and game restarts."),
-            Row::action("Clear Saved Body Packs")
-                .detail(if s.body_packs.snapshot_persistent().is_empty() { "None" } else { "Clear" })
-                .description("Clears persisted Body Pack assignments so they will not auto-apply on next load (does not affect ped replacement rules)."),
+                .description("Head-to-body skin tone presets, live Brightness / R / G / B / Roughness sliders, Skin Micro-Pores, and tone logger."),
+            Row::submenu("Diagnostics & Debug")
+                .detail(s.body_packs.debug_overlay.label())
+                .description("3D alignment debug overlay, live watchdog diagnostics, and texture A/B debug toggles."),
         ];
         if s.body_packs.packs().is_empty() {
             rows.push(
                 Row::action("(No packs found)")
-                    .detail("mods\\body_packs\\")
-                    .description("Place a pack folder containing body_pack.json, body.glb, and optional tex_diffuse/bump/spec PNGs into <game>\\mods\\body_packs\\<name>\\."),
+                    .detail("Male\\ / Female\\")
+                    .description("Drop pack folders into <game>\\mods\\body_packs\\Male\\<name>\\, \\Female\\<name>\\, or directly in \\body_packs\\<name>\\."),
             );
         } else {
             for pack in s.body_packs.packs() {
@@ -7351,6 +7369,89 @@ impl ReplaceMenu {
             }
         }
         Page::new(PAGE_BODY_PACKS, "Body Packs", rows)
+    }
+
+    fn body_pack_settings_page(&self) -> Page {
+        let s = self.shared.borrow();
+        let mode_lbl = if s.body_packs.full_mode {
+            "Full (Head+Body)"
+        } else {
+            "Hybrid (Keep Head+Hair)"
+        };
+        let rows = vec![
+            Row::toggle("Full Swap Mode (OFF = Hybrid)", s.body_packs.full_mode)
+                .detail(mode_lbl)
+                .description("OFF (Recommended Hybrid): preserves retail GTA VI Head, FaceEngine facial expressions & strand hair while swapping body drawables. ON: swaps head + body."),
+            Row::action("Skin Source Mode")
+                .detail(vanilla_skin::current_skin_mode().label())
+                .description("Switch between Vanilla Skin (Hybrid) (default — reuses ped's live vanilla skin + overlays on body, VaM textures on detail zones) and VaM Skin (external VaM textures + calibrated tone)."),
+            Row::action("Vanilla Clothing")
+                .detail(if clothing_fit::wear_vanilla_clothing() { "ON" } else { "OFF" })
+                .description("ON (default): keep native GTA VI shirts, pants, dresses, shoes & accessories visible over the replacement body and smoothly tuck covered body mesh inside garments. OFF: hide all clothing (nude mode)."),
+            Row::toggle("Persist Body Packs", s.persist_body_packs)
+                .description("Independent of ped replacement rules: automatically remembers applied Body Packs (Current Player / Lucia / Jason + Skin Mode / Clothing options) and re-applies them across save loads and game restarts."),
+            Row::action("Clear Saved Body Packs")
+                .detail(if s.body_packs.snapshot_persistent().is_empty() { "None" } else { "Clear" })
+                .description("Clears persisted Body Pack assignments so they will not auto-apply on next load (does not affect ped replacement rules)."),
+        ];
+        Page::new(PAGE_BODY_PACK_SETTINGS, "Swap & Clothing Options", rows)
+    }
+
+    fn body_pack_skin_tone_page(&self) -> Page {
+        let t = body_packs::current_skin_tune();
+        let rows = vec![
+            Row::action("Skin Tone Match")
+                .detail(body_packs::current_skin_tone().label())
+                .description("Head-to-body linear skin tone preset (syncs sliders below). Click or Left/Right cycles live: Auto -> Original VaM -> Cooler -> Warmer -> Lighter -> Darker."),
+            Row::action("Skin Brightness")
+                .detail(format!("{:.2}", t.luma))
+                .description("Live linear skin brightness (0.40..1.50, default 0.82). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Skin Red (R)")
+                .detail(format!("{:.2}", t.r))
+                .description("Live linear Red channel gain (0.30..1.40, default 0.62). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Skin Green (G)")
+                .detail(format!("{:.2}", t.g))
+                .description("Live linear Green channel gain (0.30..1.40, default 0.78). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Skin Blue (B)")
+                .detail(format!("{:.2}", t.b))
+                .description("Live linear Blue channel gain (0.30..1.40, default 0.86). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Skin Matte / Roughness")
+                .detail(format!("{:.2}", t.rough))
+                .description("Live PBR skin roughness (0.50=glossy, 0.86=matte default, 1.00=ultra-matte). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::toggle(
+                "Skin Micro-Pores",
+                body_packs::SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed),
+            )
+            .description("Overlay Layer 1 (ON by default): binds a seamless 256x256 organic skin micro-pore normal map to DetailBump (0x0CD27763) for close-up skin grain matching Lucia's neck."),
+            Row::action("Log Current Skin Tone")
+                .detail("Save to log")
+                .description("Writes [SKIN_TONE_MATCH] pack=<id> luma=... r=... g=... b=... rough=... to viper-model-replacement.log and shows a toast with the exact 5 numbers."),
+        ];
+        Page::new(PAGE_BODY_PACK_SKIN_TONE, "Skin Tone & Shading", rows)
+    }
+
+    fn body_pack_debug_page(&self) -> Page {
+        let s = self.shared.borrow();
+        let pd = s.body_packs.diagnostics();
+        let rows = vec![
+            Row::action("Debug Overlay")
+                .detail(s.body_packs.debug_overlay.label())
+                .description("Cycles live 3D alignment overlay: Off -> Skeleton + Bounds (live bones + AABB + pelvis/head crosshairs) -> Vertex Cloud + Bones (host-colored vertex dots: cyan/lime/magenta/yellow)."),
+            Row::action("Live Pack Diagnostics")
+                .detail(format!("Watchdog: {}", pd.total_watchdog_reapplies))
+                .description(format!("{} — {}", pd.primary_summary, pd.primary_detail)),
+            Row::toggle(
+                "Disable game overlay textures",
+                body_packs::DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed),
+            )
+            .description("Neutralise game ped_skin overlay/cavity/mask slots (ON by default) with flat mid-grey [128,128,128,255] to prevent dark blotches while keeping diffuse sRGB-decoded and detail normals flat."),
+            Row::toggle(
+                "Unbind pack spec map",
+                body_packs::DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed),
+            )
+            .description("Debug A/B (off by default): the pack's specular map is replaced by a neutral one."),
+        ];
+        Page::new(PAGE_BODY_PACK_DEBUG, "Diagnostics & Debug", rows)
     }
 
     fn body_pack_detail_page(&self) -> Page {
@@ -7810,7 +7911,7 @@ impl ReplaceMenu {
     fn sync_screen(&mut self, g: &Game<'_>, menu: &mut Menu) {
         if let Some(p) = menu.page_mut() {
             let pid = p.id;
-            let on_slider = pid == PAGE_BODY_PACKS && skin_slider_meta(p.selected()).is_some();
+            let on_slider = pid == PAGE_BODY_PACK_SKIN_TONE && skin_slider_meta(p.selected()).is_some();
             camera::set_trigger_zoom_suppressed(on_slider);
             let (top, view) = page_to_screen_view_with_top(p);
             self.studio_top = top;
@@ -7819,7 +7920,7 @@ impl ReplaceMenu {
                 claim_screen_page(p);
                 studio_mouse::set_active(true);
             }
-            if pid == PAGE_BODY_PACKS || pid == PAGE_BODY_PACK_DETAIL {
+            if is_body_pack_studio_page(pid) {
                 // Studio Orbit/Zoom camera framed on upper torso/neck/head for live skin-tone inspection.
                 self.camera.look(g, camera::Focus(0.50, 1.35, false));
             } else {
@@ -7863,8 +7964,8 @@ impl ReplaceMenu {
         }
         let v = skin_tune_value(t, field);
         if let Some(p) = menu.page_mut() {
-            if let Some(r8) = p.rows.get_mut(8) {
-                r8.detail = String::from(body_packs::current_skin_tone().label());
+            if let Some(r0) = p.rows.get_mut(0) {
+                r0.detail = String::from(body_packs::current_skin_tone().label());
             }
             if let Some(rs) = p.rows.get_mut(row) {
                 rs.detail = format!("{v:.2}");
@@ -7959,7 +8060,7 @@ impl MenuHandler for ReplaceMenu {
 
         // Continue active mouse slider drag smoothly even if cursor drifts vertically.
         if let Some(drag_row) = self.studio_drag.row {
-            if mf.l_down && page_id == PAGE_BODY_PACKS {
+            if mf.l_down && page_id == PAGE_BODY_PACK_SKIN_TONE {
                 if let Some((_, field, min, max, _)) = skin_slider_meta(drag_row) {
                     let cur = skin_tune_value(body_packs::current_skin_tune(), field);
                     let cur_norm = studio_ui::slider_norm(cur, min, max);
@@ -8001,7 +8102,7 @@ impl MenuHandler for ReplaceMenu {
                 if let Some(p) = menu.page_mut() {
                     p.select(row_idx);
                 }
-                if page_id == PAGE_BODY_PACKS {
+                if page_id == PAGE_BODY_PACK_SKIN_TONE {
                     if let Some((_, field, min, max, _)) = skin_slider_meta(row_idx) {
                         let cur = skin_tune_value(body_packs::current_skin_tune(), field);
                         let cur_norm = studio_ui::slider_norm(cur, min, max);
@@ -8033,7 +8134,7 @@ impl MenuHandler for ReplaceMenu {
         }
 
         // Right-click on a graphical slider resets it to its MatchHead / matte default!
-        if mf.r_clicked && page_id == PAGE_BODY_PACKS {
+        if mf.r_clicked && page_id == PAGE_BODY_PACK_SKIN_TONE {
             if let Some(row_idx) = hit_global {
                 if let Some((_, _, _, _, vanilla)) = skin_slider_meta(row_idx) {
                     self.apply_skin_slider_value(g, menu, row_idx, vanilla, false);
@@ -8044,7 +8145,7 @@ impl MenuHandler for ReplaceMenu {
 
         // Mouse wheel: nudge hovered slider by +/-0.01, or scroll list selection.
         if mf.wheel_steps != 0 {
-            if page_id == PAGE_BODY_PACKS {
+            if page_id == PAGE_BODY_PACK_SKIN_TONE {
                 if let Some(row_idx) = hit_global {
                     if let Some((_, field, _, _, _)) = skin_slider_meta(row_idx) {
                         if studio_mouse::PanelLayout::on_slider_track(mf.sx) {
@@ -8184,8 +8285,54 @@ impl ReplaceMenu {
                 let _ = g.notify(&TR.t("notify.saved_cleared"));
             }
 
-            // Body Packs (Hybrid / Full) submenu
-            Event::Toggled { page: PAGE_BODY_PACKS, row: 1, on } => {
+            // Body Packs hub + grouped submenus (`Swap & Clothing Options`, `Skin Tone & Shading`, `Diagnostics & Debug`)
+            Event::Selected { page: PAGE_BODY_PACKS, row } => {
+                match row {
+                    0 => {
+                        let n = self.shared.borrow_mut().body_packs.rescan();
+                        let _ = g.notify(&format!("Scanned mods\\body_packs\\: {n} pack(s) found"));
+                    }
+                    1 => {
+                        let mut s = self.shared.borrow_mut();
+                        s.body_packs.clear_all();
+                        if s.persist_body_packs {
+                            save_body_packs_state(g, &s.body_packs);
+                        }
+                        drop(s);
+                        let _ = g.notify("Restored vanilla meshes for all Body Packs");
+                    }
+                    2 => {
+                        menu.push(self.body_pack_settings_page());
+                        return Ok(());
+                    }
+                    3 => {
+                        menu.push(self.body_pack_skin_tone_page());
+                        return Ok(());
+                    }
+                    4 => {
+                        menu.push(self.body_pack_debug_page());
+                        return Ok(());
+                    }
+                    r if r >= 5 => {
+                        let idx = r - 5;
+                        let len = self.shared.borrow().body_packs.packs().len();
+                        if idx < len {
+                            self.selected_body_pack = idx;
+                            menu.push(self.body_pack_detail_page());
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_packs_page();
+                    p.select(sel);
+                }
+            }
+
+            // Body Packs > Swap & Clothing Options submenu
+            Event::Toggled { page: PAGE_BODY_PACK_SETTINGS, row: 0, on } => {
                 {
                     let mut s = self.shared.borrow_mut();
                     s.body_packs.full_mode = on;
@@ -8195,36 +8342,11 @@ impl ReplaceMenu {
                 }
                 if let Some(p) = menu.page_mut() {
                     let sel = p.selected();
-                    *p = self.body_packs_page();
+                    *p = self.body_pack_settings_page();
                     p.select(sel);
                 }
             }
-            Event::Toggled { page: PAGE_BODY_PACKS, row: 5, on } => {
-                body_packs::set_tex_debug(Some(on), None);
-                if let Some(p) = menu.page_mut() {
-                    let sel = p.selected();
-                    *p = self.body_packs_page();
-                    p.select(sel);
-                }
-            }
-            Event::Toggled { page: PAGE_BODY_PACKS, row: 6, on } => {
-                body_packs::set_tex_debug(None, Some(on));
-                if let Some(p) = menu.page_mut() {
-                    let sel = p.selected();
-                    *p = self.body_packs_page();
-                    p.select(sel);
-                }
-            }
-            Event::Toggled { page: PAGE_BODY_PACKS, row: 7, on } => {
-                body_packs::set_skin_micro_pores(on);
-                let _ = g.notify(if on { "Skin Micro-Pores: ON" } else { "Skin Micro-Pores: OFF (flat)" });
-                if let Some(p) = menu.page_mut() {
-                    let sel = p.selected();
-                    *p = self.body_packs_page();
-                    p.select(sel);
-                }
-            }
-            Event::Toggled { page: PAGE_BODY_PACKS, row: 17, on } => {
+            Event::Toggled { page: PAGE_BODY_PACK_SETTINGS, row: 3, on } => {
                 {
                     let mut s = self.shared.borrow_mut();
                     s.persist_body_packs = on;
@@ -8240,44 +8362,98 @@ impl ReplaceMenu {
                 });
                 if let Some(p) = menu.page_mut() {
                     let sel = p.selected();
-                    *p = self.body_packs_page();
+                    *p = self.body_pack_settings_page();
                     p.select(sel);
                 }
             }
-            Event::Selected { page: PAGE_BODY_PACKS, row } => {
+            Event::Selected { page: PAGE_BODY_PACK_SETTINGS, row } => {
                 match row {
-                    0 => {
-                        let n = self.shared.borrow_mut().body_packs.rescan();
-                        let _ = g.notify(&format!("Scanned mods\\body_packs\\: {n} pack(s) found"));
+                    1 => {
+                        let next = {
+                            let mut s = self.shared.borrow_mut();
+                            let n = s.body_packs.cycle_skin_mode();
+                            if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
+                                save_body_packs_state(g, &s.body_packs);
+                            }
+                            n
+                        };
+                        let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
                     }
                     2 => {
-                        let mut s = self.shared.borrow_mut();
-                        s.body_packs.clear_all();
-                        if s.persist_body_packs {
-                            save_body_packs_state(g, &s.body_packs);
-                        }
-                        drop(s);
-                        let _ = g.notify("Restored vanilla meshes for all Body Packs");
-                    }
-                    3 => {
-                        let next = self.shared.borrow_mut().body_packs.cycle_debug_overlay();
-                        let _ = g.notify(&format!("Body Pack Debug Overlay: {}", next.label()));
+                        let on = {
+                            let mut s = self.shared.borrow_mut();
+                            let on = s.body_packs.toggle_wear_vanilla_clothing();
+                            if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
+                                save_body_packs_state(g, &s.body_packs);
+                            }
+                            on
+                        };
+                        let _ = g.notify(if on {
+                            "Vanilla Clothing: ON (clothes visible + body tuck active)"
+                        } else {
+                            "Vanilla Clothing: OFF (classic nude mode)"
+                        });
                     }
                     4 => {
-                        let pd = self.shared.borrow().body_packs.diagnostics();
-                        let _ = g.notify(&format!("{}: {}", pd.primary_summary, pd.primary_detail));
+                        clear_saved_body_packs(g);
+                        self.shared.borrow_mut().body_packs.clear_pending_startup();
+                        let _ = g.notify("Cleared saved Body Packs (ped replacement rules untouched)");
                     }
-                    8 => {
+                    _ => {}
+                }
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_pack_settings_page();
+                    p.select(sel);
+                }
+            }
+            Event::Side { page: PAGE_BODY_PACK_SETTINGS, .. } => {
+                studio_mouse::hide_cursor();
+                let sel = menu.page().map(|p| p.selected()).unwrap_or(0);
+                if sel == 1 {
+                    let next = self.shared.borrow_mut().body_packs.cycle_skin_mode();
+                    let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.body_pack_settings_page();
+                        p.select(1);
+                    }
+                } else if sel == 2 {
+                    let on = self.shared.borrow_mut().body_packs.toggle_wear_vanilla_clothing();
+                    let _ = g.notify(if on {
+                        "Vanilla Clothing: ON (clothes visible + body tuck active)"
+                    } else {
+                        "Vanilla Clothing: OFF (classic nude mode)"
+                    });
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.body_pack_settings_page();
+                        p.select(2);
+                    }
+                }
+            }
+
+            // Body Packs > Skin Tone & Shading submenu
+            Event::Toggled { page: PAGE_BODY_PACK_SKIN_TONE, row: 6, on } => {
+                body_packs::set_skin_micro_pores(on);
+                let _ = g.notify(if on { "Skin Micro-Pores: ON" } else { "Skin Micro-Pores: OFF (flat)" });
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_pack_skin_tone_page();
+                    p.select(sel);
+                }
+            }
+            Event::Selected { page: PAGE_BODY_PACK_SKIN_TONE, row } => {
+                match row {
+                    0 => {
                         let next = self.shared.borrow_mut().body_packs.cycle_skin_tone(g);
                         let _ = g.notify(&format!("Skin Tone Match: {}", next.label()));
                     }
-                    9..=13 => {
+                    1..=5 => {
                         if let Some((_, field, _, _, _)) = skin_slider_meta(row) {
                             let t = self.shared.borrow_mut().body_packs.step_skin_tune_field(g, field, 0.05, true);
                             let val = skin_tune_value(t, field);
                             if let Some(p) = menu.page_mut() {
-                                if let Some(r8) = p.rows.get_mut(8) {
-                                    r8.detail = String::from(body_packs::current_skin_tone().label());
+                                if let Some(r0) = p.rows.get_mut(0) {
+                                    r0.detail = String::from(body_packs::current_skin_tone().label());
                                 }
                                 if let Some(rs) = p.rows.get_mut(row) {
                                     rs.detail = format!("{val:.2}");
@@ -8286,7 +8462,7 @@ impl ReplaceMenu {
                         }
                         return Ok(());
                     }
-                    14 => {
+                    7 => {
                         let t = body_packs::current_skin_tune();
                         let pack_id = {
                             let s = self.shared.borrow();
@@ -8312,87 +8488,65 @@ impl ReplaceMenu {
                         ));
                         return Ok(());
                     }
-                    15 => {
-                        let next = {
-                            let mut s = self.shared.borrow_mut();
-                            let n = s.body_packs.cycle_skin_mode();
-                            if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
-                                save_body_packs_state(g, &s.body_packs);
-                            }
-                            n
-                        };
-                        let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
-                    }
-                    16 => {
-                        let on = {
-                            let mut s = self.shared.borrow_mut();
-                            let on = s.body_packs.toggle_wear_vanilla_clothing();
-                            if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
-                                save_body_packs_state(g, &s.body_packs);
-                            }
-                            on
-                        };
-                        let _ = g.notify(if on {
-                            "Vanilla Clothing: ON (clothes visible + body tuck active)"
-                        } else {
-                            "Vanilla Clothing: OFF (classic nude mode)"
-                        });
-                    }
-                    18 => {
-                        clear_saved_body_packs(g);
-                        self.shared.borrow_mut().body_packs.clear_pending_startup();
-                        let _ = g.notify("Cleared saved Body Packs (ped replacement rules untouched)");
-                    }
-                    r if r >= 19 => {
-                        let idx = r - 19;
-                        let len = self.shared.borrow().body_packs.packs().len();
-                        if idx < len {
-                            self.selected_body_pack = idx;
-                            menu.push(self.body_pack_detail_page());
-                            return Ok(());
-                        }
-                    }
                     _ => {}
                 }
                 if let Some(p) = menu.page_mut() {
                     let sel = p.selected();
-                    *p = self.body_packs_page();
+                    *p = self.body_pack_skin_tone_page();
                     p.select(sel);
                 }
             }
-            Event::Side { page: PAGE_BODY_PACKS, right } => {
+            Event::Side { page: PAGE_BODY_PACK_SKIN_TONE, right } => {
                 studio_mouse::hide_cursor();
                 let sel = menu.page().map(|p| p.selected()).unwrap_or(0);
-                if sel == 8 {
+                if sel == 0 {
                     let next = self.shared.borrow_mut().body_packs.cycle_skin_tone(g);
                     let _ = g.notify(&format!("Skin Tone Match: {}", next.label()));
                     if let Some(p) = menu.page_mut() {
-                        *p = self.body_packs_page();
-                        p.select(8);
-                    }
-                } else if sel == 15 {
-                    let next = self.shared.borrow_mut().body_packs.cycle_skin_mode();
-                    let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
-                    if let Some(p) = menu.page_mut() {
-                        *p = self.body_packs_page();
-                        p.select(15);
-                    }
-                } else if sel == 16 {
-                    let on = self.shared.borrow_mut().body_packs.toggle_wear_vanilla_clothing();
-                    let _ = g.notify(if on {
-                        "Vanilla Clothing: ON (clothes visible + body tuck active)"
-                    } else {
-                        "Vanilla Clothing: OFF (classic nude mode)"
-                    });
-                    if let Some(p) = menu.page_mut() {
-                        *p = self.body_packs_page();
-                        p.select(16);
+                        *p = self.body_pack_skin_tone_page();
+                        p.select(0);
                     }
                 } else if let Some((_, field, _, _, _)) = skin_slider_meta(sel) {
                     let steps = self.studio_side.step(right, g.now_ms(), 1.0);
                     let delta = (steps * 0.01).clamp(-0.04, 0.04);
                     let cur = skin_tune_value(body_packs::current_skin_tune(), field);
                     self.apply_skin_slider_value(g, menu, sel, cur + delta, false);
+                }
+            }
+
+            // Body Packs > Diagnostics & Debug submenu
+            Event::Toggled { page: PAGE_BODY_PACK_DEBUG, row: 2, on } => {
+                body_packs::set_tex_debug(Some(on), None);
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_pack_debug_page();
+                    p.select(sel);
+                }
+            }
+            Event::Toggled { page: PAGE_BODY_PACK_DEBUG, row: 3, on } => {
+                body_packs::set_tex_debug(None, Some(on));
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_pack_debug_page();
+                    p.select(sel);
+                }
+            }
+            Event::Selected { page: PAGE_BODY_PACK_DEBUG, row } => {
+                match row {
+                    0 => {
+                        let next = self.shared.borrow_mut().body_packs.cycle_debug_overlay();
+                        let _ = g.notify(&format!("Body Pack Debug Overlay: {}", next.label()));
+                    }
+                    1 => {
+                        let pd = self.shared.borrow().body_packs.diagnostics();
+                        let _ = g.notify(&format!("{}: {}", pd.primary_summary, pd.primary_detail));
+                    }
+                    _ => {}
+                }
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_pack_debug_page();
+                    p.select(sel);
                 }
             }
             Event::Selected { page: PAGE_BODY_PACK_DETAIL, row } => {
@@ -8950,25 +9104,33 @@ mod tests {
     #[test]
     fn appearance_menu_studio_slider_view_encodes_graphical_slider_rows() {
         let mut rows = Vec::new();
-        for i in 0..15 {
+        for i in 0..8 {
             rows.push(Row::action(format!("Row {i}")).detail(format!("d{i}")));
         }
-        rows[9] = Row::action("Skin Brightness")
+        rows[1] = Row::action("Skin Brightness")
             .detail("0.82")
             .description("Live brightness");
-        let mut p = Page::new(PAGE_BODY_PACKS, "Body Packs", rows);
-        p.select(9);
+        let mut p = Page::new(PAGE_BODY_PACK_SKIN_TONE, "Skin Tone & Shading", rows);
+        p.select(1);
         let (top, v) = page_to_screen_view_with_top(&p);
-        assert_eq!(v.title, "BODY PACKS");
+        assert_eq!(v.title, "SKIN TONE & SHADING");
         assert!(v.hints.contains("Drag slider"), "hints={}", v.hints);
-        assert_eq!(v.counter, "10/15");
-        // Row 9 must be encoded as a real graphical Scaleform slider (`\ts\t<norm>\t<zero>`).
-        let vis_idx = 9 - top;
+        assert_eq!(v.counter, "2/8");
+        // Row 1 must be encoded as a real graphical Scaleform slider (`\ts\t<norm>\t<zero>`).
+        let vis_idx = 1 - top;
         let line = v.rows.lines().nth(vis_idx).expect("visible slider line");
         let cols: Vec<&str> = line.split('\t').collect();
         assert_eq!(cols.len(), 5, "slider line={line}");
         assert_eq!(cols[0], "Skin Brightness");
         assert_eq!(cols[2], "s");
+    }
+
+    #[test]
+    fn avatar_install_stagger_prevents_same_frame_dual_rebuild() {
+        assert!(!avatar_install_staggered(0, 1000));
+        assert!(avatar_install_staggered(1000, 1000));
+        assert!(avatar_install_staggered(1000, 1249));
+        assert!(!avatar_install_staggered(1000, 1250));
     }
 
     #[test]

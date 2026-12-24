@@ -639,6 +639,39 @@ mod win_fs {
         let wp = WidePath::join(&[&u16_dir], "");
         viper_rt::sys::list_dir(&wp)
     }
+
+    /// Creates `dir` and any missing parent segments using PEB-resolved `CreateDirectoryW`
+    /// (zero IAT imports). Safe to call when the directory already exists.
+    pub fn ensure_dir(dir: &str) -> bool {
+        let Some(create_p) = resolve_k("CreateDirectoryW") else {
+            return false;
+        };
+        let create: unsafe extern "system" fn(*const u16, *mut c_void) -> i32 =
+            unsafe { core::mem::transmute(create_p) };
+        let clean = dir.trim().replace('/', "\\");
+        let clean = clean.trim_end_matches('\\');
+        if clean.is_empty() {
+            return false;
+        }
+        let mut accum = String::new();
+        for (i, part) in clean.split('\\').enumerate() {
+            if part.is_empty() {
+                continue;
+            }
+            if i > 0 {
+                accum.push('\\');
+            }
+            accum.push_str(part);
+            // Skip bare drive letter (`C:`).
+            if accum.len() == 2 && accum.ends_with(':') {
+                continue;
+            }
+            let mut wide: Vec<u16> = accum.encode_utf16().collect();
+            wide.push(0);
+            let _ = unsafe { create(wide.as_ptr(), core::ptr::null_mut()) };
+        }
+        true
+    }
 }
 
 #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
@@ -649,6 +682,7 @@ mod win_fs {
     pub fn game_dir() -> Option<String> { None }
     pub fn viper_appdata_dir() -> Option<String> { None }
     pub fn list_dir_str(_dir: &str) -> Option<Vec<viper_rt::sys::DirEntry>> { None }
+    pub fn ensure_dir(_dir: &str) -> bool { false }
 }
 
 /// Lists entries inside `dir` (PEB-resolved `FindFirstFileW` on Windows, zero IAT imports).
@@ -693,6 +727,44 @@ impl DiscoveredPack {
     }
 }
 
+/// Infers `PackPedTarget::Male` / `Female` from a `Male/...` or `Female/...` parent folder when
+/// the pack manifest itself left `ped_target` as `Any` (preserves explicit manifest targets and
+/// root-level packs untouched).
+pub(crate) fn infer_pack_ped_target_from_folder(
+    folder_name: &str,
+    manifest_target: PackPedTarget,
+) -> PackPedTarget {
+    if manifest_target != PackPedTarget::Any {
+        return manifest_target;
+    }
+    let first = folder_name.split(['/', '\\']).next().unwrap_or("");
+    if first.eq_ignore_ascii_case("male") {
+        PackPedTarget::Male
+    } else if first.eq_ignore_ascii_case("female") {
+        PackPedTarget::Female
+    } else {
+        PackPedTarget::Any
+    }
+}
+
+/// Picks the primary `mods\body_packs` root where `Male/` and `Female/` subfolders should be
+/// auto-created: prefers the first candidate root that already exists (or its parent `mods` dir),
+/// otherwise falls back to the first candidate root.
+pub(crate) fn primary_pack_root_to_prepare<'a>(
+    roots: &'a [String],
+    exists: impl Fn(&str) -> bool,
+) -> Option<&'a str> {
+    if let Some(r) = roots.iter().find(|r| exists(r)) {
+        return Some(r.as_str());
+    }
+    if let Some(r) = roots.iter().find(|r| {
+        parent_dir_win(r).is_some_and(&exists)
+    }) {
+        return Some(r.as_str());
+    }
+    roots.first().map(|s| s.as_str())
+}
+
 /// Tries to load a body pack from `pack_dir`: first checks `body_pack.json`, then falls back to
 /// synthesizing a manifest if a `.glb` / `.vrm` file exists directly inside `pack_dir`.
 fn try_load_pack_dir(pack_dir: &str, folder_name: &str) -> Option<DiscoveredPack> {
@@ -701,7 +773,9 @@ fn try_load_pack_dir(pack_dir: &str, folder_name: &str) -> Option<DiscoveredPack
     if let Some(raw) = viper_rt::sys::read_file(&manifest_wp, MAX_MANIFEST_BYTES) {
         match core::str::from_utf8(&raw) {
             Ok(text) => match BodyPackManifest::parse_json(text, folder_name) {
-                Ok(manifest) => {
+                Ok(mut manifest) => {
+                    manifest.ped_target =
+                        infer_pack_ped_target_from_folder(folder_name, manifest.ped_target);
                     return Some(DiscoveredPack {
                         folder_name: folder_name.to_string(),
                         source_dir: pack_dir.to_string(),
@@ -746,7 +820,7 @@ fn try_load_pack_dir(pack_dir: &str, folder_name: &str) -> Option<DiscoveredPack
         schema_version: 1,
         name: folder_name.to_string(),
         mode: PackMode::Hybrid,
-        ped_target: PackPedTarget::Any,
+        ped_target: infer_pack_ped_target_from_folder(folder_name, PackPedTarget::Any),
         glb_path: glb_file.name.clone(),
         textures: PackTextures {
             diffuse: find_tex(&["tex_diffuse.png", "diffuse.png", "albedo.png"]),
@@ -787,6 +861,14 @@ pub fn scan_installed_packs() -> Vec<DiscoveredPack> {
         cwd_str.as_deref(),
         viper_str.as_deref(),
     );
+    // Auto-create `mods\body_packs\Male` and `mods\body_packs\Female` (matching Appearance Menu
+    // presets) so users can drop packs straight into `Male/` or `Female/` while keeping full
+    // backwards compatibility with root-level packs.
+    if let Some(primary) = primary_pack_root_to_prepare(&roots, |p| win_fs::list_dir_str(p).is_some()) {
+        let _ = win_fs::ensure_dir(primary);
+        let _ = win_fs::ensure_dir(&join_win_path(primary, "Male"));
+        let _ = win_fs::ensure_dir(&join_win_path(primary, "Female"));
+    }
     viper::log!(
         "body_packs: scanning {} candidate root(s) (exe={:?}, host_exe={:?}, game={:?}, viper={:?}, cwd={:?})",
         roots.len(),
@@ -11973,11 +12055,7 @@ impl BodyPackManager {
         let pending = core::mem::take(&mut self.pending_startup);
         let mut remaining: Vec<(TargetSlot, String)> = Vec::new();
         for (target, folder) in pending {
-            let Some(pack_idx) = self
-                .packs
-                .iter()
-                .position(|p| p.folder_name.eq_ignore_ascii_case(&folder))
-            else {
+            let Some(pack_idx) = self.find_pack_index_by_folder(&folder) else {
                 viper::log!(
                     "body_packs: saved pack '{}' for {} not found in mods\\body_packs\\; skipping auto-apply",
                     folder,
@@ -12380,6 +12458,24 @@ impl BodyPackManager {
 
     pub fn packs(&self) -> &[DiscoveredPack] {
         &self.packs
+    }
+
+    /// Resolves a saved pack folder name against `self.packs`: tries exact case-insensitive match
+    /// first (`"Female/Lucia"` or `"Lucia"`), then falls back to matching the basename after `/`
+    /// so packs moved into `Male/` or `Female/` continue to auto-apply seamlessly.
+    pub(crate) fn find_pack_index_by_folder(&self, saved_folder: &str) -> Option<usize> {
+        if let Some(i) = self
+            .packs
+            .iter()
+            .position(|p| p.folder_name.eq_ignore_ascii_case(saved_folder))
+        {
+            return Some(i);
+        }
+        let wanted_base = saved_folder.rsplit(['/', '\\']).next().unwrap_or(saved_folder);
+        self.packs.iter().position(|p| {
+            let base = p.folder_name.rsplit(['/', '\\']).next().unwrap_or(&p.folder_name);
+            base.eq_ignore_ascii_case(wanted_base)
+        })
     }
 
     /// Test only (`bp_apply`): adds the pack in `dir` when the scan did not find it (a game folder
@@ -14757,5 +14853,61 @@ mod tests {
         let (lucia_filtered, lucia_hidden) = filter_hybrid_hair_mask(lucia_orig, &lucia_slots);
         assert!(lucia_hidden.is_empty());
         assert_eq!(lucia_filtered, lucia_orig);
+    }
+
+    #[test]
+    fn male_and_female_folder_target_inference_and_root_selection() {
+        assert_eq!(
+            infer_pack_ped_target_from_folder("Male/Matthew", PackPedTarget::Any),
+            PackPedTarget::Male
+        );
+        assert_eq!(
+            infer_pack_ped_target_from_folder("female\\Lucia", PackPedTarget::Any),
+            PackPedTarget::Female
+        );
+        assert_eq!(
+            infer_pack_ped_target_from_folder("Lucia", PackPedTarget::Any),
+            PackPedTarget::Any
+        );
+        // Explicit manifest target is never overridden by parent folder name.
+        assert_eq!(
+            infer_pack_ped_target_from_folder("Male/Custom", PackPedTarget::Female),
+            PackPedTarget::Female
+        );
+
+        let roots = vec![
+            String::from("C:\\Games\\GTA6\\mods\\body_packs"),
+            String::from("D:\\VIper\\mods\\body_packs"),
+        ];
+        assert_eq!(
+            primary_pack_root_to_prepare(&roots, |p| p.contains("VIper")),
+            Some("D:\\VIper\\mods\\body_packs")
+        );
+        assert_eq!(
+            primary_pack_root_to_prepare(&roots, |_| false),
+            Some("C:\\Games\\GTA6\\mods\\body_packs")
+        );
+
+        // Moving an existing root pack into `Female/Lucia` still resolves saved `"Lucia"`.
+        let mut mgr = BodyPackManager::new();
+        mgr.packs.push(DiscoveredPack {
+            folder_name: String::from("Female/Lucia"),
+            source_dir: String::from("C:\\Games\\GTA6\\mods\\body_packs\\Female\\Lucia"),
+            dir_u16: Vec::new(),
+            manifest: BodyPackManifest {
+                schema_version: 1,
+                name: String::from("Lucia"),
+                mode: PackMode::Hybrid,
+                ped_target: PackPedTarget::Female,
+                glb_path: String::from("body.glb"),
+                textures: PackTextures::default(),
+                neck_match_rgb: None,
+                neck_match_hex: String::from("n/a"),
+                stats: PackStats::default(),
+            },
+        });
+        assert_eq!(mgr.find_pack_index_by_folder("Female/Lucia"), Some(0));
+        assert_eq!(mgr.find_pack_index_by_folder("Lucia"), Some(0));
+        assert_eq!(mgr.find_pack_index_by_folder("Matthew"), None);
     }
 }

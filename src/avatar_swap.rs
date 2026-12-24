@@ -3153,6 +3153,9 @@ impl EnhancedAvatarSwap {
         pre_hide: Option<&crate::hide_original::PreHide>,
         morph_bank: Option<&crate::morph_targets::MorphBank>,
     ) -> Result<Self, String> {
+        // Cache VirtualQuery regions across the entire install (matching `body_packs.rs`) so
+        // VODKA/LARP doesn't burn ~3,900 uncached VirtualQueryEx syscalls (~4-6 s stall per ped!).
+        let _region_cache = crate::live_ptrs::ScopedRegionCacheGuard::enter();
         let dh = ped_draw_handler(ped);
         let skel = ped_skeleton(ped);
         if !plausible(dh) || !plausible(skel) {
@@ -5648,10 +5651,47 @@ impl EnhancedAvatarSwap {
                 }
             }
         }
-        if !any_non_null {
-            return Some("hosts_cleared");
-        }
+        // When every host slot reads 0 on the SAME `rd_ptr` / `entries_ptr`, the ped is
+        // LOD-culled off-screen (e.g. partner protagonist far from camera) — do not trigger a
+        // spurious teardown/rebuild!
+        let _ = any_non_null;
         None
+    }
+
+    /// Lightweight (< 0.1 ms) cutscene keepalive called when `g.cutscene_active()` is true and
+    /// RAGE9 changed outfits / rebuilt `CPedRenderData` mid-cutscene. Instead of tearing down the
+    /// custom avatar and reverting to vanilla for the entire cutscene, we keep original pieces
+    /// hidden and refresh the live shader-group / cloned-drawable routing table in place.
+    pub fn tick_cutscene_keepalive(&mut self, dh: usize) {
+        if !plausible(dh) {
+            return;
+        }
+        let _ = self.keep_hidden.enforce(dh, &self.hosts);
+        if self.used_ped_tex_hooks {
+            self.refresh_sg_map(dh);
+            let rds = crate::live_ptrs::render_data_ptrs(dh);
+            for &rdp in &rds {
+                let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
+                let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize)
+                    .min(MAX_PED_COMPONENTS);
+                if !plausible(ep) {
+                    continue;
+                }
+                for &h in &self.hosts {
+                    if h < cc {
+                        let head = unsafe {
+                            rd::<usize>(
+                                ep + h * nm::COMP_ENTRY_STRIDE
+                                    + crate::ped_tex::RENDER_ENTRY_ALT_LIST,
+                            )
+                        };
+                        if plausible(head) {
+                            crate::ped_tex::note_alt_list(head, h);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Returns `Some(reason)` when RAGE9 has rebuilt `CPedRenderData` / `RD_COMP_ENTRIES`
@@ -8356,7 +8396,8 @@ mod tests {
             Some("host_drawable_changed")
         );
 
-        // 6. All host drawables cleared (e.g. wardrobe/script strip).
+        // 6. All host drawables temporarily null on the same rd/entries (partner ped LOD-culled
+        //    off-screen): must NOT trigger a spurious teardown/rebuild!
         assert_eq!(
             EnhancedAvatarSwap::evaluate_render_data_health(
                 dh,
@@ -8368,7 +8409,7 @@ mod tests {
                 &hosts,
                 &[(4, 0), (5, 0), (6, 0)],
             ),
-            Some("hosts_cleared")
+            None
         );
     }
 }
