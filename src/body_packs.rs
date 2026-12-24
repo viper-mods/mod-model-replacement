@@ -4239,6 +4239,11 @@ impl ClonedHostDrawable {
         try_read::<usize>(self.new_vb_sga + nm::VB_GPU_ADDR).unwrap_or(0)
     }
 
+    #[inline]
+    pub(crate) fn shader_idx(&self) -> u16 {
+        self.shader_idx[0]
+    }
+
     pub(crate) fn set_shader_idx(&mut self, sh: u16) {
         self.shader_idx[0] = sh;
     }

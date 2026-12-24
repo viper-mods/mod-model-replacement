@@ -412,6 +412,83 @@ pub fn filter_emissive_sgs(em_host_sgs: &[usize], non_em_host_sgs: &[usize]) -> 
     out
 }
 
+/// 16-byte-aligned owned byte buffer for a cloned RAGE9 `grmShaderGroup` header (`0x80` bytes).
+#[repr(C, align(16))]
+struct AlignedSgBuf([u8; 0x80]);
+
+/// Per-swap private clone of a RAGE9 `grmShaderGroup` + its `m_Shaders` pointer array.
+///
+/// Every slot in `_shaders` points exclusively to our owned `ped_standard_emissive_layer`
+/// `grmShader*`. Routed ONLY to this ped's isolated emissive host(s) via `ped_tex::get_comp_hook`
+/// (`target_sg = em_sg.sg_ptr()`) and `ClonedHostDrawable::set_shader_group(em_sg.sg_ptr())` so
+/// ZERO game-owned `grmShaderGroup`s (`orig_drw->m_ShaderGroup` or `COMP_SG_HD/MID/LOW`) are ever
+/// mutated — preventing emissive leakage onto nearby NPCs sharing `orig_drw` and eliminating
+/// outfit-rebuild shader-group UAFs.
+pub struct ClonedEmissiveShaderGroup {
+    sg: alloc::boxed::Box<AlignedSgBuf>,
+    _shaders: alloc::boxed::Box<[usize]>,
+}
+
+impl ClonedEmissiveShaderGroup {
+    const SG_SHADERS: usize = 0x10;
+    const SG_COUNT: usize = 0x18;
+    const MAX_SLOTS: usize = 64;
+
+    /// Builds a private cloned `grmShaderGroup` from a `0x80`-byte template header, with all
+    /// `slot_count` (clamped to `1..=64`) shader pointers set to `em_sh`.
+    pub fn from_template_bytes(template: &[u8; 0x80], em_sh: usize, slot_count: usize) -> Self {
+        let count = slot_count.clamp(1, Self::MAX_SLOTS);
+        let shaders = alloc::vec![em_sh; count].into_boxed_slice();
+        let mut sg = alloc::boxed::Box::new(AlignedSgBuf(*template));
+        let sh_arr_ptr = shaders.as_ptr() as usize;
+        unsafe {
+            core::ptr::write_unaligned(
+                sg.0.as_mut_ptr().add(Self::SG_SHADERS) as *mut usize,
+                sh_arr_ptr,
+            );
+            core::ptr::write_unaligned(
+                sg.0.as_mut_ptr().add(Self::SG_COUNT) as *mut u16,
+                count as u16,
+            );
+            core::ptr::write_unaligned(
+                sg.0.as_mut_ptr().add(Self::SG_COUNT + 2) as *mut u16,
+                count as u16,
+            );
+        }
+        Self {
+            sg,
+            _shaders: shaders,
+        }
+    }
+
+    /// Reads `0x80` bytes from a live RAGE9 `grmShaderGroup*` (`template_sg`) and clones it into a
+    /// private heap-allocated `grmShaderGroup` whose `m_Shaders` array points exclusively to `em_sh`.
+    pub fn build_from_live(template_sg: usize, em_sh: usize, min_slots: usize) -> Option<Self> {
+        if template_sg < 0x1_0000
+            || template_sg >= 0x0000_8000_0000_0000
+            || em_sh < 0x1_0000
+            || em_sh >= 0x0000_8000_0000_0000
+            || !crate::live_ptrs::is_readable(template_sg, 0x80)
+        {
+            return None;
+        }
+        let bytes = unsafe { core::ptr::read_unaligned(template_sg as *const [u8; 0x80]) };
+        let orig_cnt = u16::from_le_bytes([bytes[Self::SG_COUNT], bytes[Self::SG_COUNT + 1]]) as usize;
+        let slot_count = orig_cnt.max(min_slots).clamp(1, Self::MAX_SLOTS);
+        Some(Self::from_template_bytes(&bytes, em_sh, slot_count))
+    }
+
+    #[inline]
+    pub fn sg_ptr(&self) -> usize {
+        self.sg.0.as_ptr() as usize
+    }
+
+    #[inline]
+    pub fn shader_count(&self) -> usize {
+        self._shaders.len()
+    }
+}
+
 // --- RAGE9 `grcEffect` registry & `grmShader::InitFromEffect` (Windows x64) ---
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1048,5 +1125,44 @@ mod tests {
             filter_emissive_sgs(&[eyes_sg, lender_sg, eyes_sg], &[lender_sg, 0x1359_BA900]),
             vec![eyes_sg]
         );
+    }
+
+    #[test]
+    fn cloned_emissive_shader_group_isolates_shaders_without_mutating_template() {
+        let mut template = [0xA5u8; 0x80];
+        let orig_vtable = 0x1400_1234usize;
+        let orig_sh_arr = 0x135B_0000usize;
+        template[0..8].copy_from_slice(&orig_vtable.to_le_bytes());
+        template[0x10..0x18].copy_from_slice(&orig_sh_arr.to_le_bytes());
+        template[0x18..0x1A].copy_from_slice(&3u16.to_le_bytes());
+        template[0x1A..0x1C].copy_from_slice(&4u16.to_le_bytes());
+        let snapshot = template;
+
+        let em_sh = 0x1380_98BC0usize;
+        let cloned = ClonedEmissiveShaderGroup::from_template_bytes(&template, em_sh, 3);
+        let ptr_before_move = cloned.sg_ptr();
+        assert_eq!(ptr_before_move % 16, 0, "grmShaderGroup clone must be 16-byte aligned");
+        assert_eq!(cloned.shader_count(), 3);
+        assert_eq!(template, snapshot, "template bytes must remain untouched");
+
+        // Moving into an Option (as stored in EnhancedAvatarSwap / deferred_retire) must keep
+        // both the grmShaderGroup pointer and its m_Shaders array pointer stable.
+        let moved = Some(cloned);
+        let em_sg = moved.as_ref().unwrap();
+        assert_eq!(em_sg.sg_ptr(), ptr_before_move);
+
+        let sg_ptr = em_sg.sg_ptr();
+        let vt = unsafe { core::ptr::read_unaligned(sg_ptr as *const usize) };
+        let sh_arr = unsafe { core::ptr::read_unaligned((sg_ptr + 0x10) as *const usize) };
+        let cnt = unsafe { core::ptr::read_unaligned((sg_ptr + 0x18) as *const u16) };
+        let cap = unsafe { core::ptr::read_unaligned((sg_ptr + 0x1A) as *const u16) };
+        assert_eq!(vt, orig_vtable);
+        assert_ne!(sh_arr, orig_sh_arr, "must use private m_Shaders array, never template's");
+        assert_eq!(cnt, 3);
+        assert_eq!(cap, 3);
+        for i in 0..3 {
+            let slot = unsafe { core::ptr::read_unaligned((sh_arr + i * 8) as *const usize) };
+            assert_eq!(slot, em_sh);
+        }
     }
 }

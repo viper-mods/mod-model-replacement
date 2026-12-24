@@ -31,6 +31,7 @@ use viper::Game;
 use viper::textures::RuntimeTexture;
 
 use crate::body_packs::{ClonedClothingDrawable, ClonedHostDrawable};
+use crate::emissive::ClonedEmissiveShaderGroup;
 use crate::morph_targets::MorphGrcVb;
 use crate::sga_flush;
 
@@ -136,6 +137,7 @@ impl<T> TimedFrameRetireQueue<T> {
 struct RetireState {
     host_drws: FrameRetireQueue<ClonedHostDrawable>,
     clothing_drws: FrameRetireQueue<ClonedClothingDrawable>,
+    emissive_sgs: FrameRetireQueue<ClonedEmissiveShaderGroup>,
     morph_vbs: FrameRetireQueue<Box<MorphGrcVb>>,
     textures: TimedFrameRetireQueue<(RuntimeTexture, bool)>,
 }
@@ -145,6 +147,7 @@ impl RetireState {
         Self {
             host_drws: FrameRetireQueue { items: Vec::new() },
             clothing_drws: FrameRetireQueue { items: Vec::new() },
+            emissive_sgs: FrameRetireQueue { items: Vec::new() },
             morph_vbs: FrameRetireQueue { items: Vec::new() },
             textures: TimedFrameRetireQueue { items: Vec::new() },
         }
@@ -221,6 +224,12 @@ pub(crate) fn retire_cloned_clothing_drawable(cc: ClonedClothingDrawable) {
     with_state(|st| st.clothing_drws.push(cc, GPU_RETIRE_FRAMES));
 }
 
+/// Defers deletion of a `ClonedEmissiveShaderGroup` for [`GPU_RETIRE_FRAMES`] game ticks so
+/// in-flight render-thread / D3D12 command lists finish before its heap memory is freed.
+pub(crate) fn retire_cloned_emissive_sg(sg: ClonedEmissiveShaderGroup) {
+    with_state(|st| st.emissive_sgs.push(sg, GPU_RETIRE_FRAMES));
+}
+
 /// Defers deletion of a `MorphGrcVb` CPU wrapper for [`GPU_RETIRE_FRAMES`] game ticks.
 pub(crate) fn retire_morph_vb(wrapper: Box<MorphGrcVb>) {
     with_state(|st| st.morph_vbs.push(wrapper, GPU_RETIRE_FRAMES));
@@ -236,14 +245,15 @@ pub(crate) fn retire_runtime_texture(rt: RuntimeTexture, held: bool, now_ms: u64
 /// Must be called once per game tick (unconditionally, even when no swap is currently active) to
 /// release retired drawables, morph VBs, and textures whose GPU grace window has elapsed.
 pub(crate) fn tick(g: &Game<'_>, now_ms: u64) {
-    let (ready_hosts, ready_cloth, ready_morphs, ready_texs) = with_state(|st| {
+    let (ready_hosts, ready_cloth, ready_em_sgs, ready_morphs, ready_texs) = with_state(|st| {
         let hosts = st.host_drws.tick_drain();
         let cloth = st.clothing_drws.tick_drain();
+        let em_sgs = st.emissive_sgs.tick_drain();
         let morphs = st.morph_vbs.tick_drain();
         let texs = st
             .textures
             .tick_drain_when(now_ms, |&(rt, _)| rt.is_ready(g) || rt.failed(g));
-        (hosts, cloth, morphs, texs)
+        (hosts, cloth, em_sgs, morphs, texs)
     });
     for c in ready_hosts {
         finish_host_drawable(c);
@@ -251,6 +261,7 @@ pub(crate) fn tick(g: &Game<'_>, now_ms: u64) {
     for cc in ready_cloth {
         finish_clothing_drawable(cc);
     }
+    drop(ready_em_sgs);
     drop(ready_morphs);
     for (rt, held) in ready_texs {
         finish_runtime_texture(g, rt, held);
@@ -259,10 +270,11 @@ pub(crate) fn tick(g: &Game<'_>, now_ms: u64) {
 
 /// Drains all queued retirements on mod unload (called AFTER `ped_tex::uninstall()`).
 pub(crate) fn flush_all_on_unload(g: &Game<'_>) {
-    let (hosts, cloth, morphs, texs) = with_state(|st| {
+    let (hosts, cloth, em_sgs, morphs, texs) = with_state(|st| {
         (
             st.host_drws.drain_all(),
             st.clothing_drws.drain_all(),
+            st.emissive_sgs.drain_all(),
             st.morph_vbs.drain_all(),
             st.textures.drain_all(),
         )
@@ -273,6 +285,7 @@ pub(crate) fn flush_all_on_unload(g: &Game<'_>) {
     for cc in cloth {
         finish_clothing_drawable(cc);
     }
+    drop(em_sgs);
     drop(morphs);
     for (rt, held) in texs {
         finish_runtime_texture(g, rt, held);

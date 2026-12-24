@@ -2204,6 +2204,12 @@ pub struct EnhancedAvatarSwap {
     pending_neutral: [Option<RuntimeTexture>; 3],
     /// Owned `ped_standard_emissive_layer` `grmShader*` (only created for avatars with glTF emission).
     custom_emissive_shader: Option<usize>,
+    /// Private cloned `grmShaderGroup` + `m_Shaders` array pointing exclusively to
+    /// `custom_emissive_shader`, routed ONLY to this ped's emissive host(s) via
+    /// `ped_tex::get_comp_hook` (`target_sg`) and `ClonedHostDrawable::set_shader_group`.
+    /// Zero game-owned `grmShaderGroup`s (including shared `DwdStore` `orig_drw->m_ShaderGroup`)
+    /// are mutated, eliminating emissive leaks onto nearby NPCs.
+    cloned_emissive_sg: Option<crate::emissive::ClonedEmissiveShaderGroup>,
     /// Subset of `hosts` that actually carry emissive geometry (isolated from non-emissive body
     /// hosts whenever the model has both emissive and non-emissive materials so the body stays on
     /// native `ped_standard` / `ped_standard_skin` for crisp, glitch-free shadows).
@@ -5033,6 +5039,7 @@ impl EnhancedAvatarSwap {
             pending_emissive,
             pending_neutral,
             custom_emissive_shader: None,
+            cloned_emissive_sg: None,
             emissive_hosts: emissive_host_comps,
             saved_sg_shaders: Vec::new(),
             last_emissive_nits: 0.0,
@@ -5045,6 +5052,34 @@ impl EnhancedAvatarSwap {
     pub fn is_live(&self) -> bool {
         (!self.parts.is_empty() || !self.cloned_drws.is_empty())
             && self.parts.iter().all(HostPatch::live)
+    }
+
+    /// Computes the `target_sg` override for `ped_tex::get_comp_hook` for host component `ci`:
+    /// - When a private `ClonedEmissiveShaderGroup` is active (`emissive_sg != 0`) and `ci` carries
+    ///   emissive geometry (`emissive_hosts.is_empty() || emissive_hosts.contains(&ci)`), route ONLY
+    ///   this ped's emissive host(s) to `emissive_sg` (ZERO mutation to any shared/game `grmShaderGroup`).
+    /// - Otherwise, if `ci` borrows the lender's shader group, route to `lender_sg`.
+    /// - Otherwise, `0` (use the component's own `COMP_SG_HD`).
+    #[inline]
+    pub(crate) fn resolve_host_target_sg(
+        ci: usize,
+        emissive_sg: usize,
+        emissive_hosts: &[usize],
+        meta_borrowed: &[usize],
+        lender_sg: usize,
+    ) -> usize {
+        if emissive_sg != 0 && (emissive_hosts.is_empty() || emissive_hosts.contains(&ci)) {
+            emissive_sg
+        } else if meta_borrowed.contains(&ci) {
+            lender_sg
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn host_uses_emissive(&self, ci: usize) -> bool {
+        self.emissive_hosts.is_empty() || self.emissive_hosts.contains(&ci)
     }
 
     /// Guards `refresh_sg_map` against publishing a `lender_sg == 0` draw table while borrowed
@@ -5112,7 +5147,14 @@ impl EnhancedAvatarSwap {
                 if !plausible(hd_sg) && cloned_drw == 0 {
                     continue;
                 }
-                let target = if self.meta_borrowed.contains(&ci) { lender_sg } else { 0 };
+                let em_sg_ptr = self.cloned_emissive_sg.as_ref().map_or(0, |s| s.sg_ptr());
+                let target = Self::resolve_host_target_sg(
+                    ci,
+                    em_sg_ptr,
+                    &self.emissive_hosts,
+                    &self.meta_borrowed,
+                    lender_sg,
+                );
                 let exp_entry = if plausible(hd_sg) { 0 } else { e };
                 let tup = (eff_drw, if plausible(hd_sg) { hd_sg } else { 0 }, target, cloned_drw, exp_entry);
                 if !map.contains(&tup) {
@@ -5277,6 +5319,7 @@ impl EnhancedAvatarSwap {
         dh: usize,
         host_list: &[usize],
         include_meta_lender: bool,
+        include_shared_drw_sg: bool,
     ) -> Vec<usize> {
         let mut live_sgs: Vec<usize> = Vec::new();
         if !plausible(dh) {
@@ -5299,13 +5342,16 @@ impl EnhancedAvatarSwap {
                         live_sgs.push(sg);
                     }
                 }
-                // The worn drawable's own group, only when it is one we bound at install (as
-                // before the crash fix: groups we never bound are not ours to keep bound).
-                let drw = unsafe { rd::<usize>(entry + self.comp_slot) };
-                if self.host_drws.iter().any(|&(ci, d)| ci == h && d == drw) {
-                    let sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) };
-                    if plausible(sg) && self.host_sgs.contains(&sg) && !live_sgs.contains(&sg) {
-                        live_sgs.push(sg);
+                // The worn drawable's own group, only when requested AND bound at install.
+                // NEVER include this for emissive shader swaps: `*(orig_drw + 0x10)` is the
+                // shared `DwdStore` `grmShaderGroup*` used by nearby NPCs sharing that drawable!
+                if include_shared_drw_sg {
+                    let drw = unsafe { rd::<usize>(entry + self.comp_slot) };
+                    if self.host_drws.iter().any(|&(ci, d)| ci == h && d == drw) {
+                        let sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) };
+                        if plausible(sg) && self.host_sgs.contains(&sg) && !live_sgs.contains(&sg) {
+                            live_sgs.push(sg);
+                        }
                     }
                 }
             }
@@ -5327,14 +5373,16 @@ impl EnhancedAvatarSwap {
     }
 
     fn collect_live_host_sgs(&self, dh: usize) -> Vec<usize> {
-        self.collect_live_sgs_for_hosts(dh, &self.hosts, true)
+        self.collect_live_sgs_for_hosts(dh, &self.hosts, true, true)
     }
 
-    /// Collects ONLY the live shader groups owned by `self.emissive_hosts`, strictly excluding any
-    /// shader group shared with non-emissive body hosts when partial-emissive isolation is active.
-    fn collect_live_emissive_sgs(&self, dh: usize, all_live_sgs: &[usize]) -> Vec<usize> {
+    /// Collects ONLY the per-ped `CPedRenderData` shader groups (`COMP_SG_HD/MID/LOW`) owned by
+    /// `self.emissive_hosts`, strictly excluding BOTH:
+    /// 1. `orig_drw->m_ShaderGroup` (the shared `DwdStore` drawable shader group used by NPCs), and
+    /// 2. any shader group shared with non-emissive body hosts when partial-emissive isolation is active.
+    fn collect_live_emissive_sgs(&self, dh: usize, _all_live_sgs: &[usize]) -> Vec<usize> {
         if self.emissive_hosts.is_empty() || self.emissive_hosts.len() >= self.hosts.len() {
-            return all_live_sgs.to_vec();
+            return self.collect_live_sgs_for_hosts(dh, &self.hosts, false, false);
         }
         let non_em_hosts: Vec<usize> = self
             .hosts
@@ -5342,8 +5390,8 @@ impl EnhancedAvatarSwap {
             .copied()
             .filter(|h| !self.emissive_hosts.contains(h))
             .collect();
-        let non_em_sgs = self.collect_live_sgs_for_hosts(dh, &non_em_hosts, true);
-        let raw_em_sgs = self.collect_live_sgs_for_hosts(dh, &self.emissive_hosts, false);
+        let non_em_sgs = self.collect_live_sgs_for_hosts(dh, &non_em_hosts, true, true);
+        let raw_em_sgs = self.collect_live_sgs_for_hosts(dh, &self.emissive_hosts, false, false);
         crate::emissive::filter_emissive_sgs(&raw_em_sgs, &non_em_sgs)
     }
 
@@ -5810,38 +5858,91 @@ impl EnhancedAvatarSwap {
                     }
                     let bucket_mask_lo = (merged_bmask & 0xFF) as u8;
 
-                    // Remove ONLY emissive host SGs from `ped_tex::PACK_MAP` BEFORE installing `em_sh`
-                    // so the render-thread `setter_hook` does not concurrently call `SetTextureByHash`
-                    // on our owned `ped_standard_emissive_layer` shader, while non-emissive body SGs
-                    // stay on native `ped_standard` / `ped_standard_skin` + `PACK_MAP` for crisp shadows!
+                    // Primary path (100% NPC-isolated, zero game-SG mutation):
+                    // Build a private `ClonedEmissiveShaderGroup` whose `m_Shaders` array points
+                    // exclusively to `em_sh`, wire it ONLY to this ped's emissive host(s) via
+                    // `ClonedHostDrawable::set_shader_group` and `ped_tex::get_comp_hook`
+                    // (`target_sg`), and NEVER mutate `orig_drw->m_ShaderGroup` or any
+                    // `COMP_SG_HD/MID/LOW`! Nearby NPCs sharing `orig_drw` remain 100% untouched.
                     let em_sgs = self.collect_live_emissive_sgs(dh_now, &sgs);
+                    let mut swapped = 0usize;
+                    let mut cloned_em_sg_ptr = 0usize;
                     if self.used_ped_tex_hooks {
-                        for &sg in &em_sgs {
-                            crate::ped_tex::clear_pack_sg(sg);
+                        let template_sg = self
+                            .host_drws
+                            .iter()
+                            .filter(|&&(ci, _)| self.host_uses_emissive(ci))
+                            .find_map(|&(_, orig_d)| {
+                                (plausible(orig_d)
+                                    && crate::live_ptrs::is_readable(
+                                        orig_d + nm::DRAWABLE_SHADER_GROUP,
+                                        8,
+                                    ))
+                                .then(|| unsafe { rd::<usize>(orig_d + nm::DRAWABLE_SHADER_GROUP) })
+                                .filter(|&sg| plausible(sg))
+                            })
+                            .or_else(|| em_sgs.first().copied())
+                            .or_else(|| sgs.first().copied())
+                            .unwrap_or(0);
+                        let min_slots = self
+                            .cloned_drws
+                            .iter()
+                            .filter(|c| self.host_uses_emissive(c.comp_idx))
+                            .map(|c| c.shader_idx() as usize + 1)
+                            .max()
+                            .unwrap_or(1);
+                        if let Some(em_sg) = crate::emissive::ClonedEmissiveShaderGroup::build_from_live(
+                            template_sg,
+                            em_sh,
+                            min_slots,
+                        ) {
+                            let sg_ptr = em_sg.sg_ptr();
+                            for c in &mut self.cloned_drws {
+                                if self.emissive_hosts.is_empty()
+                                    || self.emissive_hosts.contains(&c.comp_idx)
+                                {
+                                    c.set_shader_group(sg_ptr);
+                                }
+                            }
+                            if let Some(prev) = self.cloned_emissive_sg.replace(em_sg) {
+                                crate::deferred_retire::retire_cloned_emissive_sg(prev);
+                            }
+                            cloned_em_sg_ptr = sg_ptr;
+                            // Publish `target_sg = sg_ptr` into `ped_tex::PACK_SG_BANKS` for ONLY
+                            // this ped's emissive host(s).
+                            self.refresh_sg_map(dh_now);
                         }
                     }
-                    let mut swapped = 0usize;
-                    for &sg in &em_sgs {
-                        if !plausible(sg)
-                            || !crate::live_ptrs::is_readable(sg + nm::SG_COUNT, 2)
-                            || sg_diffuse_shader(sg).is_none()
-                        {
-                            continue;
+                    if cloned_em_sg_ptr == 0 {
+                        // Fallback when `ped_tex` hooks are unavailable: swap ONLY per-ped
+                        // `COMP_SG_HD/MID/LOW` slots (never shared `orig_drw->m_ShaderGroup`).
+                        if self.used_ped_tex_hooks {
+                            for &sg in &em_sgs {
+                                crate::ped_tex::clear_pack_sg(sg);
+                            }
                         }
-                        let sh_arr = unsafe { rd::<usize>(sg + nm::SG_SHADERS) };
-                        let sh_cnt = (unsafe { rd::<u16>(sg + nm::SG_COUNT) } as usize).min(64);
-                        if sh_cnt == 0 || !plausible(sh_arr) || !pal_mem_writable(sh_arr, sh_cnt * 8) {
-                            continue;
-                        }
-                        for si in 0..sh_cnt {
-                            let slot_addr = sh_arr + si * 8;
-                            let orig_sh = unsafe { rd::<usize>(slot_addr) };
-                            if orig_sh != em_sh {
-                                if !self.saved_sg_shaders.iter().any(|&(a, _)| a == slot_addr) {
-                                    self.saved_sg_shaders.push((slot_addr, orig_sh));
+                        for &sg in &em_sgs {
+                            if !plausible(sg)
+                                || !crate::live_ptrs::is_readable(sg + nm::SG_COUNT, 2)
+                                || sg_diffuse_shader(sg).is_none()
+                            {
+                                continue;
+                            }
+                            let sh_arr = unsafe { rd::<usize>(sg + nm::SG_SHADERS) };
+                            let sh_cnt = (unsafe { rd::<u16>(sg + nm::SG_COUNT) } as usize).min(64);
+                            if sh_cnt == 0 || !plausible(sh_arr) || !pal_mem_writable(sh_arr, sh_cnt * 8) {
+                                continue;
+                            }
+                            for si in 0..sh_cnt {
+                                let slot_addr = sh_arr + si * 8;
+                                let orig_sh = unsafe { rd::<usize>(slot_addr) };
+                                if orig_sh != em_sh {
+                                    if !self.saved_sg_shaders.iter().any(|&(a, _)| a == slot_addr) {
+                                        self.saved_sg_shaders.push((slot_addr, orig_sh));
+                                    }
+                                    unsafe { wr::<usize>(slot_addr, em_sh) };
+                                    swapped += 1;
                                 }
-                                unsafe { wr::<usize>(slot_addr, em_sh) };
-                                swapped += 1;
                             }
                         }
                     }
@@ -5900,7 +6001,7 @@ impl EnhancedAvatarSwap {
                     self.custom_emissive_shader = Some(em_sh);
                     self.last_emissive_nits = nits;
                     viper::log!(
-                        "model-replacement: emissive shader active (ped_standard_emissive_layer={em_sh:#x}, emissive_tex={em_ptr:#x}, clock={h:02}:{m:02}, nits={nits:.1}, bmask={em_bmask_before:#x}->{merged_bmask:#x}, orig_sh_bmask={orig_sh_bmask:#x?}, em_tail={em_tail_before:02x?}, orig_tail={orig_sh_tail:02x?}, em_hosts={:?}, em_sgs={}, swapped={swapped} slot(s))",
+                        "model-replacement: emissive shader active (ped_standard_emissive_layer={em_sh:#x}, emissive_tex={em_ptr:#x}, clock={h:02}:{m:02}, nits={nits:.1}, bmask={em_bmask_before:#x}->{merged_bmask:#x}, orig_sh_bmask={orig_sh_bmask:#x?}, em_tail={em_tail_before:02x?}, orig_tail={orig_sh_tail:02x?}, em_hosts={:?}, cloned_em_sg={cloned_em_sg_ptr:#x}, em_sgs={}, swapped={swapped} slot(s))",
                         self.emissive_hosts,
                         em_sgs.len(),
                     );
@@ -5968,7 +6069,7 @@ impl EnhancedAvatarSwap {
         let mut rebinds = 0u32;
         let mut rebind_us = 0u64;
         let live_sgs = self.collect_live_host_sgs(dh);
-        let live_em_sgs = if self.custom_emissive_shader.is_some() {
+        let live_em_sgs = if self.custom_emissive_shader.is_some() && self.cloned_emissive_sg.is_none() {
             self.collect_live_emissive_sgs(dh, &live_sgs)
         } else {
             Vec::new()
@@ -6387,6 +6488,9 @@ impl EnhancedAvatarSwap {
         }
         for c in self.cloned_drws.drain(..) {
             crate::deferred_retire::retire_cloned_host_drawable(c);
+        }
+        if let Some(em_sg) = self.cloned_emissive_sg.take() {
+            crate::deferred_retire::retire_cloned_emissive_sg(em_sg);
         }
         self.parts.clear();
         self.saved_geom_shaders.clear();
@@ -7468,5 +7572,83 @@ mod tests {
         assert!(dead2.is_empty());
         assert!(added2.is_empty());
         assert_eq!(tracked, live_after_rebuild);
+    }
+
+    #[test]
+    fn resolve_host_target_sg_routes_only_emissive_hosts_to_cloned_emissive_sg() {
+        use super::EnhancedAvatarSwap;
+        // Regression for CrAcKy (`FemNardoV3/V4.vrm` on beta.104):
+        // Partial emissive isolation puts Eyes on comp[5] while body hosts comp[2,3,4] borrow
+        // comp[6]'s lender_sg. The private ClonedEmissiveShaderGroup must ONLY be routed to
+        // Lucia's comp[5], keeping non-emissive body hosts on native ped_standard/ped_standard_skin
+        // and leaving nearby female NPCs sharing comp[5]'s orig_drw 100% untouched.
+        let lender_sg = 0x135b_60d80usize;
+        let em_sg = 0x2_0c00_e000usize;
+        let em_hosts = [5usize];
+        let borrowed = [2usize, 3, 4];
+
+        assert_eq!(
+            EnhancedAvatarSwap::resolve_host_target_sg(5, em_sg, &em_hosts, &borrowed, lender_sg),
+            em_sg,
+            "emissive host comp[5] must route to private ClonedEmissiveShaderGroup"
+        );
+        for b in borrowed {
+            assert_eq!(
+                EnhancedAvatarSwap::resolve_host_target_sg(b, em_sg, &em_hosts, &borrowed, lender_sg),
+                lender_sg,
+                "non-emissive borrowed host comp[{b}] must stay on lender_sg"
+            );
+        }
+        assert_eq!(
+            EnhancedAvatarSwap::resolve_host_target_sg(6, em_sg, &em_hosts, &borrowed, lender_sg),
+            0,
+            "non-emissive lender host comp[6] must keep its own native SG"
+        );
+
+        // Full-emissive model (empty emissive_hosts -> all hosts emissive): all hosts route to em_sg.
+        assert_eq!(
+            EnhancedAvatarSwap::resolve_host_target_sg(6, em_sg, &[], &borrowed, lender_sg),
+            em_sg
+        );
+        assert_eq!(
+            EnhancedAvatarSwap::resolve_host_target_sg(2, em_sg, &[], &borrowed, lender_sg),
+            em_sg
+        );
+
+        // Non-emissive model (em_sg == 0): preserves lender borrowing and native SG.
+        assert_eq!(
+            EnhancedAvatarSwap::resolve_host_target_sg(5, 0, &em_hosts, &borrowed, lender_sg),
+            0
+        );
+        assert_eq!(
+            EnhancedAvatarSwap::resolve_host_target_sg(2, 0, &em_hosts, &borrowed, lender_sg),
+            lender_sg
+        );
+
+        // Per-ped isolation check: Lucia's comp[5] entry matches ONLY Lucia's `hd_sg`, so a nearby
+        // female NPC sharing `orig_drw` with her own `npc_hd_sg` (or NULL `hd_sg`) NEVER receives
+        // `em_sg` or `cloned_drw`!
+        let orig_drw = 0x1_d100_5000usize;
+        let cloned_drw = 0x2_0c00_5000usize;
+        let lucia_hd_sg = 0x135b_60a80usize;
+        let npc_hd_sg = 0x135b_99000usize;
+        let lucia_entry = 0x2699_a2000usize;
+        let npc_entry = 0x2699_f5000usize;
+        let entries = [(orig_drw, lucia_hd_sg, em_sg, cloned_drw, 0)];
+
+        assert_eq!(
+            crate::ped_tex::match_pack_comp_override_entry(lucia_entry, orig_drw, lucia_hd_sg, &entries),
+            Some((em_sg, cloned_drw))
+        );
+        assert_eq!(
+            crate::ped_tex::match_pack_comp_override_entry(npc_entry, orig_drw, npc_hd_sg, &entries),
+            None,
+            "nearby female NPC with her own hd_sg must NEVER receive Lucia's ClonedEmissiveShaderGroup"
+        );
+        assert_eq!(
+            crate::ped_tex::match_pack_comp_override_entry(npc_entry, orig_drw, 0, &entries),
+            None,
+            "nearby female NPC with NULL hd_sg must NEVER receive Lucia's ClonedEmissiveShaderGroup"
+        );
     }
 }
