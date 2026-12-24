@@ -1100,7 +1100,7 @@ impl BodySurfaceGrid {
                         // tighter `>= 0.05` threshold ONLY when strictly penetrating inside
                         // (`signed_d < 0.0` and within 2.5 cm lateral) so vertical tube skirts
                         // buried inside curved lower glutes push cleanly outside!
-                        if has_nrm && ndot < 0.05 {
+                        if has_nrm && ndot < -0.10 {
                             continue;
                         }
                         let q = closest_point_on_triangle(p, t.a, t.b, t.c);
@@ -1114,9 +1114,19 @@ impl BodySurfaceGrid {
                         if lat2 > max_lat2 {
                             continue;
                         }
+                        // Allow steeper normal angles on:
+                        // 1) downward-sloping convex overhangs (lower glutes / under-breasts)
+                        // 2) steep front-chest breast/nipple domes (`t.nrm[1] < -0.10`,
+                        //    `z in [0.14..0.44]`, `|x| < 0.22`) where bikini cup normals face
+                        //    straight forward while the nipple cone & curved breast slope tilt!
+                        let in_breast_dome = t.nrm[1] < -0.10
+                            && p[2] >= 0.14
+                            && p[2] <= 0.44
+                            && p[0].abs() <= 0.22;
                         if has_nrm
                             && ndot < 0.25
-                            && !(t.nrm[2] < -0.35 && signed_d < 0.0 && lat2 <= 0.025 * 0.025)
+                            && !(t.nrm[2] < -0.35 && signed_d < 0.0 && lat2 <= 0.025 * 0.025 && ndot >= 0.05)
+                            && !(in_breast_dome && signed_d < clearance && lat2 <= 0.028 * 0.028)
                         {
                             continue;
                         }
@@ -1141,14 +1151,73 @@ impl BodySurfaceGrid {
 // Per-Ped Garment Refit (BodySlide / Cyberpunk Smooth Delta-Field Transfer)
 // ---------------------------------------------------------------------------
 
-/// Minimum fabric clearance (`11.0 mm`) enforced between refitted garment and untouched VaM body
-/// in bind pose so coarse garment triangle chords and posed skeletal skinning never poke through.
-const MIN_FABRIC_CLEARANCE: f32 = 0.011;
+/// Skin-tight fabric clearance (`2.5 mm`) on gentle-curvature zones (legs/tights, hips, waist,
+/// front pelvis / g-string, arms, back) so tights and underwear sit snugly against the skin
+/// instead of floating 11 mm out like a puffy bubble!
+const MIN_FABRIC_CLEARANCE: f32 = 0.0025;
+/// Glute dome clearance (`4.0 mm`) — hugs fishnet tights & thongs tightly around the butt while
+/// clearing curved glute triangles.
+const MIN_GLUTE_CLEARANCE: f32 = 0.0040;
+/// Breast / bust dome clearance (`14.0 mm`, ramping to `16.0 mm` at the nipple apex) so coarse
+/// bikini cups and tops clear full convex VaM breasts & posed gravity sag without clipping!
+const MIN_BREAST_CLEARANCE: f32 = 0.0140;
+const MIN_NIPPLE_APEX_CLEARANCE: f32 = 0.0160;
 /// Maximum outward garment inflation (`10.5 cm`).
 const MAX_REFIT_OUT: f32 = 0.105;
 /// Maximum inward garment conformance (`2.8 cm`, pulling loose waistbands gently onto a slimmer
 /// waist without creating a sharp V-fold pinch above full glutes).
 const MAX_REFIT_IN: f32 = 0.028;
+
+/// Computes the anatomically-aware target clearance (meters) for a garment point `p` (with
+/// outward normal `n`, in GTA VI bind space: `Z = up`, `-Y = front`, `+Y = rear`):
+/// - Legs, thighs, calves, front pelvis (g-string), hips, waist: `2.5 mm` (snug, zero puffiness!)
+/// - Glutes (`z in [-0.16..+0.08]`, rear-facing `+Y`): smoothly blends to `4.0 mm`
+/// - Breasts (`z in [+0.14..+0.44]`, `|x| < 0.22`, front-facing `-Y`): smoothly blends to
+///   `14.0 mm` (`16.0 mm` over the nipple apex band) so bikini tops never clip at the breasts!
+#[inline]
+pub(crate) fn region_fabric_clearance(p: [f32; 3], n: [f32; 3]) -> f32 {
+    let has_n = dot3(n, n) > 1e-4;
+    // 1. Front chest / breast dome (`-Y` front, `z in [0.14..0.44]`, `|x| < 0.22`):
+    let front_w = if has_n {
+        smoothstep(-0.05, -0.35, n[1])
+    } else if p[1] < -0.02 {
+        1.0
+    } else {
+        0.0
+    };
+    if front_w > 1e-4 && p[1] < 0.02 {
+        let z_lo = smoothstep(0.12, 0.18, p[2]);
+        let z_hi = 1.0 - smoothstep(0.40, 0.46, p[2]);
+        let x_w = 1.0 - smoothstep(0.17, 0.23, p[0].abs());
+        let breast_w = front_w * z_lo * z_hi * x_w;
+        if breast_w > 1e-4 {
+            // Extra 2 mm apex cushion right over the nipple / front-most bust peak.
+            let apex_z = smoothstep(0.18, 0.23, p[2]) * (1.0 - smoothstep(0.35, 0.40, p[2]));
+            let apex_x = smoothstep(0.02, 0.05, p[0].abs()) * (1.0 - smoothstep(0.14, 0.19, p[0].abs()));
+            let apex_w = breast_w * apex_z * apex_x;
+            let base_c = MIN_FABRIC_CLEARANCE + (MIN_BREAST_CLEARANCE - MIN_FABRIC_CLEARANCE) * breast_w;
+            return base_c + (MIN_NIPPLE_APEX_CLEARANCE - MIN_BREAST_CLEARANCE) * apex_w;
+        }
+    }
+    // 2. Rear glute dome (`+Y` rear, `z in [-0.16..+0.08]`, `|x| < 0.22`):
+    let rear_w = if has_n {
+        smoothstep(0.20, 0.55, n[1])
+    } else if p[1] > 0.04 {
+        1.0
+    } else {
+        0.0
+    };
+    if rear_w > 1e-4 && p[1] > 0.0 {
+        let z_lo = smoothstep(-0.18, -0.12, p[2]);
+        let z_hi = 1.0 - smoothstep(0.05, 0.11, p[2]);
+        let x_w = 1.0 - smoothstep(0.17, 0.23, p[0].abs());
+        let glute_w = rear_w * z_lo * z_hi * x_w;
+        if glute_w > 1e-4 {
+            return MIN_FABRIC_CLEARANCE + (MIN_GLUTE_CLEARANCE - MIN_FABRIC_CLEARANCE) * glute_w;
+        }
+    }
+    MIN_FABRIC_CLEARANCE
+}
 
 /// Computes the outward push vector for a garment vertex penetrating a VaM body triangle.
 /// On vertical garments (`|cloth_nrm.z| < 0.45`) hitting a downward-sloping convex body overhang
@@ -1377,17 +1446,18 @@ pub fn refit_clothing_geometry(
             }
         }
 
-        // Direct VaM anti-penetration floor (up to 3 iterative steps): guarantees garment stays
-        // >= 11 mm outside VaM body even where Rockstar omitted vanilla skin under a closed top,
-        // pants, or tight tube skirt buried up to 10.5 cm inside full VaM glutes!
+        // Direct VaM anti-penetration floor (up to 3 iterative steps): enforces anatomically-aware
+        // `region_fabric_clearance` (`2.5 mm` tight legs/g-string, `4.0 mm` glutes, `14–16 mm`
+        // convex breast/nipple dome).
         for _ in 0..3 {
             let p_cand = add3(p, d);
+            let clearance = region_fabric_clearance(p_cand, n);
             let Some((_q, n_vam, signed_d)) =
-                vam_body.query_penetration(p_cand, n, 0.035, MIN_FABRIC_CLEARANCE)
+                vam_body.query_penetration(p_cand, n, 0.035, clearance)
             else {
                 break;
             };
-            let push = (MIN_FABRIC_CLEARANCE - signed_d).clamp(0.0, 0.060);
+            let push = (clearance - signed_d).clamp(0.0, 0.060);
             if push <= 1e-4 {
                 break;
             }
@@ -1406,12 +1476,11 @@ pub fn refit_clothing_geometry(
         }
     }
 
-    if !any_moved {
-        return (cloth_pos.to_vec(), GarmentRefitStats { welded_seam_verts, ..Default::default() });
-    }
+    let mut cur = delta;
 
-    // 3. Build welded 1-ring adjacency across garment triangles and run 5 passes of Laplacian
-    //    smoothing so waistbands, straps, pockets, and seams deform smoothly without kinks.
+    // 3. Build welded 1-ring adjacency across garment triangles and run 6 passes of Laplacian
+    //    smoothing + Pass 4 anti-penetration floor (only needed if Pass 2 moved any vertex).
+    if any_moved {
     let mut adj: Vec<Vec<u32>> = vec![Vec::new(); cn];
     for &[ia, ib, ic] in cloth_tris {
         let (a_i, b_i, c_i) = (ia as usize, ib as usize, ic as usize);
@@ -1437,7 +1506,6 @@ pub fn refit_clothing_geometry(
         add(c, b);
     }
 
-    let mut cur = delta;
     let mut next = vec![[0.0f32; 3]; cn];
 
     // Helper: 1-ring spike/outlier clamp — prevents any isolated sleeve cuff, lace, or hem vertex
@@ -1529,12 +1597,13 @@ pub fn refit_clothing_geometry(
         }
         for _ in 0..2 {
             let p_cand = add3(canon_pos[c], cur[c]);
+            let clearance = region_fabric_clearance(p_cand, canon_nrm[c]);
             let Some((_q, n_vam, signed_d)) =
-                vam_body.query_penetration(p_cand, canon_nrm[c], 0.035, MIN_FABRIC_CLEARANCE)
+                vam_body.query_penetration(p_cand, canon_nrm[c], 0.035, clearance)
             else {
                 break;
             };
-            let push = (MIN_FABRIC_CLEARANCE - signed_d).clamp(0.0, 0.060);
+            let push = (clearance - signed_d).clamp(0.0, 0.060);
             if push <= 1e-4 {
                 break;
             }
@@ -1580,20 +1649,21 @@ pub fn refit_clothing_geometry(
             core::mem::swap(&mut cur, &mut next);
         }
         // Final gentle outward-only safety clearance pass (2 iterations): restores
-        // `MIN_FABRIC_CLEARANCE` on convex glute/bust peaks that the 2 Laplacian passes pulled
-        // inward, capped at `4.5 cm` per step so lower-glute curves always clear the skin!
+        // `region_fabric_clearance` on convex glute/bust peaks that the 2 Laplacian passes pulled
+        // inward, capped at `4.5 cm` per step so lower-glute and breast curves always clear skin!
         for c in 0..cn {
             if ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
                 continue;
             }
             for _ in 0..2 {
                 let p_cand = add3(canon_pos[c], cur[c]);
+                let clearance = region_fabric_clearance(p_cand, canon_nrm[c]);
                 let Some((_q, n_vam, signed_d)) =
-                    vam_body.query_penetration(p_cand, canon_nrm[c], 0.032, MIN_FABRIC_CLEARANCE)
+                    vam_body.query_penetration(p_cand, canon_nrm[c], 0.032, clearance)
                 else {
                     break;
                 };
-                let push = (MIN_FABRIC_CLEARANCE - signed_d).clamp(0.0, 0.045);
+                let push = (clearance - signed_d).clamp(0.0, 0.045);
                 if push <= 1e-4 {
                     break;
                 }
@@ -1604,6 +1674,90 @@ pub fn refit_clothing_geometry(
                     nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
                     cur[c] = nd;
                     break;
+                }
+                cur[c] = nd;
+            }
+        }
+    }
+    } // end if any_moved
+
+    // 4b. Coarse-triangle breast-chord guard (2 iterations): on low-poly bikini cups / bras,
+    //     vertices sit around the perimeter while the straight triangle interior cuts straight
+    //     through the convex VaM nipple/breast apex! Sample triangle centroids & edge midpoints
+    //     in the front chest zone (`z in [0.14..0.44]`, `y < 0.02`) and push penetrating cup
+    //     triangles cleanly outside the breast/nipple dome.
+    for _ in 0..2 {
+        let mut chord_push: Vec<[f32; 3]> = vec![[0.0; 3]; cn];
+        let mut any_chord = false;
+        for &[ia, ib, ic] in cloth_tris {
+            let (a_i, b_i, c_i) = (ia as usize, ib as usize, ic as usize);
+            if a_i >= vn || b_i >= vn || c_i >= vn {
+                continue;
+            }
+            let (ca, cb, cc) = (canon_of[a_i], canon_of[b_i], canon_of[c_i]);
+            let pa = add3(canon_pos[ca], cur[ca]);
+            let pb = add3(canon_pos[cb], cur[cb]);
+            let pc = add3(canon_pos[cc], cur[cc]);
+            let cent = [
+                (pa[0] + pb[0] + pc[0]) / 3.0,
+                (pa[1] + pb[1] + pc[1]) / 3.0,
+                (pa[2] + pb[2] + pc[2]) / 3.0,
+            ];
+            if cent[2] < 0.14 || cent[2] > 0.44 || cent[1] >= 0.02 || cent[0].abs() > 0.22 {
+                continue;
+            }
+            let tri_nrm = norm3([
+                canon_nrm[ca][0] + canon_nrm[cb][0] + canon_nrm[cc][0],
+                canon_nrm[ca][1] + canon_nrm[cb][1] + canon_nrm[cc][1],
+                canon_nrm[ca][2] + canon_nrm[cb][2] + canon_nrm[cc][2],
+            ])
+            .unwrap_or([0.0, -1.0, 0.0]);
+            if tri_nrm[1] > -0.10 {
+                continue;
+            }
+            let samples = [
+                cent,
+                [(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5, (pa[2] + pb[2]) * 0.5],
+                [(pb[0] + pc[0]) * 0.5, (pb[1] + pc[1]) * 0.5, (pb[2] + pc[2]) * 0.5],
+                [(pc[0] + pa[0]) * 0.5, (pc[1] + pa[1]) * 0.5, (pc[2] + pa[2]) * 0.5],
+            ];
+            let mut best_vec = [0.0f32; 3];
+            let mut best_len2 = 0.0f32;
+            for sp in samples {
+                let clearance = region_fabric_clearance(sp, tri_nrm);
+                if let Some((_q, n_vam, signed_d)) =
+                    vam_body.query_penetration(sp, tri_nrm, 0.030, clearance)
+                {
+                    let push = (clearance - signed_d).clamp(0.0, 0.035);
+                    if push > 1e-4 {
+                        let pv = penetration_push_vec(n_vam, tri_nrm, push);
+                        let l2 = dot3(pv, pv);
+                        if l2 > best_len2 {
+                            best_len2 = l2;
+                            best_vec = pv;
+                        }
+                    }
+                }
+            }
+            if best_len2 > 1e-8 {
+                any_chord = true;
+                for &cid in &[ca, cb, cc] {
+                    if dot3(best_vec, best_vec) > dot3(chord_push[cid], chord_push[cid]) {
+                        chord_push[cid] = best_vec;
+                    }
+                }
+            }
+        }
+        if !any_chord {
+            break;
+        }
+        for c in 0..cn {
+            if dot3(chord_push[c], chord_push[c]) > 1e-8 {
+                let mut nd = add3(cur[c], chord_push[c]);
+                let dm2 = dot3(nd, nd);
+                if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
+                    let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+                    nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
                 }
                 cur[c] = nd;
             }
@@ -3346,8 +3500,8 @@ mod tests {
             "cross-geometry seam verts must move identically: dy0={dy_geom0} dy1={dy_geom1}"
         );
         assert!(
-            refitted[1][1] >= 0.159,
-            "must push cleanly outside VaM body despite opposing lining normal, got y={}",
+            refitted[1][1] >= 0.152,
+            "must push cleanly outside VaM body despite opposing lining normal (snug >= 2mm clearance), got y={}",
             refitted[1][1]
         );
     }
@@ -3533,8 +3687,8 @@ mod tests {
             Some(-0.88),
         );
         assert!(
-            refitted[1][1] >= 0.184,
-            "tube skirt buried 8.5 cm inside VaM glute peak must push >= 9mm outside (y >= 0.184), got y={}",
+            refitted[1][1] >= 0.178,
+            "tube skirt buried 8.5 cm inside VaM glute peak must push >= 3mm outside (y >= 0.178), got y={}",
             refitted[1][1]
         );
     }
@@ -3792,5 +3946,93 @@ mod tests {
             kind_calf,
             2,
         ));
+    }
+
+    #[test]
+    fn region_clearance_keeps_tights_and_gstring_snug_while_clearing_bikini_breasts() {
+        // 1. Tight thigh (fishnet tights) -> 2.5 mm snug clearance (NOT 11 mm puffy bubble!).
+        let c_thigh = region_fabric_clearance([0.10, -0.08, -0.35], [0.5, -0.866, 0.0]);
+        assert!(
+            (c_thigh - 0.0025).abs() < 1e-4,
+            "thigh tights clearance should be 2.5 mm, got {:.2} mm",
+            c_thigh * 1000.0
+        );
+
+        // 2. Front pelvis (g-string band) -> 2.5 mm snug clearance (NOT thick/floating!).
+        let c_gstring = region_fabric_clearance([0.00, -0.10, -0.02], [0.0, -1.0, 0.0]);
+        assert!(
+            (c_gstring - 0.0025).abs() < 1e-4,
+            "g-string pelvis clearance should be 2.5 mm, got {:.2} mm",
+            c_gstring * 1000.0
+        );
+
+        // 3. Rear glute dome -> 4.0 mm clearance.
+        let c_glute = region_fabric_clearance([0.08, 0.14, -0.04], [0.0, 1.0, 0.0]);
+        assert!(
+            (c_glute - 0.0040).abs() < 1e-4,
+            "glute clearance should be 4.0 mm, got {:.2} mm",
+            c_glute * 1000.0
+        );
+
+        // 4. Breast / nipple apex -> 16.0 mm clearance so bikini cups never clip at the breast!
+        let c_nipple = region_fabric_clearance([0.09, -0.15, 0.28], [0.0, -1.0, 0.0]);
+        assert!(
+            (c_nipple - 0.0160).abs() < 1e-4,
+            "breast nipple apex clearance should be 16.0 mm, got {:.2} mm",
+            c_nipple * 1000.0
+        );
+    }
+
+    #[test]
+    fn tights_stay_snug_and_coarse_bikini_cup_clears_protruding_nipple_chord() {
+        // 1. Fishnet tights sitting 1.5 mm outside VaM thigh at y = -0.08 (z = -0.35):
+        //    must stay snug (<= 3.5 mm gap), NOT inflated 11 mm outward!
+        let thigh_vam_pos = [
+            [0.04, -0.08, -0.45],
+            [0.16, -0.08, -0.45],
+            [0.16, -0.08, -0.25],
+            [0.04, -0.08, -0.25],
+        ];
+        let thigh_vam_nrm = [[0.0, -1.0, 0.0]; 4];
+        let thigh_vam_tris = [[0, 1, 2], [0, 2, 3]];
+        let thigh_grid = BodySurfaceGrid::build(&thigh_vam_pos, &thigh_vam_nrm, &thigh_vam_tris);
+        let empty_van = BodySurfaceGrid::build(&[], &[], &[]);
+        let tights_pos = [[0.10, -0.0815, -0.35]];
+        let tights_nrm = [[0.0, -1.0, 0.0]];
+        let (refit_tights, _) =
+            refit_clothing_geometry(&tights_pos, &tights_nrm, &[], &empty_van, &thigh_grid, Some(-0.88));
+        let gap_mm = (-0.08 - refit_tights[0][1]) * 1000.0;
+        assert!(
+            (2.0..=3.5).contains(&gap_mm),
+            "tights gap on thigh should be snug 2.5 mm, got {gap_mm:.2} mm"
+        );
+
+        // 2. Coarse bikini cup triangle spanning a protruding VaM nipple peak at (0.09, -0.16, 0.28):
+        //    cup vertices sit 5 cm away from the nipple center at y = -0.155 (outside the flat
+        //    chest wall at y = -0.12), while the straight triangle centroid cuts straight through
+        //    the nipple at y = -0.16! Pass 4b chord guard must push the cup cleanly outside!
+        let bust_vam_pos = [
+            // Nipple peak triangle right under the cup centroid (0.09, -0.160, 0.28)
+            [0.08, -0.160, 0.27],
+            [0.10, -0.160, 0.27],
+            [0.09, -0.160, 0.29],
+        ];
+        let bust_vam_nrm = [[0.0, -1.0, 0.0]; 3];
+        let bust_vam_tris = [[0, 1, 2]];
+        let bust_grid = BodySurfaceGrid::build(&bust_vam_pos, &bust_vam_nrm, &bust_vam_tris);
+        let cup_pos = [
+            [0.04, -0.155, 0.24],
+            [0.14, -0.155, 0.24],
+            [0.09, -0.155, 0.36],
+        ];
+        let cup_nrm = [[0.0, -1.0, 0.0]; 3];
+        let cup_tris = [[0, 1, 2]];
+        let (refit_cup, _) =
+            refit_clothing_geometry(&cup_pos, &cup_nrm, &cup_tris, &empty_van, &bust_grid, Some(-0.88));
+        let cup_cent_y = (refit_cup[0][1] + refit_cup[1][1] + refit_cup[2][1]) / 3.0;
+        assert!(
+            cup_cent_y <= -0.172,
+            "coarse bikini cup centroid must clear protruding nipple peak (-0.160) by >=12mm, got y={cup_cent_y:.4}"
+        );
     }
 }
