@@ -3467,6 +3467,27 @@ pub fn select_clean_body_host_indices(hosts: &[HostFilterInfo], total_tris: usiz
 /// stale secondary `pmap` cache!
 pub const STOCK_PALETTE_MAX_COST_M: f32 = 0.15;
 
+/// Native GTA VI male penis shaft-to-tip bone IDs (`MH_C_PenisBase`..`MH_C_PenisTip`).
+/// Strictly excludes `MH_C_Scrotum`, `MH_L_Testicle`, `MH_R_Testicle`, and `SKEL_Pelvis` so
+/// `Vanilla Skin (Hybrid)` on male targets can apply VaM's texture ONLY from the base of the
+/// penis shaft to the tip while keeping the scrotum, pubis, and groin on Jason's vanilla skin.
+pub const MALE_PENIS_SHAFT_BONE_IDS: &[u32] = &[
+    joaat_lower("mh_c_penisbase"),
+    joaat_lower("mh_c_penis01"),
+    joaat_lower("mh_c_penis02"),
+    joaat_lower("mh_c_penis03"),
+    joaat_lower("mh_c_penishead"),
+    joaat_lower("mh_c_penistip"),
+    joaat_lower("mh_c_penismid"),
+];
+
+/// Native GTA VI male scrotum / testicle bone IDs (kept on Jason's seamless vanilla skin).
+pub const MALE_SCROTUM_BONE_IDS: &[u32] = &[
+    joaat_lower("mh_c_scrotum"),
+    joaat_lower("mh_l_testicle"),
+    joaat_lower("mh_r_testicle"),
+];
+
 /// Native GTA VI male genital bone IDs (`MH_C_PenisBase..Tip`, `MH_C_Scrotum`,
 /// `MH_L_Testicle`, `MH_R_Testicle`) that must stay active in the host component's bone palette
 /// on male packs / Jason rather than silently falling back to `SKEL_Pelvis`.
@@ -3482,6 +3503,18 @@ pub const MALE_GENITAL_BONE_IDS: &[u32] = &[
     joaat_lower("mh_l_testicle"),
     joaat_lower("mh_r_testicle"),
 ];
+
+/// Returns `true` iff `bid` is one of Jason's native GTA VI male penis shaft-to-tip bones.
+#[inline]
+pub fn is_male_penis_shaft_bone_id(bid: u32) -> bool {
+    MALE_PENIS_SHAFT_BONE_IDS.contains(&bid)
+}
+
+/// Returns `true` iff `bid` is one of Jason's native GTA VI male scrotum / testicle bones.
+#[inline]
+pub fn is_male_scrotum_bone_id(bid: u32) -> bool {
+    MALE_SCROTUM_BONE_IDS.contains(&bid)
+}
 
 /// Returns `true` iff `bid` is one of Jason's native GTA VI male genital bones.
 #[inline]
@@ -5127,6 +5160,12 @@ impl PedPackSwap {
             // CRITICAL ORDERING: shrink `active_counts` (`u32_backup`) BEFORE restoring
             // `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
             if same_rd {
+                crate::avatar_swap::discard_rebuilt_skin_backups(
+                    &self.saved_active_bone_bufs,
+                    &self.saved_skin_remap_bufs,
+                    &mut self.gpu_skin_u32_backup,
+                    &mut self.gpu_skin_u16_backup,
+                );
                 unsafe {
                     restore_gpu_skin_u32_backup(&mut self.gpu_skin_u32_backup);
                     restore_gpu_skin_u16_backup(&mut self.gpu_skin_u16_backup);
@@ -7204,6 +7243,37 @@ fn install_pack_on_ped(
                         return (baked, "baked_g2f_mask");
                     }
                 }
+                if is_male_target {
+                    let mut shaft_w = vec![0.0f32; n];
+                    let mut scrotum_w = vec![0.0f32; n];
+                    for (vi, &(ws, js)) in wsorted.iter().enumerate() {
+                        let mut s_sum = 0.0f32;
+                        let mut sc_sum = 0.0f32;
+                        for k in 0..4 {
+                            let w = ws[k];
+                            if w <= 0.0 {
+                                continue;
+                            }
+                            let bid = joint_ids.get(js[k] as usize).copied().flatten().unwrap_or(0);
+                            if is_male_penis_shaft_bone_id(bid) {
+                                s_sum += w;
+                            } else if is_male_scrotum_bone_id(bid) {
+                                sc_sum += w;
+                            }
+                        }
+                        shaft_w[vi] = s_sum;
+                        scrotum_w[vi] = sc_sum;
+                    }
+                    let shaft_tris = crate::vanilla_skin::classify_male_penis_shaft_triangles(
+                        &work_indices,
+                        vmsk_slice,
+                        &shaft_w,
+                        &scrotum_w,
+                    );
+                    if shaft_tris.iter().any(|&d| d) {
+                        return (shaft_tris, "male_penis_shaft");
+                    }
+                }
                 crate::vanilla_skin::partition_detail_triangles_with_raw_masks_and_gender(
                     &pos_bind,
                     &work_indices,
@@ -7244,6 +7314,7 @@ fn install_pack_on_ped(
                 &vanilla_host_x_bounds,
                 detail_cnt,
                 is_male_target,
+                can_clone_drawable,
             );
             detail_ci = plan.detail_ci;
             detail_sg_ci = plan.detail_sg_ci;
@@ -7349,11 +7420,12 @@ fn install_pack_on_ped(
                 let dci = host_vanilla_donor[uci]?;
                 let ugrid = vanilla_grids.get(dci)?.as_ref()?;
                 let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
-                let (warp, summary) = crate::vanilla_skin::detect_upper_torso_landmarks(
+                let (warp, summary) = crate::vanilla_skin::detect_upper_torso_landmarks_for_gender(
                     &pos_bind,
                     proj_nrms,
                     ugrid,
                     vanilla_host_meta[dci].z_hi,
+                    is_male_target,
                 );
                 viper::log!(
                     "body_packs: Vanilla Skin landmarks (c[{}], waist_z={}): {}",

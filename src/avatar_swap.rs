@@ -473,28 +473,103 @@ pub(crate) fn absorb_game_skin_rebuild(
     true
 }
 
+/// Decision for restoring a swapped per-`CPedRenderData` skin buffer (`*(rdp + 0xA8)` remap
+/// `sgaBuffer*` or `*(rdp + 0xB0)` active-bones `u16[]`).
+///
+/// CRITICAL: RAGE9's `CPedRenderData_BuildSkinRemap` (`0x1427BB164`) can rebuild `*(rdp + 0xA8)`
+/// and `*(rdp + 0xB0)` **in-place on the SAME `CPedRenderData`** (for example when an off-screen
+/// partner ped streams down to a lower LOD during a phone/camera switch). When that happens,
+/// `same_rd` is still `true`, but RAGE9 has ALREADY deferred-deleted `new_a8` (`0x1400F9E50`) and
+/// freed `new_b0` (`0x144D9C130`). Queuing `new_a8` a second time crashes RAGE9's deferred-delete
+/// worker (`+0x53faebf -> +0x53faf45 -> +0x4faf65f`, `0xc0000005` dereferencing recycled memory)!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkinBufRestoreAction {
+    /// Entry was already cleared/absorbed (`orig == 0 || new == 0`): do nothing.
+    Skip,
+    /// `CPedRenderData` is still the same allocation AND still holds our `new_ptr`:
+    /// restore `orig_ptr` into `rdp` and free `new_ptr`.
+    RestoreOrigAndFreeNew,
+    /// Either `CPedRenderData` was destroyed (`!same_rd`) OR RAGE9 already replaced `new_ptr`
+    /// in-place (`current_ptr != new_ptr`) and already freed `new_ptr`: NEVER touch or free
+    /// `new_ptr`, and instead free our unreferenced `orig_ptr`.
+    FreeOrphanedOrigOnly,
+}
+
+#[inline]
+pub(crate) fn classify_skin_buf_restore(
+    same_rd: bool,
+    current_ptr: usize,
+    orig_ptr: usize,
+    new_ptr: usize,
+) -> SkinBufRestoreAction {
+    if new_ptr == 0 || orig_ptr == 0 {
+        return SkinBufRestoreAction::Skip;
+    }
+    if same_rd && current_ptr == new_ptr {
+        SkinBufRestoreAction::RestoreOrigAndFreeNew
+    } else {
+        SkinBufRestoreAction::FreeOrphanedOrigOnly
+    }
+}
+
+/// Discards stale `u32_backup` (`RD_SKIN_ACTIVE_COUNTS`) / `u16_backup` (`RD_SKIN_REMAP_BUF` CPU
+/// bytes) entries for any `CPedRenderData` whose `*(rdp + 0xB0)` or `*(rdp + 0xA8)` was already
+/// replaced in-place by RAGE9, WITHOUT clearing `saved_active` / `saved_remap` so the subsequent
+/// `restore_native_skin_remap_buffers` / `restore_active_bone_buffers` still frees orphaned
+/// `orig_a8` / `orig_b0` cleanly.
+pub(crate) fn discard_rebuilt_skin_backups(
+    saved_active: &[(usize, usize, usize)],
+    saved_remap: &[(usize, usize, usize)],
+    u32_backup: &mut Vec<(usize, u32)>,
+    u16_backup: &mut Vec<(usize, u16)>,
+) {
+    for &(rdp, _, new_b0) in saved_active {
+        if new_b0 == 0 || !rd_ptr_readable(rdp, 0xC8) {
+            continue;
+        }
+        let cur_b0 = unsafe { rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES) };
+        if cur_b0 != new_b0 {
+            let counts = rdp + RD_SKIN_ACTIVE_COUNTS;
+            u32_backup.retain(|&(a, _)| a < counts || a >= counts + 16);
+        }
+    }
+    for &(rdp, _, new_a8) in saved_remap {
+        if new_a8 == 0 || !rd_ptr_readable(rdp, 0xC8) {
+            continue;
+        }
+        let cur_a8 = unsafe { rd::<usize>(rdp + RD_SKIN_REMAP_BUF) };
+        if cur_a8 != new_a8 {
+            u16_backup.clear();
+            break;
+        }
+    }
+}
+
 pub(crate) unsafe fn restore_active_bone_buffers(
     same_rd: bool,
     saved_active_bufs: &mut Vec<(usize, usize, usize)>,
 ) {
     for (rdp, orig_b0, new_b0) in saved_active_bufs.drain(..) {
-        if new_b0 == 0 || orig_b0 == 0 {
-            // The game rebuilt this table and owns what it holds; nothing of ours is in it.
-            continue;
-        }
-        if same_rd {
-            if rd_ptr_readable(rdp, 0xB8)
-                && sga_u16_writable(rdp + RD_SKIN_ACTIVE_BONES, 8)
-                && rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES) == new_b0
-            {
-                wr::<usize>(rdp + RD_SKIN_ACTIVE_BONES, orig_b0);
-            }
-            sga_flush::defer_free_active_bones(new_b0);
+        let cur_b0 = if same_rd
+            && rd_ptr_readable(rdp, 0xB8)
+            && sga_u16_writable(rdp + RD_SKIN_ACTIVE_BONES, 8)
+        {
+            rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES)
         } else {
-            // `CPedRenderData` was rebuilt/destroyed and RAGE9's own destructor already called
-            // `0x144D9C130(new_b0)`; defer-free our unreferenced `orig_b0` so any in-flight
-            // render thread finishes before the heap block is reclaimed!
-            sga_flush::defer_free_active_bones(orig_b0);
+            0
+        };
+        match classify_skin_buf_restore(same_rd, cur_b0, orig_b0, new_b0) {
+            SkinBufRestoreAction::Skip => {}
+            SkinBufRestoreAction::RestoreOrigAndFreeNew => {
+                wr::<usize>(rdp + RD_SKIN_ACTIVE_BONES, orig_b0);
+                sga_flush::defer_free_active_bones(new_b0);
+            }
+            SkinBufRestoreAction::FreeOrphanedOrigOnly => {
+                // Either `CPedRenderData` was rebuilt/destroyed OR RAGE9 already replaced
+                // `*(rdp + 0xB0)` in-place and freed `new_b0` via `0x144D9C130`: never touch
+                // `new_b0`, and defer-free our unreferenced `orig_b0` instead!
+                sga_flush::defer_free_active_bones(orig_b0);
+            }
         }
     }
 }
@@ -1061,48 +1136,52 @@ pub(crate) unsafe fn install_native_skin_remap_buffer(
 }
 
 /// Restores native `RD_SKIN_REMAP_BUF` swaps cleanly:
-/// - `same_rd == true`: restores `*(rdp + 0xA8) = orig_a8` (and `*(dh + 0x240)` if `== new_a8`),
-///   then queues `new_a8` for frame-safe deferred deletion via `0x1400F9E50`.
-/// - `same_rd == false`: `CPedRenderData` was rebuilt & already deferred-deleted `new_a8`, so we
-///   never touch `new_a8` and instead queue our unreferenced `orig_a8` for deferred deletion!
+/// - `same_rd && *(rdp + 0xA8) == new_a8`: restores `*(rdp + 0xA8) = orig_a8` (and `*(dh + 0x240)`
+///   if `== new_srv`), then queues `new_a8` for frame-safe deferred deletion via `0x1400F9E50`.
+/// - Otherwise (`!same_rd` OR RAGE9 already replaced `*(rdp + 0xA8)` in-place via
+///   `CPedRenderData_BuildSkinRemap`): RAGE9 ALREADY deferred-deleted `new_a8`, so we MUST NEVER
+///   touch or double-delete `new_a8` and instead queue our unreferenced `orig_a8`!
 pub(crate) unsafe fn restore_native_skin_remap_buffers(
     dh: usize,
     same_rd: bool,
     saved_bufs: &mut Vec<(usize, usize, usize)>,
 ) {
     for (rdp, orig_a8, new_a8) in saved_bufs.drain(..) {
-        if new_a8 == 0 || orig_a8 == 0 {
-            // The game replaced our remap buffer (and deleted it): nothing of ours to undo.
-            continue;
-        }
-        if same_rd {
-            if rd_ptr_readable(rdp, 0xB0)
-                && sga_u16_writable(rdp + RD_SKIN_REMAP_BUF, 8)
-                && rd::<usize>(rdp + RD_SKIN_REMAP_BUF) == new_a8
-            {
-                wr::<usize>(rdp + RD_SKIN_REMAP_BUF, orig_a8);
-            }
-            let orig_srv = if rd_ptr_readable(orig_a8, nm::SGA_BUF_VIEW + 8) {
-                rd::<usize>(orig_a8 + nm::SGA_BUF_VIEW)
-            } else {
-                0
-            };
-            let new_srv = if rd_ptr_readable(new_a8, nm::SGA_BUF_VIEW + 8) {
-                rd::<usize>(new_a8 + nm::SGA_BUF_VIEW)
-            } else {
-                0
-            };
-            if plausible(dh)
-                && orig_srv != 0
-                && new_srv != 0
-                && sga_u16_writable(dh + DH_SKIN_CTX_REMAP_BUF, 8)
-                && rd::<usize>(dh + DH_SKIN_CTX_REMAP_BUF) == new_srv
-            {
-                wr::<usize>(dh + DH_SKIN_CTX_REMAP_BUF, orig_srv);
-            }
-            let _ = sga_flush::deferred_delete_sga_buffer(new_a8);
+        let cur_a8 = if same_rd
+            && rd_ptr_readable(rdp, 0xB0)
+            && sga_u16_writable(rdp + RD_SKIN_REMAP_BUF, 8)
+        {
+            rd::<usize>(rdp + RD_SKIN_REMAP_BUF)
         } else {
-            let _ = sga_flush::deferred_delete_sga_buffer(orig_a8);
+            0
+        };
+        match classify_skin_buf_restore(same_rd, cur_a8, orig_a8, new_a8) {
+            SkinBufRestoreAction::Skip => {}
+            SkinBufRestoreAction::RestoreOrigAndFreeNew => {
+                wr::<usize>(rdp + RD_SKIN_REMAP_BUF, orig_a8);
+                let orig_srv = if rd_ptr_readable(orig_a8, nm::SGA_BUF_VIEW + 8) {
+                    rd::<usize>(orig_a8 + nm::SGA_BUF_VIEW)
+                } else {
+                    0
+                };
+                let new_srv = if rd_ptr_readable(new_a8, nm::SGA_BUF_VIEW + 8) {
+                    rd::<usize>(new_a8 + nm::SGA_BUF_VIEW)
+                } else {
+                    0
+                };
+                if plausible(dh)
+                    && orig_srv != 0
+                    && new_srv != 0
+                    && sga_u16_writable(dh + DH_SKIN_CTX_REMAP_BUF, 8)
+                    && rd::<usize>(dh + DH_SKIN_CTX_REMAP_BUF) == new_srv
+                {
+                    wr::<usize>(dh + DH_SKIN_CTX_REMAP_BUF, orig_srv);
+                }
+                let _ = sga_flush::deferred_delete_sga_buffer(new_a8);
+            }
+            SkinBufRestoreAction::FreeOrphanedOrigOnly => {
+                let _ = sga_flush::deferred_delete_sga_buffer(orig_a8);
+            }
         }
     }
 }
@@ -6365,6 +6444,12 @@ impl EnhancedAvatarSwap {
             // CRITICAL ORDERING: shrink `active_counts` (`u32_backup`) BEFORE restoring
             // `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
             if same_rd {
+                discard_rebuilt_skin_backups(
+                    &self.saved_active_bone_bufs,
+                    &self.saved_skin_remap_bufs,
+                    &mut self.gpu_skin_u32_backup,
+                    &mut self.gpu_skin_u16_backup,
+                );
                 unsafe {
                     restore_gpu_skin_u32_backup(&mut self.gpu_skin_u32_backup);
                     restore_gpu_skin_u16_backup(&mut self.gpu_skin_u16_backup);
@@ -7649,6 +7734,45 @@ mod tests {
             crate::ped_tex::match_pack_comp_override_entry(npc_entry, orig_drw, 0, &entries),
             None,
             "nearby female NPC with NULL hd_sg must NEVER receive Lucia's ClonedEmissiveShaderGroup"
+        );
+    }
+
+    #[test]
+    fn classify_skin_buf_restore_never_double_frees_after_in_place_lod_rebuild() {
+        use super::{classify_skin_buf_restore, SkinBufRestoreAction};
+        // Regression for Lucia phone crash (`crashes.log` unix 1798087163, `0xc0000005` at
+        // `+0x4faf65f <- +0x53faf45 <- +0x53faebf` with `rcx = new_a8 = 0x138973b80`):
+        // When an off-screen ped streams to low-LOD, RAGE9 rebuilds `*(rdp + 0xA8)` / `*(rdp + 0xB0)`
+        // in-place on the SAME `CPedRenderData` (`same_rd == true`) and already deferred-deletes
+        // `new_a8`. `restore_native_skin_remap_buffers` MUST NOT queue `new_a8` a second time!
+        let orig_a8 = 0x137c8e680usize;
+        let new_a8 = 0x138973b80usize;
+        let game_rebuilt_a8 = 0x139999000usize;
+
+        assert_eq!(
+            classify_skin_buf_restore(true, new_a8, orig_a8, new_a8),
+            SkinBufRestoreAction::RestoreOrigAndFreeNew
+        );
+        assert_eq!(
+            classify_skin_buf_restore(true, game_rebuilt_a8, orig_a8, new_a8),
+            SkinBufRestoreAction::FreeOrphanedOrigOnly,
+            "same_rd with in-place rebuilt *(rdp+0xA8) must NEVER double-delete new_a8"
+        );
+        assert_eq!(
+            classify_skin_buf_restore(true, 0, orig_a8, new_a8),
+            SkinBufRestoreAction::FreeOrphanedOrigOnly
+        );
+        assert_eq!(
+            classify_skin_buf_restore(false, new_a8, orig_a8, new_a8),
+            SkinBufRestoreAction::FreeOrphanedOrigOnly
+        );
+        assert_eq!(
+            classify_skin_buf_restore(true, new_a8, 0, new_a8),
+            SkinBufRestoreAction::Skip
+        );
+        assert_eq!(
+            classify_skin_buf_restore(true, new_a8, orig_a8, 0),
+            SkinBufRestoreAction::Skip
         );
     }
 }
