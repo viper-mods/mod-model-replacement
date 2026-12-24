@@ -3489,6 +3489,71 @@ pub fn is_male_genital_bone_id(bid: u32) -> bool {
     MALE_GENITAL_BONE_IDS.contains(&bid)
 }
 
+/// `CPedRenderData` offset for `m_compRecords` (`0x110` bytes each, `m_categoryHash` at `+0x1C`).
+/// Live-verified in `crates/viper-layout/src/game.rs` (`RD_COMP_RECORDS`, `RDREC_SIZE`, `RDREC_CATEGORY_HASH`).
+const RD_COMP_RECORDS: usize = 0x20;
+const RDREC_SIZE: usize = 0x110;
+const RDREC_CATEGORY_HASH: usize = 0x1C;
+
+/// Known MetaPed body-hair strand-groom category hashes (lowercase JOAAT, `CPedCompRecord::m_categoryHash`).
+/// Live-verified on Jason: `chesthair`, `leghair` (+ `bodyhair`, `armhair`).
+const CAT_CHESTHAIR: u32 = 0x7751_84B7;
+const CAT_BODYHAIR: u32 = 0xA228_CC57;
+const CAT_ARMHAIR: u32 = 0x7E93_7071;
+const CAT_LEGHAIR: u32 = 0x904B_B7CE;
+
+/// MetaPed strand-hair categories belonging to body hair (chest/body/arm/leg hair) that
+/// should be suppressed in Hybrid mode when replacing the body mesh (so vanilla body hair
+/// strands do not float outside the custom body silhouette), while preserving ALL head/face
+/// strand hair (scalp hair, beard, mustache, eyebrows, eyelashes).
+pub(crate) const BODY_HAIR_CATEGORIES: [u32; 4] = [
+    CAT_CHESTHAIR,
+    CAT_BODYHAIR,
+    CAT_ARMHAIR,
+    CAT_LEGHAIR,
+];
+
+/// Reads `(comp_idx, category_hash)` for every active bit in `RD_HAIR_ACTIVE_MASK` on `rdp`.
+fn inspect_rd_hair_categories(rdp: usize) -> Vec<(usize, u32)> {
+    let Some(active_mask) = try_read::<[u32; 2]>(rdp + RD_HAIR_ACTIVE_MASK) else {
+        return Vec::new();
+    };
+    let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
+    let recs = try_read::<usize>(rdp + RD_COMP_RECORDS).unwrap_or(0);
+    if cc == 0 || !plausible(recs) || !readable(recs, cc * RDREC_SIZE) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for ci in 0..cc {
+        if ((active_mask[ci >> 5] >> (ci & 31)) & 1) == 0 {
+            continue;
+        }
+        let cat = try_read::<u32>(recs + ci * RDREC_SIZE + RDREC_CATEGORY_HASH).unwrap_or(0);
+        out.push((ci, cat));
+    }
+    out
+}
+
+/// Filters `RD_HAIR_ACTIVE_MASK` for Hybrid mode: clears bits for any body-hair strand groom
+/// (`CAT_CHESTHAIR`, `CAT_BODYHAIR`, `CAT_ARMHAIR`, `CAT_LEGHAIR`) while leaving all head/face
+/// strand hair grooms (hair, beard, mustache, eyebrows, eyelashes) 100% intact.
+pub(crate) fn filter_hybrid_hair_mask(
+    orig_mask: [u32; 2],
+    comp_categories: &[(usize, u32)],
+) -> ([u32; 2], Vec<usize>) {
+    let mut mask = orig_mask;
+    let mut hidden: Vec<usize> = Vec::new();
+    for &(ci, cat) in comp_categories {
+        if ci < MAX_PED_COMPS && cat != 0 && BODY_HAIR_CATEGORIES.contains(&cat) {
+            mask[ci >> 5] &= !(1u32 << (ci & 31));
+            if !hidden.contains(&ci) {
+                hidden.push(ci);
+            }
+        }
+    }
+    (mask, hidden)
+}
+
 /// Returns `true` when a host component on a male pack / Jason carries vertices weighted to
 /// native male genital bones that are missing from `stock_pal`, so `plan_shared_palette`
 /// patches them in place via `patch_host_palette_in_place` instead of collapsing them onto
@@ -6905,6 +6970,7 @@ fn install_pack_on_ped(
     let mut vanilla_grids: Vec<Option<crate::vanilla_skin::VanillaSurfaceGrid>> =
         (0..cands.len()).map(|_| None).collect();
     let mut vanilla_host_z_max: Vec<f32> = vec![f32::NEG_INFINITY; cands.len()];
+    let mut vanilla_host_x_bounds: Vec<(f32, f32)> = vec![(f32::INFINITY, f32::NEG_INFINITY); cands.len()];
     let mut vanilla_host_meta: Vec<crate::vanilla_skin::VanillaHostMeta> = vec![
         crate::vanilla_skin::VanillaHostMeta {
             z_lo: f32::INFINITY,
@@ -6918,6 +6984,7 @@ fn install_pack_on_ped(
     let mut detail_tri_flags: Vec<bool> = Vec::new();
     let mut detail_ci: Option<usize> = None;
     let mut detail_sg_ci: Option<usize> = None;
+    let mut male_genital_ci: Option<usize> = None;
     let mut host_vanilla_donor: Vec<Option<usize>> = vec![None; cands.len()];
     let mut vanilla_hybrid_active = false;
     if skin_mode == crate::vanilla_skin::SkinMode::VanillaHybrid {
@@ -7102,6 +7169,7 @@ fn install_pack_on_ped(
                 ));
                 total_samples += vn;
                 vanilla_host_z_max[ci] = z_hi;
+                vanilla_host_x_bounds[ci] = (x_lo, x_hi);
                 vanilla_host_meta[ci] = crate::vanilla_skin::VanillaHostMeta {
                     z_lo,
                     z_hi,
@@ -7171,9 +7239,17 @@ fn install_pack_on_ped(
                     m.tri_cap = cap;
                 }
             }
-            let plan = crate::vanilla_skin::plan_vanilla_skin_hosts(&vanilla_host_meta, detail_cnt);
+            let (plan, mg_ci_raw) = crate::vanilla_skin::plan_vanilla_skin_hosts_with_male_genital(
+                &vanilla_host_meta,
+                &vanilla_host_x_bounds,
+                detail_cnt,
+                is_male_target,
+            );
             detail_ci = plan.detail_ci;
             detail_sg_ci = plan.detail_sg_ci;
+            // Dedicated male vanilla penis host (`comp[6]`, 246v stock) requires `ClonedHostDrawable`
+            // so its cloned GPU buffer can cleanly hold the full male genital geograft (~1.5k verts).
+            male_genital_ci = mg_ci_raw.filter(|_| can_clone_drawable);
             host_vanilla_donor = plan.host_vanilla_donor;
             vanilla_hybrid_active = true;
             let plan_str: Vec<String> = (0..cands.len())
@@ -7212,12 +7288,28 @@ fn install_pack_on_ped(
     // and the `comp[4]`/`comp[8]` ankle split!
     let cloned_waist_split: Option<(usize, usize, f32)> = if vanilla_hybrid_active && can_clone_drawable {
         let upper_ci = (0..cands.len())
-            .filter(|&ci| Some(ci) != detail_ci && host_vanilla_donor[ci].is_some())
+            .filter(|&ci| Some(ci) != detail_ci && Some(ci) != male_genital_ci && host_vanilla_donor[ci].is_some())
             .max_by(|&a, &b| vanilla_host_z_max[a].total_cmp(&vanilla_host_z_max[b]));
         let lower_ci = upper_ci.and_then(|uci| {
             (0..cands.len())
-                .filter(|&ci| Some(ci) != detail_ci && ci != uci && host_vanilla_donor[ci].is_some())
-                .max_by_key(|&ci| vanilla_host_meta[ci].tri_cap)
+                .filter(|&ci| {
+                    Some(ci) != detail_ci
+                        && Some(ci) != male_genital_ci
+                        && ci != uci
+                        && host_vanilla_donor[ci].is_some()
+                })
+                .max_by(|&a, &b| {
+                    // Prefer the true lower-body donor host itself (`host_vanilla_donor[ci] == Some(ci)`,
+                    // e.g. Jason's `comp[2]`) over an upper-torso/garment host (`comp[4]`) so lower body
+                    // renders with its own native shader group & `RD_META_ARRAY` with zero color seam!
+                    // On Lucia (`comp[4]` == `detail_ci`), no remaining host is self-donating, so this
+                    // falls back identically to `tri_cap` (`comp[3]`).
+                    let a_own = host_vanilla_donor[a] == Some(a);
+                    let b_own = host_vanilla_donor[b] == Some(b);
+                    a_own
+                        .cmp(&b_own)
+                        .then_with(|| vanilla_host_meta[a].tri_cap.cmp(&vanilla_host_meta[b].tri_cap))
+                })
         });
         if let (Some(uci), Some(lci)) = (upper_ci, lower_ci) {
             let u_zlo = vanilla_grids
@@ -7291,7 +7383,7 @@ fn install_pack_on_ped(
             vanilla_grids.get(u_donor).and_then(|g| g.as_ref()),
             vanilla_grids.get(l_donor).and_then(|g| g.as_ref()),
         ) {
-            let (hosts, added_v, clipped_t) = crate::vanilla_skin::clip_waist_curve_and_assign(
+            let (mut hosts, added_v, clipped_t) = crate::vanilla_skin::clip_waist_curve_and_assign(
                 &mut pos_bind,
                 &mut nvs,
                 &mut macro_nvs,
@@ -7313,6 +7405,28 @@ fn install_pack_on_ped(
             }
             if !uvs.is_empty() {
                 debug_assert_eq!(uvs.len(), pos_bind.len());
+            }
+            if is_male_target {
+                if let Some(mg_ci) = male_genital_ci {
+                    let vmsk_slice = (!was_simplified)
+                        .then(|| loaded.vmsk_genitalia.as_deref())
+                        .flatten();
+                    let mg_tris = crate::vanilla_skin::classify_male_genital_triangles(
+                        &pos_bind,
+                        &work_indices,
+                        vmsk_slice,
+                        pelvis_anchor,
+                    );
+                    let routed = crate::vanilla_skin::apply_male_genital_host_override(
+                        &mut hosts,
+                        &mg_tris,
+                        mg_ci,
+                    );
+                    viper::log!(
+                        "body_packs: Vanilla Skin male genitalia routed {routed} tri(s) to vanilla penis host comp[{}]",
+                        cands[mg_ci].idx,
+                    );
+                }
             }
             viper::log!(
                 "body_packs: Vanilla Skin waist curve clip: +{added_v}v / {clipped_t} straddling tri(s) split smoothly along 360° contour (total {}v/{}t)",
@@ -8115,12 +8229,13 @@ fn install_pack_on_ped(
     let vmsk_raw_opt = (!was_simplified)
         .then(|| loaded.vmsk_raw_bits.as_deref())
         .flatten();
-    let full_soft_masks = crate::soft_surface::classify_soft_regions(
+    let full_soft_masks = crate::soft_surface::classify_soft_regions_for_gender(
         &pos_bind,
         &wsorted,
         &asset.joint_names,
         vmsk_raw_opt,
         pelvis_pos_soft,
+        is_male_target,
     );
     let genital_rig_res = if genital_rig_enabled {
         // Exclude all VaM body bones AND all bones used by any kept non-body component
@@ -9227,7 +9342,9 @@ fn install_pack_on_ped(
     // `0x822F6C34` via `sub_144E2F670(0)`, while `borrow_lender = true` also borrows the lender's
     // uncovered `0xF6C3FF80` material cbuffer!
     let mut pack_mat_targets: Vec<(usize, usize, bool)> = Vec::new();
-    let mut borrowed_sg_for_comp: Vec<(usize, usize)> = Vec::new();
+    // `(comp_idx, borrowed_sg, meta_donor_comp_idx)`: records the exact component whose
+    // `RD_META_ARRAY[comp]` (`m01` shader/overlay metadata) matches `borrowed_sg`.
+    let mut borrowed_sg_for_comp: Vec<(usize, usize, usize)> = Vec::new();
 
     for b in &built_parts {
         let cand = &cands[b.ci];
@@ -9278,7 +9395,7 @@ fn install_pack_on_ped(
                         }
                     }
                 }
-                borrowed_sg_for_comp.push((cand.idx, l.sg));
+                borrowed_sg_for_comp.push((cand.idx, l.sg, l.comp_idx));
                 for rdp in render_data_ptrs(dh) {
                     let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
                     let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
@@ -9325,7 +9442,11 @@ fn install_pack_on_ped(
                 })
                 .unwrap_or(0);
             if target_sg != 0 {
-                borrowed_sg_for_comp.push((cand.idx, target_sg));
+                let meta_donor_comp = b
+                    .vanilla_sg_donor_ci
+                    .map(|dci| cands[dci].idx)
+                    .unwrap_or(cand.idx);
+                borrowed_sg_for_comp.push((cand.idx, target_sg, meta_donor_comp));
                 if let Some(ci) = cloned_idx {
                     cloned_drws[ci].set_shader_group(target_sg);
                 }
@@ -9517,8 +9638,22 @@ fn install_pack_on_ped(
                     let dst = meta_arr + ci * 16;
                     if let Some(cur) = try_read::<[u8; 16]>(dst) {
                         let next = if hosts_used.contains(&ci) {
-                            let is_borrowed = borrowed_sg_for_comp.iter().any(|&(bc, _)| bc == ci);
-                            sanitize_ped_meta_entry(cur, if is_borrowed { l_m01 } else { None })
+                            let donor_m01 = borrowed_sg_for_comp
+                                .iter()
+                                .find(|&&(bc, _, _)| bc == ci)
+                                .and_then(|&(_, _, donor_comp)| {
+                                    (donor_comp < cc)
+                                        .then(|| try_read::<[u8; 8]>(meta_arr + donor_comp * 16))
+                                        .flatten()
+                                })
+                                .or_else(|| {
+                                    borrowed_sg_for_comp
+                                        .iter()
+                                        .any(|&(bc, _, _)| bc == ci)
+                                        .then_some(l_m01)
+                                        .flatten()
+                                });
+                            sanitize_ped_meta_entry(cur, donor_m01)
                         } else if !keep.contains(&ci) {
                             let mut h = cur;
                             h[0x0A] |= 0x01;
@@ -9637,12 +9772,31 @@ fn install_pack_on_ped(
     let mut shader_guard = ShaderSlotGuard::default();
     shader_guard.capture_groups(&sgs_all, &all_hashes);
 
+    let hybrid_hair_cats: Vec<(usize, u32)> = if mode == PackMode::Hybrid {
+        inspect_rd_hair_categories(rd_ptr)
+    } else {
+        Vec::new()
+    };
     let comp_guard = hide_ped_components_keep(ped, &keep);
-    // In Hybrid mode, restore retail Head strand-hair grooms (eyebrows/eyelashes/hair) that
-    // `hide_ped_components_keep` unconditionally clears!
+    // In Hybrid mode, restore retail Head/Face strand-hair grooms (scalp hair, beard, mustache,
+    // eyebrows, eyelashes) that `hide_ped_components_keep` unconditionally clears, while keeping
+    // body-hair strand grooms (`CAT_CHESTHAIR`, `CAT_BODYHAIR`, `CAT_ARMHAIR`, `CAT_LEGHAIR`)
+    // suppressed so vanilla body/leg hair never floats outside the custom body mesh!
     if mode == PackMode::Hybrid {
+        let mut logged_body_hair = false;
         for (rdp, orig_mask) in hybrid_orig_hair_masks {
-            let _ = try_write(rdp + RD_HAIR_ACTIVE_MASK, orig_mask);
+            let (filtered_mask, hidden_body_hair) =
+                filter_hybrid_hair_mask(orig_mask, &hybrid_hair_cats);
+            let _ = try_write(rdp + RD_HAIR_ACTIVE_MASK, filtered_mask);
+            if filtered_mask != orig_mask {
+                saved_hair_masks.push((rdp, orig_mask));
+                if !logged_body_hair {
+                    logged_body_hair = true;
+                    viper::log!(
+                        "body_packs: Hybrid mode hid body-hair strand groom(s) comps={hidden_body_hair:?} mask={orig_mask:08x?}->{filtered_mask:08x?}"
+                    );
+                }
+            }
         }
     }
 
@@ -14419,5 +14573,40 @@ mod tests {
         // Foot/toe-only palettes classify directly as Body via BODY_BONE_IDS.
         let foot_pal = [nm::BONE_L_FOOT, nm::BONE_R_FOOT, nm::BONE_L_TOE0];
         assert_eq!(classify_component_slot(&foot_pal, 1200), ComponentRole::Body);
+    }
+
+    #[test]
+    fn hybrid_hair_mask_suppresses_body_hair_grooms_while_keeping_head_and_beard() {
+        const CAT_HAIR: u32 = 0x864B_03AE;
+        const CAT_BEARD: u32 = 0x44D2_709F;
+        const CAT_BROWS: u32 = 0x7C50_AD43;
+        const CAT_LASHES: u32 = 0x83A6_64E7;
+        const CAT_EYEBROWS: u32 = 0x0EAF_8BBE;
+        const CAT_EYELASHES: u32 = 0xDE72_533B;
+        // Jason: hair(0), beard(3), brows(5), lashes(9), chesthair(14), leghair(15), armhair(16)
+        let jason_slots = vec![
+            (0, CAT_HAIR),
+            (3, CAT_BEARD),
+            (5, CAT_BROWS),
+            (9, CAT_LASHES),
+            (14, CAT_CHESTHAIR),
+            (15, CAT_LEGHAIR),
+            (16, CAT_ARMHAIR),
+        ];
+        let orig = [(1 << 0) | (1 << 3) | (1 << 5) | (1 << 9) | (1 << 14) | (1 << 15) | (1 << 16), 0];
+        let (filtered, hidden) = filter_hybrid_hair_mask(orig, &jason_slots);
+        assert_eq!(hidden, vec![14, 15, 16]);
+        assert_eq!(filtered, [(1 << 0) | (1 << 3) | (1 << 5) | (1 << 9), 0]);
+
+        // Lucia: hair(0), eyebrows(5), eyelashes(9) -> 100% unchanged!
+        let lucia_slots = vec![
+            (0, CAT_HAIR),
+            (5, CAT_EYEBROWS),
+            (9, CAT_EYELASHES),
+        ];
+        let lucia_orig = [(1 << 0) | (1 << 5) | (1 << 9), 0];
+        let (lucia_filtered, lucia_hidden) = filter_hybrid_hair_mask(lucia_orig, &lucia_slots);
+        assert!(lucia_hidden.is_empty());
+        assert_eq!(lucia_filtered, lucia_orig);
     }
 }

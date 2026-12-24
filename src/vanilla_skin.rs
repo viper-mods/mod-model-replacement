@@ -1096,6 +1096,144 @@ pub fn plan_vanilla_skin_hosts(hosts: &[VanillaHostMeta], detail_tris: usize) ->
     }
 }
 
+/// Detects a dedicated male vanilla penis/genital host component (e.g. Jason's `comp[6]` at
+/// `x=-0.04..+0.04, z=-0.18..-0.06, u/v ∈ 0..1`) distinct from `upper_donor` and `lower_donor`.
+/// Excludes lateral accessories like watches/wrists (`|x| > 0.12`) and tiled garments (`v_hi > 1.15`).
+pub fn detect_male_genital_host(
+    hosts: &[VanillaHostMeta],
+    x_bounds: &[(f32, f32)],
+    upper_donor: Option<usize>,
+    lower_donor: Option<usize>,
+) -> Option<usize> {
+    let n = hosts.len().min(x_bounds.len());
+    (0..n)
+        .filter(|&ci| {
+            Some(ci) != upper_donor
+                && Some(ci) != lower_donor
+                && hosts[ci].has_grid
+                && hosts[ci].v_hi <= 1.15
+                && hosts[ci].z_lo >= -0.35
+                && hosts[ci].z_hi <= 0.04
+                && x_bounds[ci].0 >= -0.12
+                && x_bounds[ci].1 <= 0.12
+                && (x_bounds[ci].1 - x_bounds[ci].0) <= 0.18
+        })
+        .max_by(|&a, &b| {
+            let ca = (x_bounds[a].0 + x_bounds[a].1).abs();
+            let cb = (x_bounds[b].0 + x_bounds[b].1).abs();
+            hosts[a]
+                .tri_cap
+                .cmp(&hosts[b].tri_cap)
+                .then_with(|| cb.total_cmp(&ca))
+        })
+}
+
+/// Gender-aware wrapper around [`plan_vanilla_skin_hosts`]:
+/// - When `is_male_target == false` (female / Lucia): returns `(plan_vanilla_skin_hosts(...), None)`
+///   with zero behavioral change.
+/// - When `is_male_target == true` (male / Jason): detects any dedicated male vanilla penis host
+///   (e.g. `comp[6]`) and assigns it its own vanilla UV grid + shader group (`host_vanilla_donor[mg] = Some(mg)`)
+///   so male genitalia render with real vanilla penis skin and zero torso/leg tattoos.
+pub fn plan_vanilla_skin_hosts_with_male_genital(
+    hosts: &[VanillaHostMeta],
+    x_bounds: &[(f32, f32)],
+    detail_tris: usize,
+    is_male_target: bool,
+) -> (VanillaSkinPlan, Option<usize>) {
+    let mut plan = plan_vanilla_skin_hosts(hosts, detail_tris);
+    if !is_male_target {
+        return (plan, None);
+    }
+    let n = hosts.len();
+    let upper_donor = (0..n)
+        .filter(|&ci| hosts[ci].has_grid && hosts[ci].v_hi <= 1.15)
+        .max_by(|&a, &b| {
+            hosts[a]
+                .z_hi
+                .total_cmp(&hosts[b].z_hi)
+                .then_with(|| hosts[a].tri_cap.cmp(&hosts[b].tri_cap))
+        })
+        .or_else(|| (0..n).find(|&ci| hosts[ci].has_grid));
+    let lower_donor = (0..n)
+        .filter(|&ci| {
+            Some(ci) != upper_donor
+                && hosts[ci].has_grid
+                && hosts[ci].v_hi <= 1.15
+                && hosts[ci].z_lo <= -0.40
+        })
+        .min_by(|&a, &b| {
+            hosts[a]
+                .z_lo
+                .total_cmp(&hosts[b].z_lo)
+                .then_with(|| hosts[b].tri_cap.cmp(&hosts[a].tri_cap))
+        });
+    let mg_ci = detect_male_genital_host(hosts, x_bounds, upper_donor, lower_donor);
+    if let Some(mg) = mg_ci {
+        if plan.detail_ci != Some(mg) {
+            plan.host_vanilla_donor[mg] = Some(mg);
+        }
+    }
+    (plan, mg_ci)
+}
+
+/// Classifies male genitalia (`GENITALIA_GEOGRAFT` penis + scrotum) triangles so they can be
+/// routed exclusively to Jason's vanilla penis host (`comp[6]`).
+pub fn classify_male_genital_triangles(
+    pos_bind: &[[f32; 3]],
+    indices: &[u32],
+    vmsk_genitalia: Option<&[bool]>,
+    pelvis_pos: [f32; 3],
+) -> Vec<bool> {
+    let tri_count = indices.len() / 3;
+    let mut out = vec![false; tri_count];
+    if let Some(gflags) = vmsk_genitalia.filter(|g| !g.is_empty()) {
+        for (ti, tri) in indices.chunks_exact(3).enumerate() {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let g_cnt = gflags.get(i0).copied().unwrap_or(false) as u8
+                + gflags.get(i1).copied().unwrap_or(false) as u8
+                + gflags.get(i2).copied().unwrap_or(false) as u8;
+            if g_cnt >= 2 {
+                let cx = (pos_bind[i0][0] + pos_bind[i1][0] + pos_bind[i2][0]) * (1.0 / 3.0);
+                if (cx - pelvis_pos[0]).abs() <= 0.14 {
+                    out[ti] = true;
+                }
+            }
+        }
+        return out;
+    }
+    for (ti, tri) in indices.chunks_exact(3).enumerate() {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let cx = (pos_bind[i0][0] + pos_bind[i1][0] + pos_bind[i2][0]) * (1.0 / 3.0);
+        let cy = (pos_bind[i0][1] + pos_bind[i1][1] + pos_bind[i2][1]) * (1.0 / 3.0);
+        let cz = (pos_bind[i0][2] + pos_bind[i1][2] + pos_bind[i2][2]) * (1.0 / 3.0);
+        if (cx - pelvis_pos[0]).abs() <= 0.065
+            && cy < pelvis_pos[1] - 0.04
+            && cz >= pelvis_pos[2] - 0.22
+            && cz <= pelvis_pos[2] + 0.02
+        {
+            out[ti] = true;
+        }
+    }
+    out
+}
+
+/// Routes every triangle marked in `male_genital_tris` onto `male_genital_ci`, returning the
+/// number of triangles reassigned.
+pub fn apply_male_genital_host_override(
+    tri_host: &mut [usize],
+    male_genital_tris: &[bool],
+    male_genital_ci: usize,
+) -> usize {
+    let mut routed = 0usize;
+    for (h, &is_mg) in tri_host.iter_mut().zip(male_genital_tris.iter()) {
+        if is_mg {
+            *h = male_genital_ci;
+            routed += 1;
+        }
+    }
+    routed
+}
+
 /// Clean waist-seam host assignment when `ClonedHostDrawable` lifts stock buffer caps:
 /// - All detail (genitalia internals) triangles go strictly to `detail_ci` (`comp[5]`), with ZERO
 ///   overflow triangles from hips/pubis/lower-back!
@@ -1982,17 +2120,19 @@ pub fn detect_upper_torso_landmarks(
             find_chest_apex(&vam_front_pts, x_lo, x_hi),
             find_chest_apex(&van_pts, x_lo, x_hi),
         ) {
-            // Clamp X conservatively (±10mm) while allowing full vertical Z alignment (±35mm)
-            // so curved ribcage differences can never push painted nipples sideways off the 3D tip!
+            // Clamp X conservatively (±10mm) while allowing full vertical Z alignment (±65mm)
+            // so both male pectorals (e.g. Jason) and smaller-breasted female bodies reach their
+            // true 3D nipple peak without hitting an artificial 35mm ceiling, while preserving
+            // identical behavior for Lucia presets within ±35mm!
             let delta = [
                 (gp[0] - vp[0]).clamp(-0.010, 0.010),
                 (gp[1] - vp[1]).clamp(-0.045, 0.045),
-                (gp[2] - vp[2]).clamp(-0.035, 0.035),
+                (gp[2] - vp[2]).clamp(-0.065, 0.065),
             ];
             let dlen = viper::glb::sqrt_f32(
                 delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2],
             );
-            if dlen > 0.001 && dlen < 0.08 {
+            if dlen > 0.001 && dlen < 0.095 {
                 // Tight 3.8 cm sigma covers the entire nipple/areola cleanly while falling off
                 // to <10% at the inframammary crease (~6 cm below), preventing under-breast stretch!
                 warp.anchors.push((vp, delta, 0.038));
@@ -2010,12 +2150,12 @@ pub fn detect_upper_torso_landmarks(
         let delta = [
             (gp[0] - vp[0]).clamp(-0.03, 0.03),
             (gp[1] - vp[1]).clamp(-0.05, 0.05),
-            (gp[2] - vp[2]).clamp(-0.05, 0.05),
+            (gp[2] - vp[2]).clamp(-0.065, 0.065),
         ];
         let dlen = viper::glb::sqrt_f32(
             delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2],
         );
-        if dlen > 0.001 && dlen < 0.075 {
+        if dlen > 0.001 && dlen < 0.095 {
             warp.anchors.push((vp, delta, 0.055));
             parts.push(alloc::format!(
                 "navel=({:+.1},{:+.1},{:+.1})mm(ind={:.1}/{:.1}mm)",
@@ -3717,5 +3857,95 @@ mod tests {
         );
         assert_eq!(src_fem, "vam_q3_uv");
         assert_eq!(flags_fem, vec![true, false, false, false, false]);
+    }
+
+    #[test]
+    fn jason_male_genital_host_detected_and_routed_without_affecting_female() {
+        // Exact 5-host layout from Jason live log (bobinson):
+        // 0: c[10] upper body, 1: c[4] upper garment (v_hi=1.98), 2: c[2] legs/feet,
+        // 3: c[8] wrist/watch (x=0.61..0.65), 4: c[6] vanilla penis (x=-0.04..0.04, z=-0.18..-0.06)
+        let hosts = vec![
+            VanillaHostMeta { z_lo: -0.07, z_hi: 0.56, v_hi: 0.99, tri_cap: 13400, has_grid: true },
+            VanillaHostMeta { z_lo: -0.05, z_hi: 0.34, v_hi: 1.98, tri_cap: 6097, has_grid: true },
+            VanillaHostMeta { z_lo: -1.00, z_hi: 0.07, v_hi: 1.00, tri_cap: 4338, has_grid: true },
+            VanillaHostMeta { z_lo: -0.11, z_hi: -0.04, v_hi: 1.00, tri_cap: 5582, has_grid: true },
+            VanillaHostMeta { z_lo: -0.18, z_hi: -0.06, v_hi: 0.98, tri_cap: 352, has_grid: true },
+        ];
+        let x_bounds = vec![
+            (-0.64, 0.64),
+            (-0.64, 0.64),
+            (-0.21, 0.21),
+            (0.61, 0.65),
+            (-0.04, 0.04),
+        ];
+
+        // Male target: detects c[6] (index 4) as dedicated male genital host with its own donor!
+        let (plan_m, mg_ci) =
+            plan_vanilla_skin_hosts_with_male_genital(&hosts, &x_bounds, 0, true);
+        assert_eq!(mg_ci, Some(4), "c[6] must be detected as male genital host (not c[8] wrist!)");
+        assert_eq!(plan_m.host_vanilla_donor[0], Some(0)); // c[10] -> c[10]
+        assert_eq!(plan_m.host_vanilla_donor[2], Some(2)); // c[2] -> c[2]
+        assert_eq!(plan_m.host_vanilla_donor[4], Some(4)); // c[6] -> c[6] (own penis grid + SG!)
+
+        // Female target: zero change, mg_ci == None!
+        let (plan_f, mg_ci_f) =
+            plan_vanilla_skin_hosts_with_male_genital(&hosts, &x_bounds, 0, false);
+        assert_eq!(mg_ci_f, None);
+        assert_eq!(plan_f, plan_vanilla_skin_hosts(&hosts, 0));
+
+        // Triangle routing: geograft penis tri goes to c[6] (4), leg tri stays on c[2] (2), chest on c[10] (0).
+        let pos = vec![
+            [0.0, -0.10, -0.12], [0.02, -0.10, -0.12], [0.01, -0.11, -0.15], // tri 0: penis
+            [0.10, -0.05, -0.40], [0.12, -0.05, -0.40], [0.11, -0.05, -0.45], // tri 1: thigh
+            [0.08, -0.12, 0.35], [0.10, -0.12, 0.35], [0.09, -0.12, 0.38],   // tri 2: chest
+        ];
+        let indices = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let gflags = vec![true, true, true, false, false, false, false, false, false];
+        let mg_tris = classify_male_genital_triangles(&pos, &indices, Some(&gflags), [0.0; 3]);
+        assert_eq!(mg_tris, vec![true, false, false]);
+        let mut tri_host = vec![2usize, 2, 0];
+        let routed = apply_male_genital_host_override(&mut tri_host, &mg_tris, 4);
+        assert_eq!(routed, 1);
+        assert_eq!(tri_host, vec![4, 2, 0]);
+    }
+
+    #[test]
+    fn landmark_warp_allows_50mm_male_nipple_vertical_alignment() {
+        // Synthetic chest where VaM nipple peak sits 48mm above vanilla nipple peak (like Jason
+        // hitting the old -35mm clamp ceiling): must align past 35mm without saturating!
+        let mut van_samples = Vec::new();
+        let mut vam_pos = Vec::new();
+        let mut vam_nrm = Vec::new();
+        for ix in -10..=10 {
+            for iz in 0..=20 {
+                let x = ix as f32 * 0.018;
+                let z = 0.08 + iz as f32 * 0.018;
+                let chest = |px: f32, pz: f32, cx: f32, cz: f32| -> f32 {
+                    let d2 = (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
+                    -0.03 * fast_exp_neg(d2 / (2.0 * 0.03 * 0.03))
+                };
+                let vy = -0.11 + chest(x, z, 0.095, 0.24) + chest(x, z, -0.095, 0.24);
+                let my = -0.11 + chest(x, z, 0.095, 0.288) + chest(x, z, -0.095, 0.288);
+                van_samples.push(VanillaUvSample {
+                    pos: [x, vy, z],
+                    nrm: [0.0, -1.0, 0.0],
+                    uv: [0.5 + x, 1.0 - z],
+                    uv1: [0.5 + x, 1.0 - z],
+                    uv2: [0.5 + x, 1.0 - z],
+                });
+                vam_pos.push([x, my, z]);
+                vam_nrm.push([0.0, -1.0, 0.0]);
+            }
+        }
+        let grid = VanillaSurfaceGrid::build(van_samples);
+        let (warp, summary) = detect_upper_torso_landmarks(&vam_pos, &vam_nrm, &grid, 0.54);
+        assert!(warp.anchors.len() >= 2, "expected nipL + nipR, got {summary}");
+        // Left nipple warp delta Z must exceed the old -35mm ceiling (targeting ~-48mm)!
+        let nip_l = warp.anchors[0];
+        assert!(
+            nip_l.1[2] < -0.040,
+            "nipple Z delta must align past old -35mm clamp, got {:.1}mm ({summary})",
+            nip_l.1[2] * 1000.0
+        );
     }
 }

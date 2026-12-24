@@ -1326,6 +1326,38 @@ pub fn classify_soft_regions(
     out
 }
 
+/// Strips female-only soft-surface regions (`REGION_BREAST_L | REGION_BREAST_R` and female
+/// genitalia flags) from `masks` so male targets (e.g. Jason) never get female breast jiggle
+/// on pectoral muscles while preserving glute/anus soft-surface weights.
+pub fn strip_male_female_only_regions(masks: &mut [u8]) {
+    const FEMALE_ONLY_MASK: u8 = REGION_BREAST_L
+        | REGION_BREAST_R
+        | REGION_VAGINA_CANAL
+        | REGION_LABIA_MINORA
+        | REGION_LABIA_MAJORA;
+    for m in masks.iter_mut() {
+        *m &= !FEMALE_ONLY_MASK;
+    }
+}
+
+/// Gender-aware wrapper around [`classify_soft_regions`]: when `is_male_target == true`, zeros
+/// out female breast & female genital soft-surface flags (`breast=0`) while keeping female
+/// targets (`is_male_target == false`) 100% untouched.
+pub fn classify_soft_regions_for_gender(
+    pos_bind: &[[f32; 3]],
+    wsorted: &[([f32; 4], [u16; 4])],
+    joint_names: &[String],
+    vmsk_raw: Option<&[u16]>,
+    pelvis_pos: [f32; 3],
+    is_male_target: bool,
+) -> Vec<u8> {
+    let mut out = classify_soft_regions(pos_bind, wsorted, joint_names, vmsk_raw, pelvis_pos);
+    if is_male_target {
+        strip_male_female_only_regions(&mut out);
+    }
+    out
+}
+
 /// Extracts `vb_lo` (header words 24..27) and `vb_scale` (header words 28..31) from a built RAGE9
 /// 128-byte SoA vertex buffer header.
 pub fn extract_vb_quantization(vb_bytes: &[u8]) -> ([f32; 3], [f32; 3]) {
@@ -1794,6 +1826,46 @@ mod tests {
         assert!(
             thigh_w1 > 0.05,
             "outer MajoraL boundary must preserve original thigh weight for C0 continuity (got {thigh_w1})"
+        );
+    }
+
+    #[test]
+    fn male_target_zeros_breast_and_female_genital_soft_regions_preserving_glutes() {
+        let pelvis = [0.0, 0.0, 0.0];
+        let joints = vec![
+            String::from("SKEL_Spine3"),
+            String::from("lPectoral"),
+            String::from("rPectoral"),
+            String::from("lButtock"),
+        ];
+        let pos_bind = vec![
+            [0.09, -0.11, 0.35],  // 0: Left pectoral (bone + AABB)
+            [-0.09, -0.11, 0.35], // 1: Right pectoral (bone + AABB)
+            [0.10, 0.12, -0.05],  // 2: Left glute
+            [0.0, -0.02, -0.10],  // 3: Crotch midline
+        ];
+        let wsorted = vec![
+            ([0.8, 0.2, 0.0, 0.0], [1, 0, 0, 0]),
+            ([0.8, 0.2, 0.0, 0.0], [2, 0, 0, 0]),
+            ([0.9, 0.1, 0.0, 0.0], [3, 0, 0, 0]),
+            ([1.0, 0.0, 0.0, 0.0], [0, 0, 0, 0]),
+        ];
+
+        // Female target keeps breast + glute + crotch regions untouched.
+        let fem = classify_soft_regions_for_gender(&pos_bind, &wsorted, &joints, None, pelvis, false);
+        assert_ne!(fem[0] & REGION_BREAST_L, 0);
+        assert_ne!(fem[1] & REGION_BREAST_R, 0);
+        assert_ne!(fem[2] & REGION_GLUTE_L, 0);
+        assert_ne!(fem[3] & REGION_LABIA_MAJORA, 0);
+
+        // Male target (Jason) MUST have zero breast and zero female genital flags while keeping glutes.
+        let male = classify_soft_regions_for_gender(&pos_bind, &wsorted, &joints, None, pelvis, true);
+        assert_eq!(male[0] & (REGION_BREAST_L | REGION_BREAST_R), 0);
+        assert_eq!(male[1] & (REGION_BREAST_L | REGION_BREAST_R), 0);
+        assert_ne!(male[2] & REGION_GLUTE_L, 0);
+        assert_eq!(
+            male[3] & (REGION_VAGINA_CANAL | REGION_LABIA_MINORA | REGION_LABIA_MAJORA),
+            0
         );
     }
 }
