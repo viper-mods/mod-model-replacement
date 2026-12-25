@@ -6455,10 +6455,10 @@ impl EnhancedAvatarSwap {
         }
 
         // Maintain bindings if RAGE9's HD texture streamer overwrote any live host shader slot!
-        // Twice a second, not every frame: every check of a pointer is a system call, and under
-        // VODKA/LARP each costs tens of microseconds (beta.36: 4-14 ms per frame, CrAcKy).
+        // Every 1.5 s (not every frame or 500 ms), using a single batched VEH guard per shader
+        // group instead of per-slot `AddVectoredExceptionHandler` (~360x fewer syscalls on VODKA!).
         let now_ms = g.now_ms();
-        if now_ms.saturating_sub(self.last_walk_ms) < 500 {
+        if now_ms.saturating_sub(self.last_walk_ms) < 1500 {
             self.log_upkeep(now_ms, t_a.saturating_sub(t_start), None);
             return;
         }
@@ -6539,19 +6539,23 @@ impl EnhancedAvatarSwap {
                     continue;
                 }
             }
+            let mut batch_queries: Vec<(usize, u16)> = Vec::new();
             for (sh, data) in read_live_shader_data_entries(sg) {
                 for slot in self.slot_cache.slots(sh).into_iter().flatten() {
-                    {
-                        let cur_view = crate::sga_flush::safe_instance_get_texture_view(data, slot)
-                            .unwrap_or(0);
-                        if plausible(cur_view) && !OUR_VIEWS.contains(cur_view) {
-                            drifted = true;
-                            break;
-                        }
-                    }
+                    batch_queries.push((data, slot));
                 }
-                if drifted {
-                    break;
+            }
+            if !batch_queries.is_empty() {
+                let mut batch_views = vec![0usize; batch_queries.len()];
+                let done = crate::sga_flush::safe_instance_get_texture_views_batch(
+                    &batch_queries,
+                    &mut batch_views,
+                );
+                for &cur_view in &batch_views[..done] {
+                    if plausible(cur_view) && !OUR_VIEWS.contains(cur_view) {
+                        drifted = true;
+                        break;
+                    }
                 }
             }
             if drifted {
@@ -6723,9 +6727,67 @@ impl EnhancedAvatarSwap {
             self.saved_hair_masks.clear();
         }
 
-        // 2. Restore patched geometry shader indices, frustum bounds, bone palettes + cached
-        //    `pmaps`, VBs + MDs, LODs + HD shader groups, and `comp_guard` ONLY when all host
-        //    drawables are verified live!
+        // 1c. Restore `CPedRenderData`-owned cached palette maps (`pmaps` in `*(rd + 0x90)`)
+        //     whenever `CPedRenderData` itself is still live (even if a cutscene/holster replaced
+        //     one host drawable in-place so `all_live == false`!). Leaving `pmaps` overwritten with
+        //     the old merged palette caused subsequent rebuilds to miss `find_exact_palette_maps`
+        //     (`pmaps=0/0`) and fall back to `stock` with `cost<=108.8` (CrAcKy v0.5.0 cutscene log)!
+        //     `sp.pal_ptr` (`grmModel::m_BoneIds` inside the drawable) stays strictly gated on
+        //     `all_live` so freed drawables are never touched!
+        {
+            let mut revert_flush: Vec<(usize, &'static str)> = Vec::new();
+            let mut reverted = (0usize, 0usize);
+            for sp in self.saved_palettes.drain(..) {
+                unsafe {
+                    if safety.rd_live {
+                        for (pm, orig) in sp.pmaps {
+                            if pal_mem_writable_unaligned(pm, orig.len() * 2) {
+                                for (k, &bi) in orig.iter().enumerate() {
+                                    wr::<u16>(pm + k * 2, bi);
+                                }
+                            }
+                        }
+                    } else if ped_alive {
+                        let (p, r) = revert_rebuilt_rd_palette(
+                            self.dh,
+                            sp.comp_idx,
+                            &sp.orig_u16,
+                            &sp.merged_u16,
+                            &self.skel_parents,
+                            &self.glb_fallback_parents,
+                            self.pelvis_bi,
+                            &mut revert_flush,
+                        );
+                        reverted.0 += p;
+                        reverted.1 += r;
+                    }
+                    if all_live
+                        && sp.pal_ptr != 0
+                        && !sp.orig_ids.is_empty()
+                        && pal_mem_writable(sp.pal_ptr, sp.orig_ids.len() * 4)
+                    {
+                        for (k, &id) in sp.orig_ids.iter().enumerate() {
+                            wr::<u32>(sp.pal_ptr + k * 4, id);
+                        }
+                    }
+                }
+            }
+            if reverted != (0, 0) {
+                viper::log!(
+                    "model-replacement: outfit was rebuilt under the swap: pointed {} palette map(s) and {} skin remap slot(s) of the new render data back at the original bones",
+                    reverted.0,
+                    reverted.1,
+                );
+                // CRITICAL: NEVER invoke Layer 3 `gbuf_create_resource` (`remade=true`) on a
+                // game-owned `RD_SKIN_REMAP_BUF`! Use in-place/staging `flush_buffer_quiet` only.
+                for &(buf, _) in &revert_flush {
+                    let _ = sga_flush::flush_buffer_quiet(buf, "avatar_restore_remap_revert");
+                }
+            }
+        }
+
+        // 2. Restore patched geometry shader indices, frustum bounds, VBs + MDs, LODs + HD shader
+        //    groups, and `comp_guard` ONLY when all host drawables are verified live!
         if all_live {
             for (drw, orig) in self.saved_drw_bounds.drain(..) {
                 if pal_mem_writable(drw + DRAWABLE_CULL_SPHERE, 48) {
@@ -6751,51 +6813,6 @@ impl EnhancedAvatarSwap {
                     unsafe {
                         wr::<u16>(addr, orig_sh);
                     }
-                }
-            }
-            let mut revert_flush: Vec<(usize, &'static str)> = Vec::new();
-            let mut reverted = (0usize, 0usize);
-            for sp in self.saved_palettes.drain(..) {
-                unsafe {
-                    if safety.rd_live {
-                        for (pm, orig) in sp.pmaps {
-                            if crate::live_ptrs::is_readable(pm, orig.len() * 2) {
-                                for (k, &bi) in orig.iter().enumerate() {
-                                    wr::<u16>(pm + k * 2, bi);
-                                }
-                            }
-                        }
-                    } else if ped_alive {
-                        let (p, r) = revert_rebuilt_rd_palette(
-                            self.dh,
-                            sp.comp_idx,
-                            &sp.orig_u16,
-                            &sp.merged_u16,
-                            &self.skel_parents,
-                            &self.glb_fallback_parents,
-                            self.pelvis_bi,
-                            &mut revert_flush,
-                        );
-                        reverted.0 += p;
-                        reverted.1 += r;
-                    }
-                    if sp.pal_ptr != 0 && !sp.orig_ids.is_empty() && pal_mem_writable(sp.pal_ptr, sp.orig_ids.len() * 4) {
-                        for (k, &id) in sp.orig_ids.iter().enumerate() {
-                            wr::<u32>(sp.pal_ptr + k * 4, id);
-                        }
-                    }
-                }
-            }
-            if reverted != (0, 0) {
-                viper::log!(
-                    "model-replacement: outfit was rebuilt under the swap: pointed {} palette map(s) and {} skin remap slot(s) of the new render data back at the original bones",
-                    reverted.0,
-                    reverted.1,
-                );
-                // CRITICAL: NEVER invoke Layer 3 `gbuf_create_resource` (`remade=true`) on a
-                // game-owned `RD_SKIN_REMAP_BUF`! Use in-place/staging `flush_buffer_quiet` only.
-                for &(buf, _) in &revert_flush {
-                    let _ = sga_flush::flush_buffer_quiet(buf, "avatar_restore_remap_revert");
                 }
             }
             for (drw, orig_bm) in self.saved_bucket_masks.drain(..) {
