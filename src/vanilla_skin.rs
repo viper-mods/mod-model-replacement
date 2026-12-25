@@ -2303,8 +2303,12 @@ pub fn detect_upper_torso_landmarks_with_uvs(
 ) -> (SurfaceLandmarkWarp, String) {
     let z_chest_lo = z_hi - 0.34;
     let z_chest_hi = z_hi - 0.12;
-    let z_navel_lo = z_hi - 0.48;
-    let z_navel_hi = z_hi - 0.28;
+    // Keep vanilla navel detection strictly on the abdomen (`z_hi - 0.46 .. z_hi - 0.36`, i.e.
+    // `0.00..+0.10` on Lucia) so it NEVER locks onto the solar-plexus / under-sternum indentation
+    // at `z ≈ +0.13..+0.17` (which previously made Lucia's painted belly button land ~35–40 mm
+    // too low on VaM bodies!).
+    let z_navel_lo = z_hi - 0.46;
+    let z_navel_hi = z_hi - 0.36;
 
     // Curvature-compensated breast/nipple apex detector: instead of raw global `min(y)` (which
     // on a smooth vanilla breast without a 3D nipple nub gets pulled ~20 mm inward toward the
@@ -2477,33 +2481,29 @@ pub fn detect_upper_torso_landmarks_with_uvs(
     } else {
         (find_navel(&vam_front_pts), "geom")
     };
-    if let (Some((vp, vi)), Some((mut gp, gi))) = (vam_nav_opt, find_navel(&van_pts)) {
-        // Calibrate Lucia's geometric navel dimple slightly downward (-8 mm Z) when pairing
-        // against exact G2F UV centroids so Lucia's painted belly button shifts +8 mm UPWARD
-        // into the exact center of the sculpted G2F navel pit (fixing systematic low placement!).
-        if nav_src == "g2f_uv" {
-            gp[2] -= 0.008;
-        }
+    if let (Some((vp, vi)), Some((gp, gi))) = (vam_nav_opt, find_navel(&van_pts)) {
         let delta = [
             (gp[0] - vp[0]).clamp(-0.030, 0.030),
             (gp[1] - vp[1]).clamp(-0.055, 0.055),
-            (gp[2] - vp[2]).clamp(-0.075, 0.075),
+            (gp[2] - vp[2]).clamp(-0.085, 0.085),
         ];
         let dlen = viper::glb::sqrt_f32(
             delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2],
         );
-        if dlen > 0.001 && dlen < 0.120 {
-            // Lipschitz-safe adaptive sigma (`σ >= 1.25 * ||Δ||`, `[5.0..8.5] cm`): strictly
+        if dlen > 0.001 && dlen < 0.130 {
+            // Lipschitz-safe adaptive sigma (`σ >= 1.25 * ||Δ||`, `[5.0..9.0] cm`): strictly
             // injective across the abdomen (ZERO UV folding/smearing!) while decaying cleanly
             // before reaching the breasts above or the genital zone below.
-            let sigma = (dlen * 1.25).clamp(0.050, 0.085);
+            let sigma = (dlen * 1.25).clamp(0.050, 0.090);
             warp.anchors.push((vp, delta, sigma));
             parts.push(alloc::format!(
-                "navel[{nav_src}]=({:+.1},{:+.1},{:+.1})mm(s={:.0}mm,ind={:.1}/{:.1}mm)",
+                "navel[{nav_src}]=({:+.1},{:+.1},{:+.1})mm(s={:.0}mm,vz={:.3}->gz={:.3},ind={:.1}/{:.1}mm)",
                 delta[0] * 1000.0,
                 delta[1] * 1000.0,
                 delta[2] * 1000.0,
                 sigma * 1000.0,
+                vp[2],
+                gp[2],
                 vi * 1000.0,
                 gi * 1000.0
             ));
@@ -4734,10 +4734,14 @@ mod tests {
                 let dl2 = (x - 0.095).powi(2) + (z - 0.285).powi(2);
                 let dr2 = (x + 0.095).powi(2) + (z - 0.285).powi(2);
                 let dn2 = x * x + (z - 0.080).powi(2);
+                // Decoy solar-plexus / under-sternum indentation at z=0.145 (deeper than the real
+                // navel!): must be ignored by `z_navel_hi = z_hi - 0.36` (= 0.10)!
+                let dsolar2 = x * x + (z - 0.145).powi(2);
                 let y = -0.11
                     - 0.045 * (-dl2 / (2.0 * 0.036 * 0.036)).exp()
                     - 0.045 * (-dr2 / (2.0 * 0.036 * 0.036)).exp()
-                    + 0.010 * (-dn2 / (2.0 * 0.012 * 0.012)).exp();
+                    + 0.010 * (-dn2 / (2.0 * 0.012 * 0.012)).exp()
+                    + 0.018 * (-dsolar2 / (2.0 * 0.015 * 0.015)).exp();
                 van_samples.push(VanillaUvSample {
                     pos: [x, y, z],
                     nrm: [0.0, -1.0, 0.0],
@@ -4792,11 +4796,11 @@ mod tests {
             .find(|&&(a, _, _)| a[0].abs() < 0.02)
             .copied()
             .expect("navel anchor present");
-        // Calibrated Δz ≈ (0.080 - 0.008) - 0.132 = -60 mm (exceeds old -35 mm clamp!), with
-        // Lipschitz-safe sigma >= 70 mm.
+        // Δz = 0.080 - 0.132 = -52 mm (exceeds old -35 mm clamp AND ignores the decoy solar plexus
+        // at z=0.145!), with Lipschitz-safe sigma >= 65 mm.
         assert!(
-            nav_anchor.1[2] < -0.050 && nav_anchor.2 >= 0.068,
-            "high-waist navel must warp full ~-60mm with adaptive sigma >= 68mm, got {nav_anchor:?} ({summary})"
+            nav_anchor.1[2] < -0.045 && nav_anchor.2 >= 0.064,
+            "high-waist navel must warp full ~-52mm with adaptive sigma >= 64mm, got {nav_anchor:?} ({summary})"
         );
 
         // Strict vertical monotonicity along abdomen midline (z = 0.02..0.24): ZERO folding/smear!
