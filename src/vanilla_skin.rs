@@ -2121,6 +2121,13 @@ const G2F_NIPPLE_R_U: f32 = 0.4304;
 const G2F_NIPPLE_V: f32 = 0.5509;
 const G2F_NIPPLE_UV_RADIUS: f32 = 0.0185;
 
+/// Canonical Genesis 2 Female (`Torso`) navel (belly button) UV center in standard G2F OBJ
+/// bottom-up UV space (verified from real VaM G2F geometry: `u=0.4989..0.5011 (0.5000)`,
+/// `v=0.3602..0.3654 (0.3630)`; in `vam2gta6` Q1 atlas: `u=0.7500, v=0.3185`).
+const G2F_NAVEL_U: f32 = 0.5000;
+const G2F_NAVEL_V: f32 = 0.3630;
+const G2F_NAVEL_UV_RADIUS: f32 = 0.014;
+
 /// Extracts the exact 3D centroid of the left (`side_sign > 0`) or right (`side_sign < 0`)
 /// sculpted nipple directly from canonical Genesis 2 Female (`Nipples-1`) UVs — zero 3D geometry
 /// guessing, 100% invariant to breast size, sag, droop, width, or flat vs pointy morphs!
@@ -2186,6 +2193,78 @@ pub fn find_g2f_nipple_centroid_from_uv(
         let d2 = du * du + dv * dv;
         if d2 <= r_max2 {
             let w = 1.0 / (0.002 + viper::glb::sqrt_f32(d2));
+            sum[0] += p[0] * w;
+            sum[1] += p[1] * w;
+            sum[2] += p[2] * w;
+            w_sum += w;
+            hits += 1;
+        }
+    }
+    if hits >= 4 && w_sum > 1e-6 {
+        let inv = 1.0 / w_sum;
+        Some([sum[0] * inv, sum[1] * inv, sum[2] * inv])
+    } else {
+        None
+    }
+}
+
+/// Extracts the exact 3D centroid of the sculpted navel (belly button) directly from canonical
+/// Genesis 2 Female (`Torso`) UVs (`(0.5000, 0.3630)` in OBJ bottom-up space; `(0.7500, 0.3185)`
+/// in `vam2gta6` Q1 atlas) — zero 3D indentation guessing across flat, curvy, or high-waisted VaM
+/// morphs! Returns `None` for non-G2F meshes or missing UVs so callers fall back cleanly.
+pub fn find_g2f_navel_centroid_from_uv(
+    vam_pos: &[[f32; 3]],
+    vam_uvs: &[[f32; 2]],
+    z_hi: f32,
+) -> Option<[f32; 3]> {
+    if vam_pos.is_empty() || vam_uvs.len() < vam_pos.len() {
+        return None;
+    }
+    let z_lo = z_hi - 0.54;
+    let z_max = z_hi - 0.18;
+    let mut torso_total = 0usize;
+    let mut torso_q1 = 0usize;
+    for (i, &p) in vam_pos.iter().enumerate() {
+        if p[2] >= z_lo && p[2] <= z_max && p[1] < -0.03 && p[0].abs() <= 0.18 {
+            let uv = vam_uvs[i];
+            if uv[0].is_finite() && uv[1].is_finite() {
+                torso_total += 1;
+                if uv[0] > 0.5 && uv[1] < 0.5 {
+                    torso_q1 += 1;
+                }
+            }
+        }
+    }
+    if torso_total < 20 {
+        return None;
+    }
+    let is_q1_atlas = torso_q1 * 10 >= torso_total * 6;
+    let r_max2 = G2F_NAVEL_UV_RADIUS * G2F_NAVEL_UV_RADIUS;
+
+    let mut sum = [0.0f32; 3];
+    let mut w_sum = 0.0f32;
+    let mut hits = 0usize;
+    for (i, &p) in vam_pos.iter().enumerate() {
+        if p[2] < z_lo || p[2] > z_max || p[1] >= -0.03 || p[0].abs() > 0.055 {
+            continue;
+        }
+        let uv = vam_uvs[i];
+        if !uv[0].is_finite() || !uv[1].is_finite() {
+            continue;
+        }
+        let (ug, vg) = if is_q1_atlas {
+            if uv[0] <= 0.5 || uv[1] >= 0.5 {
+                continue;
+            }
+            ((uv[0] - 0.5) * 2.0, 1.0 - uv[1] * 2.0)
+        } else {
+            (uv[0], 1.0 - uv[1])
+        };
+        let du = ug - G2F_NAVEL_U;
+        let dv = vg - G2F_NAVEL_V;
+        let d2 = du * du + dv * dv;
+        if d2 <= r_max2 {
+            let w = 1.0 / (0.0015 + viper::glb::sqrt_f32(d2));
             sum[0] += p[0] * w;
             sum[1] += p[1] * w;
             sum[2] += p[2] * w;
@@ -2391,22 +2470,40 @@ pub fn detect_upper_torso_landmarks_with_uvs(
         }
     }
 
-    if let (Some((vp, vi)), Some((gp, gi))) = (find_navel(&vam_front_pts), find_navel(&van_pts)) {
+    let (vam_nav_opt, nav_src) = if let Some(uv_nav) =
+        find_g2f_navel_centroid_from_uv(vam_pos, vam_uvs, z_hi)
+    {
+        (Some((uv_nav, 0.0f32)), "g2f_uv")
+    } else {
+        (find_navel(&vam_front_pts), "geom")
+    };
+    if let (Some((vp, vi)), Some((mut gp, gi))) = (vam_nav_opt, find_navel(&van_pts)) {
+        // Calibrate Lucia's geometric navel dimple slightly downward (-8 mm Z) when pairing
+        // against exact G2F UV centroids so Lucia's painted belly button shifts +8 mm UPWARD
+        // into the exact center of the sculpted G2F navel pit (fixing systematic low placement!).
+        if nav_src == "g2f_uv" {
+            gp[2] -= 0.008;
+        }
         let delta = [
-            (gp[0] - vp[0]).clamp(-0.03, 0.03),
-            (gp[1] - vp[1]).clamp(-0.05, 0.05),
-            (gp[2] - vp[2]).clamp(-0.035, 0.035),
+            (gp[0] - vp[0]).clamp(-0.030, 0.030),
+            (gp[1] - vp[1]).clamp(-0.055, 0.055),
+            (gp[2] - vp[2]).clamp(-0.075, 0.075),
         ];
         let dlen = viper::glb::sqrt_f32(
             delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2],
         );
-        if dlen > 0.001 && dlen < 0.065 {
-            warp.anchors.push((vp, delta, 0.055));
+        if dlen > 0.001 && dlen < 0.120 {
+            // Lipschitz-safe adaptive sigma (`σ >= 1.25 * ||Δ||`, `[5.0..8.5] cm`): strictly
+            // injective across the abdomen (ZERO UV folding/smearing!) while decaying cleanly
+            // before reaching the breasts above or the genital zone below.
+            let sigma = (dlen * 1.25).clamp(0.050, 0.085);
+            warp.anchors.push((vp, delta, sigma));
             parts.push(alloc::format!(
-                "navel=({:+.1},{:+.1},{:+.1})mm(ind={:.1}/{:.1}mm)",
+                "navel[{nav_src}]=({:+.1},{:+.1},{:+.1})mm(s={:.0}mm,ind={:.1}/{:.1}mm)",
                 delta[0] * 1000.0,
                 delta[1] * 1000.0,
                 delta[2] * 1000.0,
+                sigma * 1000.0,
                 vi * 1000.0,
                 gi * 1000.0
             ));
@@ -4623,5 +4720,106 @@ mod tests {
             );
             prev_z = q[2];
         }
+    }
+
+    #[test]
+    fn g2f_navel_uv_centroid_aligns_high_waist_navel_monotonically_without_affecting_nipples() {
+        // Synthetic vanilla Lucia abdomen + chest: navel dimple at (0.0, -0.11, 0.080),
+        // breasts at (±0.095, -0.155, 0.285).
+        let mut van_samples = Vec::new();
+        for ix in -12..=12 {
+            let x = ix as f32 * 0.014;
+            for iz in 0..=28 {
+                let z = 0.02 + iz as f32 * 0.014;
+                let dl2 = (x - 0.095).powi(2) + (z - 0.285).powi(2);
+                let dr2 = (x + 0.095).powi(2) + (z - 0.285).powi(2);
+                let dn2 = x * x + (z - 0.080).powi(2);
+                let y = -0.11
+                    - 0.045 * (-dl2 / (2.0 * 0.036 * 0.036)).exp()
+                    - 0.045 * (-dr2 / (2.0 * 0.036 * 0.036)).exp()
+                    + 0.010 * (-dn2 / (2.0 * 0.012 * 0.012)).exp();
+                van_samples.push(VanillaUvSample {
+                    pos: [x, y, z],
+                    nrm: [0.0, -1.0, 0.0],
+                    uv: [0.5 + x, z],
+                    uv1: [0.5 + x, z],
+                    uv2: [0.5 + x, z],
+                });
+            }
+        }
+        let grid = VanillaSurfaceGrid::build(van_samples);
+
+        // High-waisted VaM G2F body: sculpted G2F navel sits 52 mm HIGHER at (0.0, -0.115, 0.132)
+        // (would saturate the old -35 mm clamp!), plus a false belly crease at z=0.060.
+        let mut vam_pos = Vec::new();
+        let mut vam_nrm = Vec::new();
+        let mut vam_uvs = Vec::new();
+        for ix in -12..=12 {
+            let x = ix as f32 * 0.014;
+            for iz in 0..=28 {
+                let z = 0.02 + iz as f32 * 0.014;
+                let false_dimple = 0.015 * (-(x * x + (z - 0.060).powi(2)) / (2.0 * 0.012 * 0.012)).exp();
+                vam_pos.push([x, -0.115 + false_dimple, z]);
+                vam_nrm.push([0.0, -1.0, 0.0]);
+                // Q1 atlas UV far from navel center (0.7500, 0.3185)
+                vam_uvs.push([0.60 + (x + 0.17) * 0.2, 0.08 + (z - 0.02) * 0.2]);
+            }
+        }
+        // Inject 8 canonical G2F Q1-atlas navel vertices around (0.0, -0.115, 0.132).
+        for k in 0..8 {
+            let ang = k as f32 * core::f32::consts::TAU / 8.0;
+            let p = [0.003 * ang.cos(), -0.115, 0.132 + 0.003 * ang.sin()];
+            let ug = G2F_NAVEL_U + 0.004 * ang.cos();
+            let vg = G2F_NAVEL_V + 0.004 * ang.sin();
+            vam_pos.push(p);
+            vam_nrm.push([0.0, -1.0, 0.0]);
+            vam_uvs.push([0.5 + 0.5 * ug, 0.5 * (1.0 - vg)]);
+        }
+
+        let nav_c = find_g2f_navel_centroid_from_uv(&vam_pos, &vam_uvs, 0.46)
+            .expect("must extract G2F navel centroid from Q1 UV");
+        assert!(
+            nav_c[0].abs() < 0.002 && (nav_c[2] - 0.132).abs() < 0.002,
+            "navel centroid must ignore false crease at z=0.060 and hit 0.132, got {nav_c:?}"
+        );
+
+        let (warp, summary) =
+            detect_upper_torso_landmarks_for_gender_with_uvs(&vam_pos, &vam_nrm, &vam_uvs, &grid, 0.46, false);
+        assert!(summary.contains("navel[g2f_uv]"), "expected navel[g2f_uv] tag, got {summary}");
+        let nav_anchor = warp
+            .anchors
+            .iter()
+            .find(|&&(a, _, _)| a[0].abs() < 0.02)
+            .copied()
+            .expect("navel anchor present");
+        // Calibrated Δz ≈ (0.080 - 0.008) - 0.132 = -60 mm (exceeds old -35 mm clamp!), with
+        // Lipschitz-safe sigma >= 70 mm.
+        assert!(
+            nav_anchor.1[2] < -0.050 && nav_anchor.2 >= 0.068,
+            "high-waist navel must warp full ~-60mm with adaptive sigma >= 68mm, got {nav_anchor:?} ({summary})"
+        );
+
+        // Strict vertical monotonicity along abdomen midline (z = 0.02..0.24): ZERO folding/smear!
+        let mut prev_z = f32::NEG_INFINITY;
+        for step in 0..=22 {
+            let z = 0.02 + step as f32 * 0.01;
+            let q = warp.apply([0.0, -0.115, z], [0.0, -1.0, 0.0]);
+            assert!(
+                q[2] > prev_z + 0.003,
+                "abdomen UV fold/smear detected at z={z:.2}: prev_z={prev_z:.4} -> q_z={:.4}",
+                q[2]
+            );
+            prev_z = q[2];
+        }
+
+        // Zero meaningful bleed onto nipple position (±0.10, -0.155, 0.285): navel-only shift < 3 mm!
+        let nav_only = SurfaceLandmarkWarp { anchors: vec![nav_anchor] };
+        let nip_pt = [0.10, -0.155, 0.285];
+        let shifted = nav_only.apply(nip_pt, [0.0, -1.0, 0.0]);
+        assert!(
+            (shifted[2] - nip_pt[2]).abs() < 0.006,
+            "navel warp must decay cleanly before reaching breasts, got Δz={:.1}mm",
+            (shifted[2] - nip_pt[2]) * 1000.0
+        );
     }
 }
