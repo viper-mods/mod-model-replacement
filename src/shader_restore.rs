@@ -177,7 +177,15 @@ impl ShaderSlotOps for LiveShaderOps {
         view: usize,
         streaming_ref: usize,
     ) {
-        native_mesh::shader_set_texture_by_slot(shader, slot, var_type, view, streaming_ref);
+        unsafe {
+            let _ = crate::sga_flush::safe_shader_set_texture_by_slot(
+                shader,
+                slot,
+                var_type,
+                view,
+                streaming_ref,
+            );
+        }
     }
 }
 
@@ -266,7 +274,7 @@ impl ShaderSlotGuard {
             for si in 0..sh_cnt {
                 let shader =
                     unsafe { core::ptr::read_unaligned((sh_arr + si * 8) as *const usize) };
-                if !plausible(shader) {
+                if !crate::avatar_swap::validate_live_shader(shader) {
                     continue;
                 }
                 for &var_hash in hashes {
@@ -380,6 +388,62 @@ impl ShaderSlotGuard {
             );
         }
         stats
+    }
+
+    /// Drops any captured slots whose `shader` is no longer present in `live_shaders` (e.g. after
+    /// RAGE9 rebuilt a ped's `CPedRenderData` in place and freed the old `grmShaderGroup`s).
+    /// Releases their pinned streaming refs cleanly WITHOUT touching the freed `grmShader*` memory.
+    pub fn prune_dead_shaders_with<O: ShaderSlotOps>(
+        &mut self,
+        ops: &mut O,
+        live_shaders: &[usize],
+    ) -> usize {
+        let mut pruned = 0usize;
+        let mut keep = Vec::with_capacity(self.slots.len());
+        for s in self.slots.drain(..) {
+            if live_shaders.contains(&s.shader) {
+                keep.push(s);
+            } else {
+                if s.streaming_ref != 0 {
+                    ops.release_streaming(s.streaming_ref);
+                }
+                pruned += 1;
+            }
+        }
+        self.slots = keep;
+        pruned
+    }
+
+    /// Collects every currently live `grmShader*` from `live_sgs` and prunes any captured slots
+    /// belonging to freed/rebuilt shader groups.
+    pub fn prune_dead_shaders_for_groups(&mut self, live_sgs: &[usize]) -> usize {
+        if self.slots.is_empty() {
+            return 0;
+        }
+        let mut live_shaders: Vec<usize> = Vec::new();
+        for &sg in live_sgs {
+            if !plausible(sg) || !crate::live_ptrs::is_readable(sg, SG_COUNT + 2) {
+                continue;
+            }
+            let sh_arr = unsafe { core::ptr::read_unaligned((sg + SG_SHADERS) as *const usize) };
+            let sh_cnt = (unsafe { core::ptr::read_unaligned((sg + SG_COUNT) as *const u16) }
+                as usize)
+                .min(MAX_GROUP_SHADERS);
+            if !plausible(sh_arr)
+                || sh_cnt == 0
+                || !crate::live_ptrs::is_readable(sh_arr, sh_cnt * 8)
+            {
+                continue;
+            }
+            for si in 0..sh_cnt {
+                let sh = unsafe { core::ptr::read_unaligned((sh_arr + si * 8) as *const usize) };
+                if plausible(sh) && !live_shaders.contains(&sh) {
+                    live_shaders.push(sh);
+                }
+            }
+        }
+        let mut ops = LiveShaderOps;
+        self.prune_dead_shaders_with(&mut ops, &live_shaders)
     }
 
     /// Releases any pinned streaming references without touching live shader memory (used when a
@@ -564,5 +628,36 @@ mod tests {
         assert_eq!(stats.skipped_unreadable, 1);
         assert_eq!(stats.restored, 0);
         assert_eq!(ops.refcounts[&sref], 1, "pinned ref still released when shader streamed out");
+    }
+
+    #[test]
+    fn prune_dead_shaders_releases_streaming_refs_without_touching_freed_shaders() {
+        // Regression for CrAcKy (beta.98): when RAGE9 rebuilds a ped's `CPedRenderData` in place
+        // (freeing old install-time `grmShaderGroup`s), `prune_dead_shaders_with` MUST drop every
+        // slot belonging to freed shaders and release their pinned streaming refs WITHOUT calling
+        // `set_texture_by_slot` on them, while preserving still-live shaders intact.
+        let mut ops = MockOps::default();
+        let mut guard = ShaderSlotGuard::default();
+        let dead_sh = 0x1000_0100;
+        let live_sh = 0x1000_0200;
+        let dead_ref = 0x3000_0100;
+        let live_ref = 0x3000_0200;
+        ops.refcounts.insert(dead_ref, 1);
+        ops.refcounts.insert(live_ref, 1);
+        ops.set_slot(dead_sh, 0x2000_0100, 1, STREAMING_REF_TAG | (dead_ref as u64), 0x4000_0100);
+        ops.set_slot(live_sh, 0x2000_0200, 1, STREAMING_REF_TAG | (live_ref as u64), 0x4000_0200);
+
+        assert!(guard.capture_slot_with(&mut ops, dead_sh, 1, HASH_DIFFUSE_TEX));
+        assert!(guard.capture_slot_with(&mut ops, live_sh, 1, HASH_DIFFUSE_TEX));
+        assert_eq!(ops.refcounts[&dead_ref], 2);
+        assert_eq!(ops.refcounts[&live_ref], 2);
+
+        let pruned = guard.prune_dead_shaders_with(&mut ops, &[live_sh]);
+        assert_eq!(pruned, 1);
+        assert_eq!(guard.slots.len(), 1);
+        assert_eq!(guard.slots[0].shader, live_sh);
+        assert_eq!(ops.refcounts[&dead_ref], 1, "freed shader's pinned streaming ref must be released");
+        assert_eq!(ops.refcounts[&live_ref], 2, "live shader's pinned streaming ref must stay held");
+        assert!(ops.set_calls.is_empty(), "pruning dead shaders must never write to freed shader memory");
     }
 }

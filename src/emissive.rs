@@ -150,6 +150,36 @@ pub fn extract_glb_emissive_materials(glb_bytes: &[u8]) -> Vec<GlbEmissiveMat> {
     }
 }
 
+/// Default RAGE9 ped sub-bucket render-pass mask (`0x7F00`: GBuffer, CSM sun shadow cascades,
+/// paraboloid/local shadows, cubemap/mirror/water reflections, and RT passes).
+pub const DEFAULT_PED_SUB_BUCKET_MASK: u32 = 0x7F00;
+
+/// Merges a freshly initialized `ped_standard_emissive_layer` shader's low draw-bucket byte
+/// (`0x0000_00FF`, typically `0x01` = opaque bucket 0) with the host ped's upper sub-bucket
+/// render-pass mask (`0xFFFF_FF00`, typically `0x7F00` on GTA VI peds).
+///
+/// `grmShader::InitFromEffect` initializes `*(u32*)(shader + 0x3C)` from a zeroed 64-byte struct
+/// with only the low draw-bucket bit (`0x0000_0001`), omitting the ped's shadow-cascade / reflection
+/// sub-bucket bits (`0x7F00`). Inheriting those upper bits preserves full shadow casting & receiving
+/// when `ped_standard_emissive_layer` replaces a vanilla ped shader.
+#[inline]
+pub fn merge_ped_shader_bucket_mask(
+    em_mask: u32,
+    host_shader_mask: Option<u32>,
+    host_drawable_mask: Option<u32>,
+) -> u32 {
+    let lo = if (em_mask & 0xFF) != 0 { em_mask & 0xFF } else { 1 };
+    let hi_em = em_mask & DEFAULT_PED_SUB_BUCKET_MASK;
+    let hi_sh = host_shader_mask.unwrap_or(0) & DEFAULT_PED_SUB_BUCKET_MASK;
+    let hi_drw = host_drawable_mask.unwrap_or(0) & DEFAULT_PED_SUB_BUCKET_MASK;
+    let hi = if (hi_em | hi_sh | hi_drw) != 0 {
+        hi_em | hi_sh | hi_drw
+    } else {
+        DEFAULT_PED_SUB_BUCKET_MASK
+    };
+    lo | hi
+}
+
 /// Verified GTA VI RAGE9 `ped_standard_emissive_layer` sampler & constant hashes.
 pub const EMISSIVE_TEX_PRIMARY: u32 = 0xAD65_ABA5;
 pub const EMISSIVE_TEX_ALT: u32 = 0x8E0D_63EE;
@@ -196,6 +226,266 @@ pub fn enable_vb_emissive_ch25_alpha(
     }
     for i in 0..vert_count {
         vb.bytes[off + i * 4 + 3] = 255;
+    }
+}
+
+/// Classifies every triangle in `indices` as emissive (`true`) or non-emissive (`false`).
+///
+/// Uses exact per-triangle `triangle_materials` when available (`triangle_materials.len() == tri_count`
+/// and `emissive_material_flags` is non-empty), and falls back to matching each triangle's UV
+/// centroid against `emissive_tile_cells` (`[u0, v0, u1, v1]` in `[0, 1]^2`) so models simplified
+/// by `GlbAsset::simplified` still isolate emissive materials (e.g. glowing eyes) cleanly!
+pub fn classify_emissive_triangles(
+    indices: &[u32],
+    triangle_materials: &[u16],
+    uvs: &[[f32; 2]],
+    emissive_material_flags: &[bool],
+    emissive_tile_cells: &[[f32; 4]],
+) -> Vec<bool> {
+    let tri_count = indices.len() / 3;
+    if tri_count == 0 {
+        return Vec::new();
+    }
+    if triangle_materials.len() == tri_count && !emissive_material_flags.is_empty() {
+        return triangle_materials
+            .iter()
+            .map(|&m| emissive_material_flags.get(m as usize).copied().unwrap_or(false))
+            .collect();
+    }
+    if emissive_tile_cells.is_empty() {
+        return alloc::vec![false; tri_count];
+    }
+    indices
+        .chunks_exact(3)
+        .map(|t| {
+            let mut u_sum = 0.0f32;
+            let mut v_sum = 0.0f32;
+            let mut cnt = 0.0f32;
+            for &vi in t {
+                if let Some(&[u, v]) = uvs.get(vi as usize) {
+                    if u.is_finite() && v.is_finite() {
+                        u_sum += u;
+                        v_sum += v;
+                        cnt += 1.0;
+                    }
+                }
+            }
+            if cnt == 0.0 {
+                return false;
+            }
+            let cu = u_sum / cnt;
+            let cv = v_sum / cnt;
+            emissive_tile_cells
+                .iter()
+                .any(|c| cu >= c[0] && cu <= c[2] && cv >= c[1] && cv <= c[3])
+        })
+        .collect()
+}
+
+/// Plans a disjoint host partition `(is_emissive_host[ci])` so partial-emissive models (e.g.
+/// `FemNardoV4.vrm` where only `Eyes` 1,760t is emissive out of 45,343t) isolate emissive
+/// triangles onto their own smallest-fitting host component(s) while keeping all non-emissive
+/// body/head/ears/limbs on GTA VI's native `ped_standard` / `ped_standard_skin` shader for
+/// crisp, glitch-free shadows.
+///
+/// Returns `None` when isolation is not applicable (all tris emissive, zero tris emissive,
+/// `< 2` candidates, or no valid disjoint budget split exists).
+pub fn plan_emissive_host_partition(
+    budgets: &[usize],
+    eligible_for_emissive: &[bool],
+    em_tris: usize,
+    non_em_tris: usize,
+) -> Option<Vec<bool>> {
+    let n = budgets.len();
+    if n < 2 || em_tris == 0 || non_em_tris == 0 || eligible_for_emissive.len() != n {
+        return None;
+    }
+    let total_budget: usize = budgets.iter().sum();
+    if total_budget < em_tris + non_em_tris {
+        return None;
+    }
+
+    // 1. Best case: a single smallest eligible host fits `em_tris` while leaving enough room
+    //    for `non_em_tris` across the remaining hosts.
+    let mut best_single: Option<(usize, usize)> = None;
+    for i in 0..n {
+        if !eligible_for_emissive[i] || budgets[i] < em_tris {
+            continue;
+        }
+        let rem = total_budget - budgets[i];
+        if rem >= non_em_tris && n >= 2 {
+            if best_single.is_none_or(|(_, b)| budgets[i] < b) {
+                best_single = Some((i, budgets[i]));
+            }
+        }
+    }
+    if let Some((idx, _)) = best_single {
+        let mut is_em = alloc::vec![false; n];
+        is_em[idx] = true;
+        return Some(is_em);
+    }
+
+    // 2. Multi-host fallback: greedily pick eligible hosts (largest-first among those smaller
+    //    than `em_tris`, then smallest remainder) until `em_room >= em_tris`, while keeping at
+    //    least one non-emissive host with `non_em_room >= non_em_tris`.
+    let mut order: Vec<usize> = (0..n)
+        .filter(|&i| eligible_for_emissive[i] && budgets[i] > 0)
+        .collect();
+    order.sort_by_key(|&i| budgets[i]);
+    let mut is_em = alloc::vec![false; n];
+    let mut em_room = 0usize;
+    let mut em_cnt = 0usize;
+    for i in order {
+        if em_cnt + 1 >= n {
+            break;
+        }
+        is_em[i] = true;
+        em_room += budgets[i];
+        em_cnt += 1;
+        if em_room >= em_tris {
+            let non_em_room = total_budget - em_room;
+            if non_em_room >= non_em_tris {
+                return Some(is_em);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Computes an adjusted simplification triangle target when a dense partial-emissive model
+/// exceeds `total_room` so that AFTER proportional simplification, BOTH `non_em_tris` fits in
+/// the non-emissive hosts AND `em_tris` fits in the reserved emissive host(s).
+///
+/// Returns `None` when no emissive-aware adjustment is needed (caller uses the default target).
+pub fn effective_simplify_target_for_emissive_isolation(
+    budgets: &[usize],
+    eligible_for_emissive: &[bool],
+    em_tris: usize,
+    non_em_tris: usize,
+) -> Option<usize> {
+    let n = budgets.len();
+    let total_tris = em_tris + non_em_tris;
+    if n < 2 || em_tris == 0 || non_em_tris == 0 || eligible_for_emissive.len() != n {
+        return None;
+    }
+    let total_budget: usize = budgets.iter().sum();
+    if total_budget == 0 {
+        return None;
+    }
+
+    // Pick the candidate emissive host reservation maximizing the feasible scale factor
+    // `k = min(non_em_room / non_em_tris, em_room / em_tris, 1.0)`.
+    let mut best_k = 0.0f32;
+    for i in 0..n {
+        if !eligible_for_emissive[i] || budgets[i] == 0 {
+            continue;
+        }
+        let em_room = budgets[i];
+        let non_em_room = total_budget - em_room;
+        if non_em_room == 0 {
+            continue;
+        }
+        let k = (non_em_room as f32 / non_em_tris as f32)
+            .min(em_room as f32 / em_tris as f32)
+            .min(1.0);
+        if k > best_k {
+            best_k = k;
+        }
+    }
+    if best_k <= 0.0 || best_k >= 1.0 {
+        return None;
+    }
+    let target = ((best_k * total_tris as f32) * 0.90) as usize;
+    (target > 0 && target < total_tris).then_some(target)
+}
+
+/// Filters `em_host_sgs` so that NO `grmShaderGroup*` shared with any non-emissive host is ever
+/// overwritten with `ped_standard_emissive_layer`.
+pub fn filter_emissive_sgs(em_host_sgs: &[usize], non_em_host_sgs: &[usize]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for &sg in em_host_sgs {
+        if sg != 0 && !non_em_host_sgs.contains(&sg) && !out.contains(&sg) {
+            out.push(sg);
+        }
+    }
+    out
+}
+
+/// 16-byte-aligned owned byte buffer for a cloned RAGE9 `grmShaderGroup` header (`0x80` bytes).
+#[repr(C, align(16))]
+struct AlignedSgBuf([u8; 0x80]);
+
+/// Per-swap private clone of a RAGE9 `grmShaderGroup` + its `m_Shaders` pointer array.
+///
+/// Every slot in `_shaders` points exclusively to our owned `ped_standard_emissive_layer`
+/// `grmShader*`. Routed ONLY to this ped's isolated emissive host(s) via `ped_tex::get_comp_hook`
+/// (`target_sg = em_sg.sg_ptr()`) and `ClonedHostDrawable::set_shader_group(em_sg.sg_ptr())` so
+/// ZERO game-owned `grmShaderGroup`s (`orig_drw->m_ShaderGroup` or `COMP_SG_HD/MID/LOW`) are ever
+/// mutated — preventing emissive leakage onto nearby NPCs sharing `orig_drw` and eliminating
+/// outfit-rebuild shader-group UAFs.
+pub struct ClonedEmissiveShaderGroup {
+    sg: alloc::boxed::Box<AlignedSgBuf>,
+    _shaders: alloc::boxed::Box<[usize]>,
+}
+
+impl ClonedEmissiveShaderGroup {
+    const SG_SHADERS: usize = 0x10;
+    const SG_COUNT: usize = 0x18;
+    const MAX_SLOTS: usize = 64;
+
+    /// Builds a private cloned `grmShaderGroup` from a `0x80`-byte template header, with all
+    /// `slot_count` (clamped to `1..=64`) shader pointers set to `em_sh`.
+    pub fn from_template_bytes(template: &[u8; 0x80], em_sh: usize, slot_count: usize) -> Self {
+        let count = slot_count.clamp(1, Self::MAX_SLOTS);
+        let shaders = alloc::vec![em_sh; count].into_boxed_slice();
+        let mut sg = alloc::boxed::Box::new(AlignedSgBuf(*template));
+        let sh_arr_ptr = shaders.as_ptr() as usize;
+        unsafe {
+            core::ptr::write_unaligned(
+                sg.0.as_mut_ptr().add(Self::SG_SHADERS) as *mut usize,
+                sh_arr_ptr,
+            );
+            core::ptr::write_unaligned(
+                sg.0.as_mut_ptr().add(Self::SG_COUNT) as *mut u16,
+                count as u16,
+            );
+            core::ptr::write_unaligned(
+                sg.0.as_mut_ptr().add(Self::SG_COUNT + 2) as *mut u16,
+                count as u16,
+            );
+        }
+        Self {
+            sg,
+            _shaders: shaders,
+        }
+    }
+
+    /// Reads `0x80` bytes from a live RAGE9 `grmShaderGroup*` (`template_sg`) and clones it into a
+    /// private heap-allocated `grmShaderGroup` whose `m_Shaders` array points exclusively to `em_sh`.
+    pub fn build_from_live(template_sg: usize, em_sh: usize, min_slots: usize) -> Option<Self> {
+        if template_sg < 0x1_0000
+            || template_sg >= 0x0000_8000_0000_0000
+            || em_sh < 0x1_0000
+            || em_sh >= 0x0000_8000_0000_0000
+            || !crate::live_ptrs::is_readable(template_sg, 0x80)
+        {
+            return None;
+        }
+        let bytes = unsafe { core::ptr::read_unaligned(template_sg as *const [u8; 0x80]) };
+        let orig_cnt = u16::from_le_bytes([bytes[Self::SG_COUNT], bytes[Self::SG_COUNT + 1]]) as usize;
+        let slot_count = orig_cnt.max(min_slots).clamp(1, Self::MAX_SLOTS);
+        Some(Self::from_template_bytes(&bytes, em_sh, slot_count))
+    }
+
+    #[inline]
+    pub fn sg_ptr(&self) -> usize {
+        self.sg.0.as_ptr() as usize
+    }
+
+    #[inline]
+    pub fn shader_count(&self) -> usize {
+        self._shaders.len()
     }
 }
 
@@ -274,9 +564,32 @@ mod r9 {
         ptr(t.checked_add(GRC_TEXTURE_VIEW)?)
     }
 
-    /// Returns `grmShader::m_BucketMask` (`*(shader + 60)`), defaulting to `1`.
+    /// Returns the low byte of `grmShader::m_DrawBucketMask` (`*(u8*)(shader + 0x3C)`), defaulting to `1`.
     pub fn shader_bucket_mask(shader: usize) -> u8 {
         rd::<u8>(shader + SHADER_BUCKET_MASK).unwrap_or(1)
+    }
+
+    /// Returns the full 32-bit `grmShader::m_DrawBucketMask` (`*(u32*)(shader + 0x3C)`),
+    /// containing both the low draw-bucket byte (`0x00..0xFF`) and the upper sub-bucket render-pass
+    /// mask (`0x7F00` on GTA VI peds for CSM/local shadows & reflections).
+    pub fn shader_bucket_mask_u32(shader: usize) -> Option<u32> {
+        rd::<u32>(shader + SHADER_BUCKET_MASK)
+    }
+
+    /// Writes the full 32-bit `grmShader::m_DrawBucketMask` (`*(u32*)(shader + 0x3C)`) on an owned
+    /// shader instance so shadow/reflection passes match the host ped's sub-bucket mask.
+    pub fn set_shader_bucket_mask_u32(shader: usize, mask: u32) -> bool {
+        let dst = shader + SHADER_BUCKET_MASK;
+        if !is_writable(dst, 4) {
+            return false;
+        }
+        unsafe { core::ptr::write_unaligned(dst as *mut u32, mask) };
+        true
+    }
+
+    /// Reads the last 8 bytes (`+0x38..+0x40`) of a `grmShader` for diagnostic logging.
+    pub fn shader_tail_bytes(shader: usize) -> Option<[u8; 8]> {
+        rd::<[u8; 8]>(shader + 0x38)
     }
 
     fn joaat_lower(s: &str) -> u32 {
@@ -392,12 +705,31 @@ mod r9 {
         let tpl = ptr(shader + nm::SHADER_TEMPLATE)?;
         let vars = ptr(tpl)?;
         let n = rd::<u8>(vars + EFFECT_LOCAL_COUNT)? as usize;
+        if n == 0 {
+            return None;
+        }
         let locals = ptr(vars + EFFECT_LOCALS)?;
+        let total_bytes = n.checked_mul(16)?;
+        if !crate::live_ptrs::is_readable(locals, total_bytes) {
+            return None;
+        }
         for i in 0..n {
             let e = locals + i * 16;
-            let (h, h2, t) = (rd::<u32>(e)?, rd::<u32>(e + 4)?, rd::<u8>(e + 12)?);
+            let (h, h2, t) = unsafe {
+                (
+                    core::ptr::read_unaligned(e as *const u32),
+                    core::ptr::read_unaligned((e + 4) as *const u32),
+                    core::ptr::read_unaligned((e + 12) as *const u8),
+                )
+            };
             if t == var_type && (h == hash || h2 == hash) {
-                return Some((rd::<u16>(e + 8)?, rd::<u16>(e + 10)?));
+                let (s0, s1) = unsafe {
+                    (
+                        core::ptr::read_unaligned((e + 8) as *const u16),
+                        core::ptr::read_unaligned((e + 10) as *const u16),
+                    )
+                };
+                return Some((s0, s1));
             }
         }
         None
@@ -438,15 +770,20 @@ mod r9 {
         let Some(locals) = ptr(vars + EFFECT_LOCALS) else {
             return 0;
         };
+        let Some(total_bytes) = n.checked_mul(16) else {
+            return 0;
+        };
+        if total_bytes == 0 || !crate::live_ptrs::is_readable(locals, total_bytes) {
+            return 0;
+        }
         let mut filled = 0usize;
         for i in 0..n {
             let e = locals + i * 16;
-            if rd::<u8>(e + 12) != Some(0) {
+            let t = unsafe { core::ptr::read_unaligned((e + 12) as *const u8) };
+            if t != 0 {
                 continue;
             }
-            let Some(slot) = rd::<u16>(e + 8) else {
-                continue;
-            };
+            let slot = unsafe { core::ptr::read_unaligned((e + 8) as *const u16) };
             if crate::sga_flush::safe_instance_get_texture_view(data, slot) == Some(0) {
                 if unsafe {
                     crate::sga_flush::safe_shader_set_texture_by_slot(shader, slot, 0, fallback_view, 0)
@@ -516,6 +853,15 @@ mod r9 {
     pub fn shader_bucket_mask(_shader: usize) -> u8 {
         1
     }
+    pub fn shader_bucket_mask_u32(_shader: usize) -> Option<u32> {
+        None
+    }
+    pub fn set_shader_bucket_mask_u32(_shader: usize, _mask: u32) -> bool {
+        false
+    }
+    pub fn shader_tail_bytes(_shader: usize) -> Option<[u8; 8]> {
+        None
+    }
     pub fn create_shader_from_effect(_effect_name: &str) -> Option<usize> {
         None
     }
@@ -531,8 +877,9 @@ mod r9 {
 }
 
 pub use r9::{
-    create_shader_from_effect, fill_null_texture_slots, shader_bucket_mask, shader_set_constant,
-    shader_set_texture, texture_view_of, GRC_TEXTURE_VIEW,
+    create_shader_from_effect, fill_null_texture_slots, set_shader_bucket_mask_u32,
+    shader_bucket_mask, shader_bucket_mask_u32, shader_set_constant, shader_set_texture,
+    shader_tail_bytes, texture_view_of, GRC_TEXTURE_VIEW,
 };
 
 /// Cloth-ribbing / detail-layer uniforms on `ped_standard_emissive_layer` that must be zeroed so
@@ -550,6 +897,7 @@ const HASH_DIFFUSE: u32 = 0xC8E8_C282;
 const HASH_BUMP: u32 = 0xD7C3_8241;
 const HASH_SPEC: u32 = 0xC1C0_1CC4;
 const HASH_INDEX_PICTURE: u32 = 0xCDB6_A6B5;
+const HASH_BUMPINESS: u32 = 0xF671_2B81;
 
 /// Instantiates and configures a `ped_standard_emissive_layer` `grmShader*` for an emissive
 /// `.glb`/`.vrm` avatar, binding all PBR + emissive textures, zeroing vanilla cloth-ribbing
@@ -613,6 +961,9 @@ pub fn build_ped_emissive_shader(
     let c_mult = shader_set_constant(sh, EMISSIVE_MULTIPLIER, &[55.0]);
     let c_on = shader_set_constant(sh, EMISSIVE_LAYER_ALWAYS_ON, &[nits]);
     let c_tint = shader_set_constant(sh, EMISSIVE_LAYER_TINT, &[1.0, 1.0, 1.0]);
+    if bump_tex.is_some() {
+        let _ = shader_set_constant(sh, HASH_BUMPINESS, &[1.0]);
+    }
     // Safety pass: guarantee zero NULL texture views on the newly created shader.
     let filled = fill_null_texture_slots(sh, v_zero.unwrap_or(v_diff));
     viper::log!(
@@ -691,5 +1042,127 @@ mod tests {
     fn grc_texture_view_offset_matches_rage9_layout() {
         assert_eq!(GRC_TEXTURE_VIEW, 40);
         assert_eq!(texture_view_of(None), None);
+    }
+
+    #[test]
+    fn merge_ped_shader_bucket_mask_preserves_shadow_sub_buckets() {
+        // Fresh InitFromEffect emissive shader has only low draw-bucket bit (0x01);
+        // host ped drawable/shader has 0x7F01 (CSM + paraboloid shadows + reflections).
+        assert_eq!(merge_ped_shader_bucket_mask(0x01, Some(0x7F01), Some(0x7F01)), 0x7F01);
+        // If host shader had 0x01 but host drawable has 0x7F01, inherit from drawable.
+        assert_eq!(merge_ped_shader_bucket_mask(0x01, Some(0x01), Some(0x7F01)), 0x7F01);
+        // If neither host shader nor drawable supplied upper bits, fall back to DEFAULT_PED_SUB_BUCKET_MASK.
+        assert_eq!(merge_ped_shader_bucket_mask(0x01, None, None), 0x7F01);
+        // Preserves emissive shader's own low draw-bucket bit when non-zero.
+        assert_eq!(merge_ped_shader_bucket_mask(0x04, Some(0x7F01), Some(0x7F01)), 0x7F04);
+        // Zero low byte defaults to opaque bucket 0 (0x01).
+        assert_eq!(merge_ped_shader_bucket_mask(0x00, Some(0x7F01), None), 0x7F01);
+        // Hair/overlay bit 0x8000 (0xFF0B / 0xFF09) must never leak onto ped_standard_emissive_layer.
+        assert_eq!(merge_ped_shader_bucket_mask(0x01, Some(0xFF0B), Some(0xFF09)), 0x7F01);
+    }
+
+    #[test]
+    fn classify_emissive_triangles_uses_materials_and_falls_back_to_uv_cells() {
+        let indices = [0u32, 1, 2, 3, 4, 5];
+        let uvs = [
+            [0.10, 0.10],
+            [0.20, 0.10],
+            [0.15, 0.20], // tile (0,0) -> non-emissive
+            [0.40, 0.40],
+            [0.60, 0.40],
+            [0.50, 0.60], // tile (1,1) -> emissive
+        ];
+        let flags = [false, true];
+        let cells = [[0.3333, 0.3333, 0.6667, 0.6667]];
+        // Fast path via triangle_materials
+        assert_eq!(
+            classify_emissive_triangles(&indices, &[0, 1], &uvs, &flags, &cells),
+            vec![false, true]
+        );
+        // Post-simplify fallback (empty triangle_materials -> UV centroid lookup)
+        assert_eq!(
+            classify_emissive_triangles(&indices, &[], &uvs, &flags, &cells),
+            vec![false, true]
+        );
+    }
+
+    #[test]
+    fn plan_emissive_host_partition_isolates_cracky_fem_nardo_eyes_onto_comp5() {
+        // CrAcKy's exact Lucia host budgets: comp[2]=10955, comp[6]=11466, comp[4]=10176,
+        // comp[5]=3923, comp[3]=797; Eyes ~1467t, non-emissive Body+Misc+Hoodie+Fluff+Shorts ~32500t.
+        let budgets = [10955usize, 11466, 10176, 3923, 797];
+        let eligible = [true; 5];
+        let part = plan_emissive_host_partition(&budgets, &eligible, 1467, 32500)
+            .expect("should isolate Eyes onto smallest fitting host");
+        // comp[3] (797t) is too small for 1467t, so comp[5] (3923t, index 3) is picked!
+        assert_eq!(part, vec![false, false, false, true, false]);
+
+        // Full-emissive model (non_em_tris == 0) returns None -> falls back to all-hosts emissive.
+        assert_eq!(plan_emissive_host_partition(&budgets, &eligible, 20000, 0), None);
+        // Single host cannot be split.
+        assert_eq!(plan_emissive_host_partition(&[20000], &[true], 1000, 10000), None);
+    }
+
+    #[test]
+    fn effective_simplify_target_preserves_room_for_emissive_isolation_on_dense_vrm() {
+        // Dense FemNardoV4.vrm: 43583 non-emissive + 1760 emissive = 45343t onto 41463t total room.
+        let budgets = [12172usize, 12740, 11307, 4358, 886];
+        let eligible = [true; 5];
+        let target = effective_simplify_target_for_emissive_isolation(&budgets, &eligible, 1760, 43583)
+            .expect("dense partial-emissive model needs adjusted simplify target");
+        // Target must scale non-emissive tris below non_em_room (41463 - 4358 = 37105) with margin.
+        let est_non_em = (target as f32 * (43583.0 / 45343.0)) as usize;
+        let est_em = target - est_non_em;
+        assert!(est_non_em < 37105, "est_non_em={est_non_em}");
+        assert!(est_em < 4358, "est_em={est_em}");
+    }
+
+    #[test]
+    fn filter_emissive_sgs_never_leaks_shared_non_emissive_lender_sg() {
+        let lender_sg = 0x1359_BAE00usize;
+        let eyes_sg = 0x1359_BAC80usize;
+        assert_eq!(
+            filter_emissive_sgs(&[eyes_sg, lender_sg, eyes_sg], &[lender_sg, 0x1359_BA900]),
+            vec![eyes_sg]
+        );
+    }
+
+    #[test]
+    fn cloned_emissive_shader_group_isolates_shaders_without_mutating_template() {
+        let mut template = [0xA5u8; 0x80];
+        let orig_vtable = 0x1400_1234usize;
+        let orig_sh_arr = 0x135B_0000usize;
+        template[0..8].copy_from_slice(&orig_vtable.to_le_bytes());
+        template[0x10..0x18].copy_from_slice(&orig_sh_arr.to_le_bytes());
+        template[0x18..0x1A].copy_from_slice(&3u16.to_le_bytes());
+        template[0x1A..0x1C].copy_from_slice(&4u16.to_le_bytes());
+        let snapshot = template;
+
+        let em_sh = 0x1380_98BC0usize;
+        let cloned = ClonedEmissiveShaderGroup::from_template_bytes(&template, em_sh, 3);
+        let ptr_before_move = cloned.sg_ptr();
+        assert_eq!(ptr_before_move % 16, 0, "grmShaderGroup clone must be 16-byte aligned");
+        assert_eq!(cloned.shader_count(), 3);
+        assert_eq!(template, snapshot, "template bytes must remain untouched");
+
+        // Moving into an Option (as stored in EnhancedAvatarSwap / deferred_retire) must keep
+        // both the grmShaderGroup pointer and its m_Shaders array pointer stable.
+        let moved = Some(cloned);
+        let em_sg = moved.as_ref().unwrap();
+        assert_eq!(em_sg.sg_ptr(), ptr_before_move);
+
+        let sg_ptr = em_sg.sg_ptr();
+        let vt = unsafe { core::ptr::read_unaligned(sg_ptr as *const usize) };
+        let sh_arr = unsafe { core::ptr::read_unaligned((sg_ptr + 0x10) as *const usize) };
+        let cnt = unsafe { core::ptr::read_unaligned((sg_ptr + 0x18) as *const u16) };
+        let cap = unsafe { core::ptr::read_unaligned((sg_ptr + 0x1A) as *const u16) };
+        assert_eq!(vt, orig_vtable);
+        assert_ne!(sh_arr, orig_sh_arr, "must use private m_Shaders array, never template's");
+        assert_eq!(cnt, 3);
+        assert_eq!(cap, 3);
+        for i in 0..3 {
+            let slot = unsafe { core::ptr::read_unaligned((sh_arr + i * 8) as *const usize) };
+            assert_eq!(slot, em_sh);
+        }
     }
 }

@@ -473,27 +473,103 @@ pub(crate) fn absorb_game_skin_rebuild(
     true
 }
 
+/// Decision for restoring a swapped per-`CPedRenderData` skin buffer (`*(rdp + 0xA8)` remap
+/// `sgaBuffer*` or `*(rdp + 0xB0)` active-bones `u16[]`).
+///
+/// CRITICAL: RAGE9's `CPedRenderData_BuildSkinRemap` (`0x1427BB164`) can rebuild `*(rdp + 0xA8)`
+/// and `*(rdp + 0xB0)` **in-place on the SAME `CPedRenderData`** (for example when an off-screen
+/// partner ped streams down to a lower LOD during a phone/camera switch). When that happens,
+/// `same_rd` is still `true`, but RAGE9 has ALREADY deferred-deleted `new_a8` (`0x1400F9E50`) and
+/// freed `new_b0` (`0x144D9C130`). Queuing `new_a8` a second time crashes RAGE9's deferred-delete
+/// worker (`+0x53faebf -> +0x53faf45 -> +0x4faf65f`, `0xc0000005` dereferencing recycled memory)!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkinBufRestoreAction {
+    /// Entry was already cleared/absorbed (`orig == 0 || new == 0`): do nothing.
+    Skip,
+    /// `CPedRenderData` is still the same allocation AND still holds our `new_ptr`:
+    /// restore `orig_ptr` into `rdp` and free `new_ptr`.
+    RestoreOrigAndFreeNew,
+    /// Either `CPedRenderData` was destroyed (`!same_rd`) OR RAGE9 already replaced `new_ptr`
+    /// in-place (`current_ptr != new_ptr`) and already freed `new_ptr`: NEVER touch or free
+    /// `new_ptr`, and instead free our unreferenced `orig_ptr`.
+    FreeOrphanedOrigOnly,
+}
+
+#[inline]
+pub(crate) fn classify_skin_buf_restore(
+    same_rd: bool,
+    current_ptr: usize,
+    orig_ptr: usize,
+    new_ptr: usize,
+) -> SkinBufRestoreAction {
+    if new_ptr == 0 || orig_ptr == 0 {
+        return SkinBufRestoreAction::Skip;
+    }
+    if same_rd && current_ptr == new_ptr {
+        SkinBufRestoreAction::RestoreOrigAndFreeNew
+    } else {
+        SkinBufRestoreAction::FreeOrphanedOrigOnly
+    }
+}
+
+/// Discards stale `u32_backup` (`RD_SKIN_ACTIVE_COUNTS`) / `u16_backup` (`RD_SKIN_REMAP_BUF` CPU
+/// bytes) entries for any `CPedRenderData` whose `*(rdp + 0xB0)` or `*(rdp + 0xA8)` was already
+/// replaced in-place by RAGE9, WITHOUT clearing `saved_active` / `saved_remap` so the subsequent
+/// `restore_native_skin_remap_buffers` / `restore_active_bone_buffers` still frees orphaned
+/// `orig_a8` / `orig_b0` cleanly.
+pub(crate) fn discard_rebuilt_skin_backups(
+    saved_active: &[(usize, usize, usize)],
+    saved_remap: &[(usize, usize, usize)],
+    u32_backup: &mut Vec<(usize, u32)>,
+    u16_backup: &mut Vec<(usize, u16)>,
+) {
+    for &(rdp, _, new_b0) in saved_active {
+        if new_b0 == 0 || !rd_ptr_readable(rdp, 0xC8) {
+            continue;
+        }
+        let cur_b0 = unsafe { rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES) };
+        if cur_b0 != new_b0 {
+            let counts = rdp + RD_SKIN_ACTIVE_COUNTS;
+            u32_backup.retain(|&(a, _)| a < counts || a >= counts + 16);
+        }
+    }
+    for &(rdp, _, new_a8) in saved_remap {
+        if new_a8 == 0 || !rd_ptr_readable(rdp, 0xC8) {
+            continue;
+        }
+        let cur_a8 = unsafe { rd::<usize>(rdp + RD_SKIN_REMAP_BUF) };
+        if cur_a8 != new_a8 {
+            u16_backup.clear();
+            break;
+        }
+    }
+}
+
 pub(crate) unsafe fn restore_active_bone_buffers(
     same_rd: bool,
     saved_active_bufs: &mut Vec<(usize, usize, usize)>,
 ) {
     for (rdp, orig_b0, new_b0) in saved_active_bufs.drain(..) {
-        if new_b0 == 0 || orig_b0 == 0 {
-            // The game rebuilt this table and owns what it holds; nothing of ours is in it.
-            continue;
-        }
-        if same_rd {
-            if rd_ptr_readable(rdp, 0xB8)
-                && sga_u16_writable(rdp + RD_SKIN_ACTIVE_BONES, 8)
-                && rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES) == new_b0
-            {
-                wr::<usize>(rdp + RD_SKIN_ACTIVE_BONES, orig_b0);
-            }
-            sga_flush::defer_free_active_bones(new_b0);
+        let cur_b0 = if same_rd
+            && rd_ptr_readable(rdp, 0xB8)
+            && sga_u16_writable(rdp + RD_SKIN_ACTIVE_BONES, 8)
+        {
+            rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES)
         } else {
-            // `CPedRenderData` was rebuilt/destroyed and RAGE9's own destructor already called
-            // `0x144D9C130(new_b0)`; free our unreferenced `orig_b0` cleanly!
-            let _ = sga_flush::free_active_bones_u16(orig_b0);
+            0
+        };
+        match classify_skin_buf_restore(same_rd, cur_b0, orig_b0, new_b0) {
+            SkinBufRestoreAction::Skip => {}
+            SkinBufRestoreAction::RestoreOrigAndFreeNew => {
+                wr::<usize>(rdp + RD_SKIN_ACTIVE_BONES, orig_b0);
+                sga_flush::defer_free_active_bones(new_b0);
+            }
+            SkinBufRestoreAction::FreeOrphanedOrigOnly => {
+                // Either `CPedRenderData` was rebuilt/destroyed OR RAGE9 already replaced
+                // `*(rdp + 0xB0)` in-place and freed `new_b0` via `0x144D9C130`: never touch
+                // `new_b0`, and defer-free our unreferenced `orig_b0` instead!
+                sga_flush::defer_free_active_bones(orig_b0);
+            }
         }
     }
 }
@@ -936,6 +1012,298 @@ pub(crate) unsafe fn restore_gpu_skin_u32_backup(backup: &mut Vec<(usize, u32)>)
     }
 }
 
+/// Returns `true` when `saved_bufs` still tracks a live native replacement (`new_a8 != 0`) for
+/// `rdp`. A cleared `(rdp, 0, 0)` slot left behind by `absorb_game_skin_rebuild` returns `false`
+/// so `install_native_skin_remap_buffer` can natively replace the game's newly rebuilt remap buffer.
+#[inline]
+pub(crate) fn has_live_native_skin_remap(saved_bufs: &[(usize, usize, usize)], rdp: usize) -> bool {
+    saved_bufs.iter().any(|&(r, _, new_a8)| r == rdp && new_a8 != 0)
+}
+
+/// Records `(rdp, orig_a8, new_a8)` in `saved_bufs`, reusing an existing cleared `(rdp, 0, 0)` slot
+/// if present so repeated game skin-table rebuilds never accumulate duplicate entries.
+#[inline]
+pub(crate) fn record_native_skin_remap(
+    saved_bufs: &mut Vec<(usize, usize, usize)>,
+    rdp: usize,
+    orig_a8: usize,
+    new_a8: usize,
+) {
+    if let Some(slot) = saved_bufs.iter_mut().find(|e| e.0 == rdp) {
+        *slot = (rdp, orig_a8, new_a8);
+    } else {
+        saved_bufs.push((rdp, orig_a8, new_a8));
+    }
+}
+
+/// Reconciles `tracked` host shader groups against the currently `live_sgs` read from
+/// `CPedRenderData`. Returns `(dead_sgs, added_sgs)` where:
+/// - `dead_sgs` were freed/replaced by an in-place RAGE9 outfit/skin rebuild and MUST NOT be
+///   dereferenced (only cleared from `ped_tex` maps by value).
+/// - `added_sgs` are newly rebuilt live shader groups whose sampler slots should be captured
+///   into `ShaderSlotGuard` before binding custom textures.
+pub(crate) fn reconcile_live_host_sgs(
+    tracked: &mut Vec<usize>,
+    live_sgs: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut dead = Vec::new();
+    tracked.retain(|sg| {
+        if live_sgs.contains(sg) {
+            true
+        } else {
+            if !dead.contains(sg) {
+                dead.push(*sg);
+            }
+            false
+        }
+    });
+    let mut added = Vec::new();
+    for &sg in live_sgs {
+        if !tracked.contains(&sg) {
+            tracked.push(sg);
+            added.push(sg);
+        }
+    }
+    (dead, added)
+}
+
+/// Canonical x86_64 4-byte-aligned user-mode pointer check.
+/// Rejects null, low sentinels, and kernel/non-canonical addresses (e.g. `0xffff_a7e9_f0c1_8348`
+/// read from x86-64 machine code when a freed/rebuilt `grmShader`'s `+0x00` became a C++ vtable).
+#[inline]
+pub(crate) fn is_canonical_user_ptr(p: usize) -> bool {
+    p >= 0x1_0000 && p < 0x0000_7FFF_FFFF_0000 && (p & 3) == 0
+}
+
+/// Pure, testable validator for a live RAGE9 `grmShader*` before ANY call into
+/// `grcEffect::LookupVar` (`0x04F2_9860` -> `grcEffectVars_LookupVar` `0x04F2_98B0`).
+///
+/// Validates the full pointer chain:
+/// `sh` -> `sh->m_Data` (`+0x10`, `grcInstanceData*`) AND
+/// `sh` -> `sh->m_Template` (`+0x00`) -> `tpl->m_Effect` (`+0x00`) -> `eff->m_Locals` (`+0x50`)
+/// + `eff->m_LocalCount` (`+0x04`).
+///
+/// Catches freed/recycled `grmShader*` slots where `+0x00` was overwritten by a C++ vtable whose
+/// first method pointer (`eff`, e.g. `0x7ffc77dd2400`) is readable DLL `.text` code whose `+0x50`
+/// holds machine code bytes (e.g. `0xffff_a7e9_f0c1_8348`) that crash `grcEffectVars_LookupVar`!
+pub(crate) fn validate_live_shader_with(
+    sh: usize,
+    read_bytes: &impl Fn(usize, &mut [u8]) -> bool,
+) -> bool {
+    let read_usize = |addr: usize| -> Option<usize> {
+        let mut buf = [0u8; 8];
+        read_bytes(addr, &mut buf).then(|| u64::from_le_bytes(buf) as usize)
+    };
+    if !is_canonical_user_ptr(sh) {
+        return false;
+    }
+    let mut sh_hdr = [0u8; 0x30];
+    if !read_bytes(sh, &mut sh_hdr) {
+        return false;
+    }
+    let tpl = u64::from_le_bytes(sh_hdr[nm::SHADER_TEMPLATE..nm::SHADER_TEMPLATE + 8].try_into().unwrap()) as usize;
+    let data = u64::from_le_bytes(sh_hdr[nm::SHADER_DATA..nm::SHADER_DATA + 8].try_into().unwrap()) as usize;
+    if !is_canonical_user_ptr(data) {
+        return false;
+    }
+    let mut data_hdr = [0u8; 0x30];
+    if !read_bytes(data, &mut data_hdr) {
+        return false;
+    }
+    if !is_canonical_user_ptr(tpl) {
+        return false;
+    }
+    let Some(eff) = read_usize(tpl) else {
+        return false;
+    };
+    if !is_canonical_user_ptr(eff) {
+        return false;
+    }
+    let mut eff_hdr = [0u8; 0x100];
+    if !read_bytes(eff, &mut eff_hdr) {
+        return false;
+    }
+    let lcnt = eff_hdr[nm::EFFECT_LOCAL_COUNT] as usize;
+    let locals = u64::from_le_bytes(
+        eff_hdr[nm::EFFECT_LOCALS..nm::EFFECT_LOCALS + 8]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    if lcnt > 128 {
+        return false;
+    }
+    if lcnt == 0 {
+        if locals == 0 {
+            return true;
+        }
+        if !is_canonical_user_ptr(locals) {
+            return false;
+        }
+        let mut probe = [0u8; 16];
+        return read_bytes(locals, &mut probe);
+    }
+    if !is_canonical_user_ptr(locals) {
+        return false;
+    }
+    let mut first = [0u8; 16];
+    let mut last = [0u8; 16];
+    let last_addr = match locals.checked_add((lcnt - 1) * 16) {
+        Some(a) => a,
+        None => return false,
+    };
+    read_bytes(locals, &mut first) && read_bytes(last_addr, &mut last)
+}
+
+/// Validates a live RAGE9 `grmShader*` using real `VirtualQuery` (`viper::native_vehicle::is_readable`,
+/// bypassing `TRUST_LIVE` so freed/rebuilt shader pointers can NEVER slip past during texture bind).
+pub(crate) fn validate_live_shader(sh: usize) -> bool {
+    validate_live_shader_with(sh, &|addr, dst| {
+        if !is_canonical_user_ptr(addr) || !viper::native_vehicle::is_readable(addr, dst.len()) {
+            return false;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
+    })
+}
+
+/// Pure, testable validator for a live RAGE9 `grmShaderGroup*` before ANY call into
+/// `bind_shader_group_textures`, `bind_shader_group_texture_hashes`, `sg_diffuse_shader`, or
+/// `ped_tex::apply` (all of which walk every shader in `sg` and invoke `grcEffectVars_LookupVar`).
+pub(crate) fn validate_live_shader_group_with(
+    sg: usize,
+    read_bytes: &impl Fn(usize, &mut [u8]) -> bool,
+) -> bool {
+    if !is_canonical_user_ptr(sg) {
+        return false;
+    }
+    let mut sg_hdr = [0u8; 0x20];
+    if !read_bytes(sg, &mut sg_hdr) {
+        return false;
+    }
+    let sh_arr = u64::from_le_bytes(sg_hdr[nm::SG_SHADERS..nm::SG_SHADERS + 8].try_into().unwrap()) as usize;
+    let sh_cnt = u16::from_le_bytes(sg_hdr[nm::SG_COUNT..nm::SG_COUNT + 2].try_into().unwrap()) as usize;
+    if sh_cnt == 0 || sh_cnt > 64 || !is_canonical_user_ptr(sh_arr) {
+        return false;
+    }
+    let mut valid_shaders = 0usize;
+    for si in 0..sh_cnt {
+        let mut sh_buf = [0u8; 8];
+        let Some(slot_addr) = sh_arr.checked_add(si * 8) else {
+            return false;
+        };
+        if !read_bytes(slot_addr, &mut sh_buf) {
+            return false;
+        }
+        let sh = u64::from_le_bytes(sh_buf) as usize;
+        if sh == 0 {
+            continue;
+        }
+        if !validate_live_shader_with(sh, read_bytes) {
+            return false;
+        }
+        valid_shaders += 1;
+    }
+    valid_shaders > 0
+}
+
+/// Pure, testable reader for a live RAGE9 `grmShaderGroup*`'s `(grmShader*, grcInstanceData*)`
+/// pairs during texture-drift upkeep walks.
+///
+/// Validates EVERY pointer in the chain (`sg` -> `sh_arr` -> `sh` -> `data` at `sh + 0x10`)
+/// before dereferencing, and rejects garbage `sh_cnt > 64` (instead of clamping to 64).
+/// Prevents `0xc0000005` crashes when an inactive protagonist's `grmShaderGroup*` is recycled
+/// during character switching while `outfit_unchanged` is still `true` (e.g. `r12 = 0x3e800000000`
+/// passing `plausible()` and faulting at `[r12 + 0x10] = 0x3e800000010`).
+pub(crate) fn read_live_shader_data_entries_with(
+    sg: usize,
+    read_bytes: &impl Fn(usize, &mut [u8]) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if !is_canonical_user_ptr(sg) {
+        return out;
+    }
+    let mut sg_hdr = [0u8; 0x20];
+    if !read_bytes(sg, &mut sg_hdr) {
+        return out;
+    }
+    let sh_arr =
+        u64::from_le_bytes(sg_hdr[nm::SG_SHADERS..nm::SG_SHADERS + 8].try_into().unwrap()) as usize;
+    let sh_cnt =
+        u16::from_le_bytes(sg_hdr[nm::SG_COUNT..nm::SG_COUNT + 2].try_into().unwrap()) as usize;
+    if sh_cnt == 0 || sh_cnt > 64 || !is_canonical_user_ptr(sh_arr) {
+        return out;
+    }
+    let Some(arr_bytes) = sh_cnt.checked_mul(8) else {
+        return out;
+    };
+    let mut arr_probe = [0u8; 8];
+    let Some(last_slot) = sh_arr.checked_add(arr_bytes - 8) else {
+        return out;
+    };
+    if !read_bytes(sh_arr, &mut arr_probe) || !read_bytes(last_slot, &mut arr_probe) {
+        return out;
+    }
+    for si in 0..sh_cnt {
+        let Some(slot_addr) = sh_arr.checked_add(si * 8) else {
+            break;
+        };
+        let mut sh_buf = [0u8; 8];
+        if !read_bytes(slot_addr, &mut sh_buf) {
+            continue;
+        }
+        let sh = u64::from_le_bytes(sh_buf) as usize;
+        if !is_canonical_user_ptr(sh) {
+            continue;
+        }
+        let mut sh_hdr = [0u8; 0x30];
+        if !read_bytes(sh, &mut sh_hdr) {
+            continue;
+        }
+        let data =
+            u64::from_le_bytes(sh_hdr[nm::SHADER_DATA..nm::SHADER_DATA + 8].try_into().unwrap())
+                as usize;
+        if !is_canonical_user_ptr(data) {
+            continue;
+        }
+        let mut data_hdr = [0u8; 0x30];
+        if !read_bytes(data, &mut data_hdr) {
+            continue;
+        }
+        out.push((sh, data));
+    }
+    out
+}
+
+/// Live wrapper for [`read_live_shader_data_entries_with`] using `is_canonical_user_ptr` +
+/// `viper::native_vehicle::is_readable` (bypasses `TRUST_LIVE` so freed/recycled shaders during
+/// character switch can NEVER fault on `[sh + 0x10]`).
+pub(crate) fn read_live_shader_data_entries(sg: usize) -> Vec<(usize, usize)> {
+    read_live_shader_data_entries_with(sg, &|addr, dst| {
+        if !is_canonical_user_ptr(addr) || !viper::native_vehicle::is_readable(addr, dst.len()) {
+            return false;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
+    })
+}
+
+/// Validates a live RAGE9 `grmShaderGroup*` using real `VirtualQuery` (bypasses `TRUST_LIVE`).
+pub(crate) fn validate_live_shader_group(sg: usize) -> bool {
+    validate_live_shader_group_with(sg, &|addr, dst| {
+        if !is_canonical_user_ptr(addr) || !viper::native_vehicle::is_readable(addr, dst.len()) {
+            return false;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        true
+    })
+}
+
 /// Replaces `*(rdp + RD_SKIN_REMAP_BUF)` with a freshly allocated native RAGE9 `R16_UINT`
 /// `sgaBuffer*` created by `sga::CreateBuffer` (`0x140AD0AD0`) holding the patched remap table,
 /// updates `*(dh + DH_SKIN_CTX_REMAP_BUF)` if it cached `orig_a8`, and restores `orig_a8`'s CPU
@@ -952,7 +1320,7 @@ pub(crate) unsafe fn install_native_skin_remap_buffer(
     if !rd_ptr_readable(rdp, 0xC8) || !sga_u16_writable(rdp + RD_SKIN_REMAP_BUF, 8) {
         return None;
     }
-    if saved_bufs.iter().any(|&(r, _, _)| r == rdp) {
+    if has_live_native_skin_remap(saved_bufs, rdp) {
         return None;
     }
     let orig_a8 = rd::<usize>(rdp + RD_SKIN_REMAP_BUF);
@@ -1000,53 +1368,57 @@ pub(crate) unsafe fn install_native_skin_remap_buffer(
         }
     }
     *u16_backup = keep_bk;
-    saved_bufs.push((rdp, orig_a8, new_a8));
+    record_native_skin_remap(saved_bufs, rdp, orig_a8, new_a8);
     Some((orig_a8, new_a8, elem_cnt * 2))
 }
 
 /// Restores native `RD_SKIN_REMAP_BUF` swaps cleanly:
-/// - `same_rd == true`: restores `*(rdp + 0xA8) = orig_a8` (and `*(dh + 0x240)` if `== new_a8`),
-///   then queues `new_a8` for frame-safe deferred deletion via `0x1400F9E50`.
-/// - `same_rd == false`: `CPedRenderData` was rebuilt & already deferred-deleted `new_a8`, so we
-///   never touch `new_a8` and instead queue our unreferenced `orig_a8` for deferred deletion!
+/// - `same_rd && *(rdp + 0xA8) == new_a8`: restores `*(rdp + 0xA8) = orig_a8` (and `*(dh + 0x240)`
+///   if `== new_srv`), then queues `new_a8` for frame-safe deferred deletion via `0x1400F9E50`.
+/// - Otherwise (`!same_rd` OR RAGE9 already replaced `*(rdp + 0xA8)` in-place via
+///   `CPedRenderData_BuildSkinRemap`): RAGE9 ALREADY deferred-deleted `new_a8`, so we MUST NEVER
+///   touch or double-delete `new_a8` and instead queue our unreferenced `orig_a8`!
 pub(crate) unsafe fn restore_native_skin_remap_buffers(
     dh: usize,
     same_rd: bool,
     saved_bufs: &mut Vec<(usize, usize, usize)>,
 ) {
     for (rdp, orig_a8, new_a8) in saved_bufs.drain(..) {
-        if new_a8 == 0 || orig_a8 == 0 {
-            // The game replaced our remap buffer (and deleted it): nothing of ours to undo.
-            continue;
-        }
-        if same_rd {
-            if rd_ptr_readable(rdp, 0xB0)
-                && sga_u16_writable(rdp + RD_SKIN_REMAP_BUF, 8)
-                && rd::<usize>(rdp + RD_SKIN_REMAP_BUF) == new_a8
-            {
-                wr::<usize>(rdp + RD_SKIN_REMAP_BUF, orig_a8);
-            }
-            let orig_srv = if rd_ptr_readable(orig_a8, nm::SGA_BUF_VIEW + 8) {
-                rd::<usize>(orig_a8 + nm::SGA_BUF_VIEW)
-            } else {
-                0
-            };
-            let new_srv = if rd_ptr_readable(new_a8, nm::SGA_BUF_VIEW + 8) {
-                rd::<usize>(new_a8 + nm::SGA_BUF_VIEW)
-            } else {
-                0
-            };
-            if plausible(dh)
-                && orig_srv != 0
-                && new_srv != 0
-                && sga_u16_writable(dh + DH_SKIN_CTX_REMAP_BUF, 8)
-                && rd::<usize>(dh + DH_SKIN_CTX_REMAP_BUF) == new_srv
-            {
-                wr::<usize>(dh + DH_SKIN_CTX_REMAP_BUF, orig_srv);
-            }
-            let _ = sga_flush::deferred_delete_sga_buffer(new_a8);
+        let cur_a8 = if same_rd
+            && rd_ptr_readable(rdp, 0xB0)
+            && sga_u16_writable(rdp + RD_SKIN_REMAP_BUF, 8)
+        {
+            rd::<usize>(rdp + RD_SKIN_REMAP_BUF)
         } else {
-            let _ = sga_flush::deferred_delete_sga_buffer(orig_a8);
+            0
+        };
+        match classify_skin_buf_restore(same_rd, cur_a8, orig_a8, new_a8) {
+            SkinBufRestoreAction::Skip => {}
+            SkinBufRestoreAction::RestoreOrigAndFreeNew => {
+                wr::<usize>(rdp + RD_SKIN_REMAP_BUF, orig_a8);
+                let orig_srv = if rd_ptr_readable(orig_a8, nm::SGA_BUF_VIEW + 8) {
+                    rd::<usize>(orig_a8 + nm::SGA_BUF_VIEW)
+                } else {
+                    0
+                };
+                let new_srv = if rd_ptr_readable(new_a8, nm::SGA_BUF_VIEW + 8) {
+                    rd::<usize>(new_a8 + nm::SGA_BUF_VIEW)
+                } else {
+                    0
+                };
+                if plausible(dh)
+                    && orig_srv != 0
+                    && new_srv != 0
+                    && sga_u16_writable(dh + DH_SKIN_CTX_REMAP_BUF, 8)
+                    && rd::<usize>(dh + DH_SKIN_CTX_REMAP_BUF) == new_srv
+                {
+                    wr::<usize>(dh + DH_SKIN_CTX_REMAP_BUF, orig_srv);
+                }
+                let _ = sga_flush::deferred_delete_sga_buffer(new_a8);
+            }
+            SkinBufRestoreAction::FreeOrphanedOrigOnly => {
+                let _ = sga_flush::deferred_delete_sga_buffer(orig_a8);
+            }
         }
     }
 }
@@ -1145,12 +1517,25 @@ pub(crate) fn is_sparse_outfit(room_tris: usize, total_tris: usize) -> bool {
     room_tris < SPARSE_ROOM_TRIS && room_tris * 100 < total_tris * MIN_ROOM_PERCENT
 }
 
-/// A part whose shader has no DiffuseTex: it draws the custom model with the garment's own colour
-/// texture (white on Lucia's head accessories, white on Jason's body), so it is only used when the
-/// other parts can't hold the model. `tex_cnt` is kept for the log.
+/// A part whose shader has no DiffuseTex: hair/groom/cloth-overlay accessories (Lucia's
+/// `comp[15, 17, 19, 20, 21]`, `tex_cnt=3`, `bmask=0xff01..0xff0b`, `meta_ab=[*, 0xd0]`,
+/// `mask=0x2f7330211`, `cloth != 0`) are never safe avatar hosts. `tex_cnt` is kept for the log.
 pub(crate) fn is_weak_host(has_diff: bool, tex_cnt: usize) -> bool {
     let _ = tex_cnt;
     !has_diff
+}
+
+/// Returns `true` whenever `diff_sh=None` (weak) components must be excluded from avatar host
+/// selection. Previously we fell back to weak hosts whenever `strong_room * 4 < total_tris * 3`,
+/// which caused dense 59k-tri models (`FemNardoV3.vrm`) on Lucia (`strong_room ≈ 38k`) to pull in
+/// `comp[15, 17, 19, 20, 21]` (`diff_sh=None`, `bmask=0xff01..0xff0b`, `meta_ab=[*, 0xd0/0xd6]`,
+/// `mask=0x2f7330211`, `cloth != 0`) and crash RAGE9's renderer on the very first draw frame!
+/// Always exclude `diff_sh=None` hosts unless an explicit debug `NATIVE_HOSTS_MASK` override is
+/// active — dense models simplify cleanly onto the valid `DiffuseTex` (`0x7f01`) hosts instead,
+/// and truly bare outfits (`strong_room < 8000`) trigger `ROOM_TOO_SMALL` so the ped is dressed.
+#[inline]
+pub(crate) fn should_skip_weak_hosts(weak_non_empty: bool, allowed_mask: u64) -> bool {
+    weak_non_empty && allowed_mask == 0
 }
 
 /// Bit `i` set for every host component `i` below 64.
@@ -2057,10 +2442,15 @@ pub struct EnhancedAvatarSwap {
     /// texture walk, and the last differing copy logged (diagnostic for the holes after a rifle
     /// is holstered: does the game change the block the hosts borrow?).
     lender_block0: Option<[u8; 0x80]>,
-    /// The draw-time shader-group table last given to `ped_tex` (`(drawable, entry SG, lender SG)`).
-    sg_map_last: Vec<(usize, usize, usize)>,
+    /// The draw-time shader-group & cloned-drawable table last given to `ped_tex`
+    /// (`(drawable, entry SG, lender SG, cloned_drw, expected_entry)`).
+    sg_map_last: Vec<(usize, usize, usize, usize, usize)>,
+    /// Per-ped isolated cloned drawables (zero mutation to shared streamed drawables used by NPCs
+    /// like Brian/Donnie who share Jason's body/clothing drawables!).
+    cloned_drws: Vec<crate::body_packs::ClonedHostDrawable>,
     lender_block_logged: Option<[u8; 0x80]>,
     saved_bucket_masks: Vec<(usize, [u32; 4])>,
+    saved_model_masks: Vec<(usize, u8)>,
     saved_hidden_masks: Vec<(usize, [u32; 2])>,
     saved_comp_flags: Vec<(usize, u8)>,
     saved_geom_shaders: Vec<(usize, u16)>,
@@ -2130,6 +2520,16 @@ pub struct EnhancedAvatarSwap {
     pending_neutral: [Option<RuntimeTexture>; 3],
     /// Owned `ped_standard_emissive_layer` `grmShader*` (only created for avatars with glTF emission).
     custom_emissive_shader: Option<usize>,
+    /// Private cloned `grmShaderGroup` + `m_Shaders` array pointing exclusively to
+    /// `custom_emissive_shader`, routed ONLY to this ped's emissive host(s) via
+    /// `ped_tex::get_comp_hook` (`target_sg`) and `ClonedHostDrawable::set_shader_group`.
+    /// Zero game-owned `grmShaderGroup`s (including shared `DwdStore` `orig_drw->m_ShaderGroup`)
+    /// are mutated, eliminating emissive leaks onto nearby NPCs.
+    cloned_emissive_sg: Option<crate::emissive::ClonedEmissiveShaderGroup>,
+    /// Subset of `hosts` that actually carry emissive geometry (isolated from non-emissive body
+    /// hosts whenever the model has both emissive and non-emissive materials so the body stays on
+    /// native `ped_standard` / `ped_standard_skin` for crisp, glitch-free shadows).
+    emissive_hosts: Vec<usize>,
     /// Original `(sg_shader_slot_addr, orig_grm_shader_ptr)` pairs saved before swapping in
     /// `custom_emissive_shader`, restored cleanly before `shader_guard.restore()`.
     saved_sg_shaders: Vec<(usize, usize)>,
@@ -2266,13 +2666,22 @@ impl SlotCache {
     /// The shader's sampler slots. `shader` must be live (a group the ped draws with now); a
     /// new shader or a changed effect is looked up once, then reused.
     pub(crate) fn slots(&mut self, shader: usize) -> [Option<u16>; PED_SAMPLER_HASHES.len()] {
+        if !is_canonical_user_ptr(shader) {
+            return [None; PED_SAMPLER_HASHES.len()];
+        }
         let tpl = unsafe { rd::<usize>(shader + nm::SHADER_TEMPLATE) };
-        let eff = if plausible(tpl) { unsafe { rd::<usize>(tpl) } } else { 0 };
+        let eff = if is_canonical_user_ptr(tpl) { unsafe { rd::<usize>(tpl) } } else { 0 };
+        if !is_canonical_user_ptr(eff) {
+            return [None; PED_SAMPLER_HASHES.len()];
+        }
         if let Some(e) = self.entries.iter().find(|e| e.0 == shader && e.1 == eff) {
             return e.2;
         }
+        if !validate_live_shader(shader) {
+            return [None; PED_SAMPLER_HASHES.len()];
+        }
         let mut slots = [None; PED_SAMPLER_HASHES.len()];
-        // A shader of a group the ped draws with now: the game's own lookup, no system calls.
+        // Validated live shader: safe to resolve via `grcEffect::LookupVar` once, then cached.
         for (k, &h) in PED_SAMPLER_HASHES.iter().enumerate() {
             slots[k] = viper::native_mesh::shader_var_slot(shader, h, VAR_TYPE_TEXTURE);
         }
@@ -2396,7 +2805,7 @@ pub(crate) fn collect_sg_texture_hashes(sg: usize) -> Vec<u32> {
 pub(crate) fn inspect_sg_summary(sgs: &[usize]) -> (bool, usize, bool) {
     const SKIN_MARKERS: [u32; 3] = [0x5078_6037, 0xF758_9342, 0x7190_CD19];
     for &sg in sgs {
-        if !plausible(sg) || !crate::live_ptrs::is_readable(sg, 0x20) {
+        if !validate_live_shader_group(sg) {
             continue;
         }
         let has_diff = sg_diffuse_shader(sg).is_some();
@@ -2451,6 +2860,9 @@ fn bind_alt_diffuse_or_shine2(
     shine2_zero: Option<usize>,
     backup: &mut ShaderTextureBackup,
 ) -> usize {
+    if !validate_live_shader_group(sg) {
+        return 0;
+    }
     let target = if sg_diffuse_shader(sg).is_some() {
         match shine2_zero {
             Some(z) => z,
@@ -2614,12 +3026,102 @@ pub(crate) fn apply_bind_yaw_deg(
     }
 }
 
+fn md_per_tri(a: &GlbAsset) -> f32 {
+    let tris = (a.indices.len() / 3).max(1);
+    let pack = NativeMeshPack::from_glb(a, |_| 0);
+    build_rage_meshlet_buf(&pack).map_or(6.2, |(w, _)| (w.len() * 4) as f32 / tris as f32)
+}
+
+/// Cached CPU-built multi-material UV atlas + opaque-alpha diffuse + normal/emissive maps +
+/// meshlet density (`md_per_tri`) for a `.glb`/`.vrm` avatar so cutscene pauses and outfit
+/// rebuilds re-install in-game without re-reading the file or re-decoding 2048x2048 PNGs!
+pub struct PrebuiltAvatarAtlas {
+    pub atlas_asset: GlbAsset,
+    pub baked_diffuse: Option<(u32, u32, Vec<u8>)>,
+    pub baked_normal: Option<(u32, u32, Vec<u8>)>,
+    pub baked_emissive: Option<(u32, u32, Vec<u8>)>,
+    pub emissive_material_flags: Vec<bool>,
+    pub emissive_tile_cells: Vec<[f32; 4]>,
+    pub cached_mpt0: f32,
+}
+
+/// Builds a reusable [`PrebuiltAvatarAtlas`] (multi-material UV atlas, PNG decode, opaque diffuse
+/// alpha fix, and meshlet density estimate) once per `.glb`/`.vrm` file.
+pub fn build_avatar_atlas(
+    raw_asset: &GlbAsset,
+    sidecar_baked: Option<(u32, u32, &[u8])>,
+    blend_hints: &[bool],
+    emissive_mats: &[crate::emissive::GlbEmissiveMat],
+) -> PrebuiltAvatarAtlas {
+    let (atlas_asset, mut baked_diffuse, baked_normal, baked_emissive, emissive_material_flags, emissive_tile_cells) = if let Some((w, h, px)) = sidecar_baked {
+        (raw_asset.clone(), Some((w, h, px.to_vec())), None, None, Vec::new(), Vec::new())
+    } else {
+        let atlas = tex_atlas::build_material_atlas_with_blend_and_emissive(raw_asset, blend_hints, emissive_mats);
+        if atlas.skipped_overlay_materials > 0 {
+            viper::log!(
+                "model-replacement: skipped {} transparent overlay material(s) ({} tris: {:?}) so cornea/glass shells don't occlude eyes",
+                atlas.skipped_overlay_materials,
+                atlas.skipped_overlay_tris,
+                atlas.skipped_overlay_names,
+            );
+        }
+        for note in &atlas.material_notes {
+            viper::log!("model-replacement:   material {note}");
+        }
+        if atlas.material_count > 1 {
+            if let Some((w, h, _)) = atlas.diffuse {
+                viper::log!(
+                    "model-replacement: built multi-material UV atlas {w}x{h} ({} materials, {} decoded textures, {}x{} grid, +{} seam verts, normal_atlas={}, emissive_atlas={})",
+                    atlas.material_count,
+                    atlas.decoded_textures,
+                    atlas.grid_side,
+                    atlas.grid_side,
+                    atlas.split_verts,
+                    atlas.normal.is_some(),
+                    atlas.emissive.is_some(),
+                );
+            }
+        } else if let Some((w, h, _)) = atlas.diffuse {
+            viper::log!(
+                "model-replacement: decoded single-material texture {w}x{h} (normal={}, emissive={})",
+                atlas.normal.is_some(),
+                atlas.emissive.is_some(),
+            );
+        }
+        (
+            atlas.asset,
+            atlas.diffuse,
+            atlas.normal,
+            atlas.emissive,
+            atlas.emissive_material_flags,
+            atlas.emissive_tile_cells,
+        )
+    };
+    if let Some((w, h, ref mut px)) = baked_diffuse {
+        let raised = force_opaque_rgba8_alpha(px);
+        if raised > 0 {
+            viper::log!("model-replacement: forced opaque diffuse alpha on {raised} pixel(s) ({w}x{h})");
+        }
+    }
+    let cached_mpt0 = md_per_tri(&atlas_asset);
+    PrebuiltAvatarAtlas {
+        atlas_asset,
+        baked_diffuse,
+        baked_normal,
+        baked_emissive,
+        emissive_material_flags,
+        emissive_tile_cells,
+        cached_mpt0,
+    }
+}
+
 impl EnhancedAvatarSwap {
     /// Installs `raw_asset` onto `ped` with multi-material UV atlas, T-pose->A-pose rest-pose
     /// retargeting, per-host Rockstar-sorted `own_palette` skinning (`cost = 0.0`), 4-layer
     /// `sga_flush`, and full 12-sampler ped shader overlay neutralization.
     ///
     /// Returns `Err(reason)` if no compatible host components fit so the caller can fall back.
+    #[allow(dead_code)]
     pub fn install(
         g: &Game<'_>,
         ped: &Ped<'_>,
@@ -2634,50 +3136,36 @@ impl EnhancedAvatarSwap {
         pre_hide: Option<&crate::hide_original::PreHide>,
         morph_bank: Option<&crate::morph_targets::MorphBank>,
     ) -> Result<Self, String> {
+        let prebuilt = build_avatar_atlas(raw_asset, sidecar_baked, blend_hints, emissive_mats);
+        Self::install_prebuilt(g, ped, &prebuilt, tex_name, facing, is_vrm0, match_joints, pre_hide, morph_bank)
+    }
+
+    /// Installs a cached [`PrebuiltAvatarAtlas`] onto `ped` without re-decoding PNGs, re-baking
+    /// UV texture atlases, or recomputing `md_per_tri`.
+    pub fn install_prebuilt(
+        g: &Game<'_>,
+        ped: &Ped<'_>,
+        prebuilt: &PrebuiltAvatarAtlas,
+        tex_name: &str,
+        facing: FacingMode,
+        is_vrm0: bool,
+        match_joints: bool,
+        pre_hide: Option<&crate::hide_original::PreHide>,
+        morph_bank: Option<&crate::morph_targets::MorphBank>,
+    ) -> Result<Self, String> {
+        // Cache VirtualQuery regions across the entire install (matching `body_packs.rs`) so
+        // VODKA/LARP doesn't burn ~3,900 uncached VirtualQueryEx syscalls (~4-6 s stall per ped!).
+        let _region_cache = crate::live_ptrs::ScopedRegionCacheGuard::enter();
         let dh = ped_draw_handler(ped);
         let skel = ped_skeleton(ped);
         if !plausible(dh) || !plausible(skel) {
             return Err(format!("the character has no drawable or skeleton yet (dh={dh:#x} skel={skel:#x})"));
         }
 
-        // 1. Build multi-material UV atlas (unless caller provided an explicit `<stem>.tex` sidecar).
-        let (atlas_asset, mut baked_diffuse, baked_normal, baked_emissive) = if let Some((w, h, px)) = sidecar_baked {
-            (raw_asset.clone(), Some((w, h, px.to_vec())), None, None)
-        } else {
-            let atlas = tex_atlas::build_material_atlas_with_blend_and_emissive(raw_asset, blend_hints, emissive_mats);
-            if atlas.skipped_overlay_materials > 0 {
-                viper::log!(
-                    "model-replacement: skipped {} transparent overlay material(s) ({} tris: {:?}) so cornea/glass shells don't occlude eyes",
-                    atlas.skipped_overlay_materials,
-                    atlas.skipped_overlay_tris,
-                    atlas.skipped_overlay_names,
-                );
-            }
-            for note in &atlas.material_notes {
-                viper::log!("model-replacement:   material {note}");
-            }
-            if atlas.material_count > 1 {
-                if let Some((w, h, _)) = atlas.diffuse {
-                    viper::log!(
-                        "model-replacement: built multi-material UV atlas {w}x{h} ({} materials, {} decoded textures, {}x{} grid, +{} seam verts, normal_atlas={}, emissive_atlas={})",
-                        atlas.material_count,
-                        atlas.decoded_textures,
-                        atlas.grid_side,
-                        atlas.grid_side,
-                        atlas.split_verts,
-                        atlas.normal.is_some(),
-                        atlas.emissive.is_some(),
-                    );
-                }
-            } else if let Some((w, h, _)) = atlas.diffuse {
-                viper::log!(
-                    "model-replacement: decoded single-material texture {w}x{h} (normal={}, emissive={})",
-                    atlas.normal.is_some(),
-                    atlas.emissive.is_some(),
-                );
-            }
-            (atlas.asset, atlas.diffuse, atlas.normal, atlas.emissive)
-        };
+        let atlas_asset = &prebuilt.atlas_asset;
+        let baked_diffuse = prebuilt.baked_diffuse.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+        let baked_normal = prebuilt.baked_normal.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+        let baked_emissive = prebuilt.baked_emissive.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
 
         // 2. Resolve GLB joints -> GTA VI skeleton bone IDs, collapse `FACIAL_*` onto `SKEL_Head`
         //    (preventing tongue/jaw/eye lever-arm detachment!), and fit rigid `GlbToBind`.
@@ -2978,11 +3466,6 @@ impl EnhancedAvatarSwap {
                 && !(skip_weak.get() && is_weak_host(cands[ci].has_diff, cands[ci].tex_cnt))
         };
 
-        let md_per_tri = |a: &GlbAsset| -> f32 {
-            let tris = (a.indices.len() / 3).max(1);
-            let pack = NativeMeshPack::from_glb(a, |_| 0);
-            build_rage_meshlet_buf(&pack).map_or(6.2, |(w, _)| (w.len() * 4) as f32 / tris as f32)
-        };
         let budgets = |mpt: f32, vpt: f32, scale: &[f32]| -> Vec<usize> {
             (0..cands.len())
                 .map(|ci| {
@@ -2999,15 +3482,15 @@ impl EnhancedAvatarSwap {
 
         // 4. Simplify only if the avatar exceeds total available room across all host components.
         let total_tris = atlas_asset.indices.len() / 3;
-        let mpt0 = md_per_tri(&atlas_asset);
+        let mpt0 = prebuilt.cached_mpt0;
         let vpt0 = atlas_asset.positions.len() as f32 / total_tris.max(1) as f32;
         let all_room: usize = budgets(mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
         skip_weak.set(true);
         let strong_room: usize = budgets(mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
         let weak: Vec<usize> = cands.iter().filter(|c| is_weak_host(c.has_diff, c.tex_cnt)).map(|c| c.idx).collect();
-        let room_tris = if !weak.is_empty() && strong_room * 4 >= total_tris * 3 {
+        let room_tris = if should_skip_weak_hosts(!weak.is_empty(), allowed) {
             viper::log!(
-                "model-replacement: not using part(s) comp{weak:?} as hosts (no DiffuseTex shader; they drew the model with their garment texture)"
+                "model-replacement: not using part(s) comp{weak:?} as hosts (no DiffuseTex shader; hair/overlay components are excluded so dense models simplify onto valid DiffuseTex hosts)"
             );
             strong_room
         } else {
@@ -3023,8 +3506,37 @@ impl EnhancedAvatarSwap {
         }
         let mut install_note = String::new();
         let simplified_holder;
-        let work_asset: &GlbAsset = if total_tris > room_tris && room_tris > 0 {
-            let target = (room_tris * 9) / 10;
+        let emissive_iso_target: Option<usize> = if baked_emissive.is_some() {
+            let raw_em_flags = crate::emissive::classify_emissive_triangles(
+                &atlas_asset.indices,
+                &atlas_asset.triangle_materials,
+                &atlas_asset.uvs,
+                &prebuilt.emissive_material_flags,
+                &prebuilt.emissive_tile_cells,
+            );
+            let raw_em_tris = raw_em_flags.iter().filter(|&&e| e).count();
+            let raw_non_em_tris = raw_em_flags.len().saturating_sub(raw_em_tris);
+            if raw_em_tris > 0 && raw_non_em_tris > 0 {
+                let raw_budgets = budgets(mpt0, vpt0, &vec![1.0; cands.len()]);
+                let eligible: Vec<bool> = cands.iter().map(|c| c.has_diff && !c.sgs.is_empty()).collect();
+                crate::emissive::effective_simplify_target_for_emissive_isolation(
+                    &raw_budgets,
+                    &eligible,
+                    raw_em_tris,
+                    raw_non_em_tris,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let work_asset: &GlbAsset = if (total_tris > room_tris && room_tris > 0) || emissive_iso_target.is_some() {
+            let default_target = if room_tris > 0 { (room_tris * 9) / 10 } else { total_tris };
+            let target = match emissive_iso_target {
+                Some(t) => t.min(default_target),
+                None => default_target,
+            };
             let follow: Vec<u32> = targets.iter().map(|t| t.map_or(u32::MAX, |t| t as u32)).collect();
             simplified_holder = atlas_asset.simplified(target, &follow);
             install_note = format!(
@@ -3189,22 +3701,48 @@ impl EnhancedAvatarSwap {
         };
         let flip = map.mirrors() != native_mesh::NATIVE_FLIP_WINDING.load(core::sync::atomic::Ordering::Relaxed);
 
-        // 6. Group triangles by dominant bone & assign to lowest-cost (own_palette `cost = 0.0`!) hosts.
+        // 6. Group triangles by `(dominant_bone, is_emissive)` & assign to lowest-cost
+        //    (own_palette `cost = 0.0`!) hosts. For partial-emissive models (e.g. emissive eyes on
+        //    a non-emissive furry/human body), isolate emissive triangles onto dedicated host
+        //    component(s) so all non-emissive body/head/ears/limbs keep native `ped_standard` /
+        //    `ped_standard_skin` for crisp, glitch-free shadows!
         let tri_count = work_asset.indices.len() / 3;
-        let mut group_of_bone: Vec<(u32, usize)> = Vec::new();
+        let tri_emissive: Vec<bool> = if baked_emissive.is_some() {
+            crate::emissive::classify_emissive_triangles(
+                &work_asset.indices,
+                &work_asset.triangle_materials,
+                &work_asset.uvs,
+                &prebuilt.emissive_material_flags,
+                &prebuilt.emissive_tile_cells,
+            )
+        } else {
+            vec![false; tri_count]
+        };
+        let em_tris_total = tri_emissive.iter().filter(|&&e| e).count();
+        let non_em_tris_total = tri_count.saturating_sub(em_tris_total);
+        let emissive_host_eligible: Vec<bool> =
+            cands.iter().map(|c| c.has_diff && !c.sgs.is_empty()).collect();
+
+        let mut group_of_bone: Vec<((u32, bool), usize)> = Vec::new();
         let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut group_is_em: Vec<bool> = Vec::new();
         let mut group_cost: Vec<Vec<f32>> = Vec::new();
         let mut group_stock_cost: Vec<Vec<f32>> = Vec::new();
         for (ti, t) in work_asset.indices.chunks_exact(3).enumerate() {
-            let key = targets
-                .get(wsorted[t[0] as usize].1[0] as usize)
-                .copied()
-                .flatten()
-                .map_or(u32::MAX, |b| b as u32);
+            let is_em = tri_emissive.get(ti).copied().unwrap_or(false);
+            let key = (
+                targets
+                    .get(wsorted[t[0] as usize].1[0] as usize)
+                    .copied()
+                    .flatten()
+                    .map_or(u32::MAX, |b| b as u32),
+                is_em,
+            );
             let gi = match group_of_bone.iter().find(|(b, _)| *b == key) {
                 Some(&(_, g)) => g,
                 None => {
                     groups.push(Vec::new());
+                    group_is_em.push(is_em);
                     group_cost.push(vec![0.0; cands.len()]);
                     group_stock_cost.push(vec![0.0; cands.len()]);
                     group_of_bone.push((key, groups.len() - 1));
@@ -3231,8 +3769,15 @@ impl EnhancedAvatarSwap {
 
         // Assign groups greedily: prefer hosts whose native `stock_pal` ALREADY covers the bone
         // group (minimizing `diff`), then `own_palette` (`cost == 0.0`) hosts in clean-host rank
-        // order, then cheapest related hosts!
+        // order, then cheapest related hosts! When `em_partition` is active, emissive and
+        // non-emissive groups are strictly assigned to disjoint host sets.
         let assign_groups_priority = |budget: &[usize]| -> Option<Vec<usize>> {
+            let em_partition = crate::emissive::plan_emissive_host_partition(
+                budget,
+                &emissive_host_eligible,
+                em_tris_total,
+                non_em_tris_total,
+            );
             let mut left = budget.to_vec();
             let mut tri_host = vec![usize::MAX; tri_count];
             let mut order: Vec<usize> = (0..groups.len()).collect();
@@ -3240,7 +3785,15 @@ impl EnhancedAvatarSwap {
 
             for g in order {
                 let tris = &groups[g];
-                let mut by_pref: Vec<usize> = (0..cands.len()).filter(|&h| left[h] > 0).collect();
+                let g_em = group_is_em[g];
+                let mut by_pref: Vec<usize> = (0..cands.len())
+                    .filter(|&h| {
+                        left[h] > 0
+                            && em_partition
+                                .as_ref()
+                                .is_none_or(|part| part[h] == g_em)
+                    })
+                    .collect();
                 by_pref.sort_by(|&a, &b| {
                     let ca = group_cost[g][a];
                     let cb = group_cost[g][b];
@@ -3298,6 +3851,7 @@ impl EnhancedAvatarSwap {
             /// vertices, fed into `patch_rd_gpu_skin_remap` (`*(rd+0xA8)` + `*(rd+0xB0)`).
             slot_bones: Vec<(usize, u16)>,
             worst_cost: f32,
+            has_emissive_tris: bool,
             morph: Option<crate::morph_targets::PartMorphData>,
         }
 
@@ -3308,7 +3862,11 @@ impl EnhancedAvatarSwap {
             comps: Vec<usize>,
         }
 
-        let mpt = md_per_tri(work_asset);
+        let mpt = if install_note.is_empty() {
+            prebuilt.cached_mpt0
+        } else {
+            md_per_tri(work_asset)
+        };
         let vpt = n as f32 / tri_count.max(1) as f32;
         let mut scale = vec![1.0f32; cands.len()];
         let mut built_parts: Vec<BuiltPart> = Vec::new();
@@ -3329,12 +3887,19 @@ impl EnhancedAvatarSwap {
             let mut pal_groups: Vec<PalGroup> = Vec::new();
 
             for (ci, cand) in cands.iter().enumerate() {
+                let mut part_has_emissive = false;
                 let tris: Vec<[u32; 3]> = work_asset
                     .indices
                     .chunks_exact(3)
+                    .enumerate()
                     .zip(&tri_host)
                     .filter(|(_, &h)| h == ci)
-                    .map(|(t, _)| [t[0], t[1], t[2]])
+                    .map(|((ti, t), _)| {
+                        if tri_emissive.get(ti).copied().unwrap_or(false) {
+                            part_has_emissive = true;
+                        }
+                        [t[0], t[1], t[2]]
+                    })
                     .collect();
                 if tris.is_empty() {
                     continue;
@@ -3489,9 +4054,10 @@ impl EnhancedAvatarSwap {
                     overflow = true;
                     continue;
                 };
-                // NOTE: keep `build_native_vb`'s default tangent frame on `avatar_swap` while
-                // `FLAT_NORMAL_RGBA` is bound so mirrored UV seams never develop dark bands.
-                if baked_emissive.is_some() {
+                if baked_normal.is_some() {
+                    patch_vb_uv_tangents(&mut vb, &tpl, &p_vs, &p_n, &p_uv, &local_idx);
+                }
+                if baked_emissive.is_some() && part_has_emissive {
                     crate::emissive::enable_vb_emissive_ch25_alpha(&mut vb, &tpl, p_vs.len());
                 }
                 let part_morph = morph_bank.and_then(|mb| {
@@ -3543,6 +4109,7 @@ impl EnhancedAvatarSwap {
                     part_merged_pal,
                     slot_bones,
                     worst_cost,
+                    has_emissive_tris: part_has_emissive,
                     morph: part_morph,
                 });
             }
@@ -3572,8 +4139,33 @@ impl EnhancedAvatarSwap {
             ));
         }
 
-        // 7. Write patched VBs, meshlets, frustum bounds, AND per-host exact `own_palette` + `pmaps`!
+        // 7. Install `ped_tex` render-thread hooks early so `can_clone_drawable` is known BEFORE
+        //    touching any host drawable: when `get_comp_hook` + `alt_drw_hook` are active, build
+        //    isolated per-ped `ClonedHostDrawable`s so shared streamed drawables used by nearby
+        //    NPCs (e.g. Brian / Donnie sharing Jason's body/clothing drawables) are NEVER mutated!
+        let used_ped_tex_hooks = match crate::ped_tex::install() {
+            Ok(()) => true,
+            Err(e) => {
+                viper::log!("model-replacement: ped_tex hook note (continuing): {e}");
+                false
+            }
+        };
+        let can_clone_drawable = used_ped_tex_hooks
+            && crate::ped_tex::can_use_cloned_host_drawable(
+                crate::ped_tex::get_comp_hook_active(),
+                crate::ped_tex::alt_hook_active(),
+            );
+        if !can_clone_drawable {
+            viper::log!(
+                "model-replacement: cloned drawable disabled (get_comp={} alt_drw={}); using in-place host patch",
+                crate::ped_tex::get_comp_hook_active(),
+                crate::ped_tex::alt_hook_active(),
+            );
+        }
+
+        // Write patched VBs, meshlets, frustum bounds, AND per-host exact `own_palette` + `pmaps`!
         let mut parts: Vec<HostPatch> = Vec::new();
+        let mut cloned_drws: Vec<crate::body_packs::ClonedHostDrawable> = Vec::new();
         let mut hosts_used: Vec<usize> = Vec::new();
         let mut host_drws: Vec<(usize, usize)> = Vec::new();
         let mut sgs_all: Vec<usize> = Vec::new();
@@ -3602,12 +4194,22 @@ impl EnhancedAvatarSwap {
             vs_hi[0].max(vs_hi[2]).max(1.6) + 0.75,
         ];
 
-        for b in &built_parts {
+        for b in &mut built_parts {
             let cand = &cands[b.ci];
             let (vb_len, md_len, md_cpu) = cand.room;
             if !plausible(md_cpu) || !plausible(cand.gd.vb_gpu_addr) {
                 for p in parts.drain(..) {
                     p.restore();
+                }
+                for c in cloned_drws.drain(..) {
+                    unsafe {
+                        if c.new_vb_sga != 0 {
+                            let _ = sga_flush::deferred_delete_sga_buffer(c.new_vb_sga);
+                        }
+                        if c.new_md_sga != 0 {
+                            let _ = sga_flush::deferred_delete_sga_buffer(c.new_md_sga);
+                        }
+                    }
                 }
                 return Err(format!("comp[{}] has no CPU copy of its buffers", cand.idx));
             }
@@ -3630,128 +4232,175 @@ impl EnhancedAvatarSwap {
             installed_vb_head[..head_n]
                 .copy_from_slice(&b.vb.bytes[vb_fingerprint_off..vb_fingerprint_off + head_n]);
 
-            let patch = HostPatch {
-                vb_cpu: cand.gd.vb_gpu_addr,
-                vb_backup: unsafe {
-                    core::slice::from_raw_parts(cand.gd.vb_gpu_addr as *const u8, vb_len)
-                }
-                .to_vec(),
-                md_cpu,
-                md_backup: unsafe { core::slice::from_raw_parts(md_cpu as *const u8, md_len) }.to_vec(),
-                vcl: cand.vcl,
-                vcl_offsets,
-                vcl_count: unsafe { rd::<u32>(cand.vcl + nm::VCL_VERT_COUNT) },
-                meshlet_data: cand.gd.meshlet_data,
-                md_header: cand.gd.meshlet_header,
-                model: cand.model,
-                orig_geom_count,
-                installed_header: b.md_hdr,
-                vb_fingerprint_off,
-                installed_vb_head,
-                extra_md_kills: Vec::new(),
-            };
-
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    b.vb.bytes.as_ptr(),
-                    cand.gd.vb_gpu_addr as *mut u8,
-                    b.vb.bytes.len(),
-                );
-                core::ptr::copy_nonoverlapping(md_bytes.as_ptr(), md_cpu as *mut u8, md_bytes.len());
-                for ch in 0..52 {
-                    if b.vb.channel_offsets[ch] != 0 {
-                        wr::<u32>(cand.vcl + nm::VCL_OFFSETS + ch * 4, b.vb.channel_offsets[ch]);
-                    }
-                }
-                wr::<u32>(
-                    cand.vcl + nm::VCL_VERT_COUNT,
-                    (b.vb.vert_count << 10) | (patch.vcl_count & 0x3FF),
-                );
-                wr::<u64>(cand.gd.meshlet_data + nm::MD_HEADER, b.md_hdr);
-                if plausible(cand.model) && orig_geom_count > 1 {
-                    wr::<u16>(cand.model + nm::MODEL_GEOM_COUNT, 1);
-                }
-            }
-            // A garment drawable can carry more than one model in LOD 0; `rmcDrawable` draws them
-            // all, so anything past `models[0]` (where the avatar part now lives) would keep
-            // drawing the original clothing through the avatar.
-            let mut patch = patch;
-            patch.extra_md_kills = kill_extra_lod0_models(cand.drw, cand.gd.meshlet_data);
-            if !patch.extra_md_kills.is_empty() {
-                viper::log!(
-                    "model-replacement: host comp[{}] hid {} leftover garment geometr(y/ies) in its other LOD-0 models",
+            let eff_bone_ids: &[u32] = b.part_merged_pal.as_deref().unwrap_or(&cand.stock_pal);
+            let cloned_opt = if can_clone_drawable {
+                crate::body_packs::ClonedHostDrawable::build(
                     cand.idx,
-                    patch.extra_md_kills.len(),
-                );
-            }
+                    cand.drw,
+                    cand.model,
+                    cand.gd.geom,
+                    cand.gd.vb,
+                    cand.vcl,
+                    cand.gd.meshlet_data,
+                    cand.gd.meshlet_buf,
+                    &b.vb.bytes,
+                    &b.vb.channel_offsets,
+                    b.vb.vert_count,
+                    &b.md_words,
+                    b.md_hdr,
+                    eff_bone_ids,
+                    sym_lo,
+                    sym_hi,
+                    None,
+                )
+            } else {
+                None
+            };
+            let is_cloned = cloned_opt.is_some();
 
-            // Expand host `rmcDrawable` cull sphere/AABB (`+0x20..+0x50`) & `grmModel::m_AABBs`
-            // (`*(model + 0x18)`) with strict sanity checks so RAGE9 never frustum-culls a
-            // repositioned waist/hand bone group placed inside a small shoe/accessory host!
-            let mut drw_bounds_expanded = false;
-            if pal_mem_writable(cand.drw + DRAWABLE_CULL_SPHERE, 48)
-                && !saved_drw_bounds.iter().any(|&(d, _)| d == cand.drw)
-            {
-                let orig_sph = unsafe { rd::<[f32; 4]>(cand.drw + DRAWABLE_CULL_SPHERE) };
-                let orig_min = unsafe { rd::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MIN) };
-                let orig_max = unsafe { rd::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MAX) };
-                if let Some((new_sph, new_min, new_max)) =
-                    compute_expanded_drawable_bounds(orig_sph, orig_min, orig_max, sym_lo, sym_hi)
-                {
-                    let mut backup = [0.0f32; 12];
-                    backup[0..4].copy_from_slice(&orig_sph);
-                    backup[4..8].copy_from_slice(&orig_min);
-                    backup[8..12].copy_from_slice(&orig_max);
-                    saved_drw_bounds.push((cand.drw, backup));
-                    unsafe {
-                        wr::<[f32; 4]>(cand.drw + DRAWABLE_CULL_SPHERE, new_sph);
-                        wr::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MIN, new_min);
-                        wr::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MAX, new_max);
-                    }
-                    drw_bounds_expanded = true;
+            let (mut drw_bounds_expanded, mut model_aabbs_expanded);
+            if let Some(cloned) = cloned_opt {
+                // Retarget facial morphs to the isolated cloned VB so morphs NEVER touch shared
+                // streamed `cand.gd.geom` / `cand.gd.vb` used by nearby NPCs!
+                if let Some(ref mut pm) = b.morph {
+                    pm.geom_addr = cloned.geom_ptr();
+                    pm.vb_sga = cloned.vb_ptr();
+                    pm.vb_cpu = cloned.vb_cpu_ptr();
                 }
-            }
-            let mut model_aabbs_expanded = 0usize;
-            if plausible(cand.model) && crate::live_ptrs::is_readable(cand.model + MODEL_AABBS, 8) {
-                let aabbs_ptr = unsafe { rd::<usize>(cand.model + MODEL_AABBS) };
-                let n_aabbs = if orig_geom_count > 1 {
-                    (orig_geom_count as usize + 1).min(32)
-                } else {
-                    1
+                cloned_drws.push(cloned);
+                drw_bounds_expanded = true;
+                model_aabbs_expanded = 1;
+            } else {
+                let patch = HostPatch {
+                    vb_cpu: cand.gd.vb_gpu_addr,
+                    vb_backup: unsafe {
+                        core::slice::from_raw_parts(cand.gd.vb_gpu_addr as *const u8, vb_len)
+                    }
+                    .to_vec(),
+                    md_cpu,
+                    md_backup: unsafe { core::slice::from_raw_parts(md_cpu as *const u8, md_len) }.to_vec(),
+                    vcl: cand.vcl,
+                    vcl_offsets,
+                    vcl_count: unsafe { rd::<u32>(cand.vcl + nm::VCL_VERT_COUNT) },
+                    meshlet_data: cand.gd.meshlet_data,
+                    md_header: cand.gd.meshlet_header,
+                    model: cand.model,
+                    orig_geom_count,
+                    installed_header: b.md_hdr,
+                    vb_fingerprint_off,
+                    installed_vb_head,
+                    extra_md_kills: Vec::new(),
                 };
-                if pal_mem_writable(aabbs_ptr, n_aabbs * 32)
-                    && !saved_model_aabbs.iter().any(|&(p, _)| p == aabbs_ptr)
-                {
-                    let mut orig_list: Vec<[f32; 8]> = Vec::with_capacity(n_aabbs);
-                    let mut new_list: Vec<([f32; 4], [f32; 4])> = Vec::with_capacity(n_aabbs);
-                    let mut all_valid = true;
-                    for ai in 0..n_aabbs {
-                        let omin = unsafe { rd::<[f32; 4]>(aabbs_ptr + ai * 32) };
-                        let omax = unsafe { rd::<[f32; 4]>(aabbs_ptr + ai * 32 + 16) };
-                        if let Some((nmin, nmax)) =
-                            compute_expanded_model_aabb(omin, omax, sym_lo, sym_hi)
-                        {
-                            let mut raw = [0.0f32; 8];
-                            raw[0..4].copy_from_slice(&omin);
-                            raw[4..8].copy_from_slice(&omax);
-                            orig_list.push(raw);
-                            new_list.push((nmin, nmax));
-                        } else {
-                            all_valid = false;
-                            break;
+
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        b.vb.bytes.as_ptr(),
+                        cand.gd.vb_gpu_addr as *mut u8,
+                        b.vb.bytes.len(),
+                    );
+                    core::ptr::copy_nonoverlapping(md_bytes.as_ptr(), md_cpu as *mut u8, md_bytes.len());
+                    for ch in 0..52 {
+                        if b.vb.channel_offsets[ch] != 0 {
+                            wr::<u32>(cand.vcl + nm::VCL_OFFSETS + ch * 4, b.vb.channel_offsets[ch]);
                         }
                     }
-                    if all_valid && !new_list.is_empty() {
-                        saved_model_aabbs.push((aabbs_ptr, orig_list));
-                        for (ai, &(nmin, nmax)) in new_list.iter().enumerate() {
-                            unsafe {
-                                wr::<[f32; 4]>(aabbs_ptr + ai * 32, nmin);
-                                wr::<[f32; 4]>(aabbs_ptr + ai * 32 + 16, nmax);
+                    wr::<u32>(
+                        cand.vcl + nm::VCL_VERT_COUNT,
+                        (b.vb.vert_count << 10) | (patch.vcl_count & 0x3FF),
+                    );
+                    wr::<u64>(cand.gd.meshlet_data + nm::MD_HEADER, b.md_hdr);
+                    if plausible(cand.model) && orig_geom_count > 1 {
+                        wr::<u16>(cand.model + nm::MODEL_GEOM_COUNT, 1);
+                    }
+                }
+                // A garment drawable can carry more than one model in LOD 0; `rmcDrawable` draws them
+                // all, so anything past `models[0]` (where the avatar part now lives) would keep
+                // drawing the original clothing through the avatar.
+                let mut patch = patch;
+                patch.extra_md_kills = kill_extra_lod0_models(cand.drw, cand.gd.meshlet_data);
+                if !patch.extra_md_kills.is_empty() {
+                    viper::log!(
+                        "model-replacement: host comp[{}] hid {} leftover garment geometr(y/ies) in its other LOD-0 models",
+                        cand.idx,
+                        patch.extra_md_kills.len(),
+                    );
+                }
+
+                // Expand host `rmcDrawable` cull sphere/AABB (`+0x20..+0x50`) & `grmModel::m_AABBs`
+                // (`*(model + 0x18)`) with strict sanity checks so RAGE9 never frustum-culls a
+                // repositioned waist/hand bone group placed inside a small shoe/accessory host!
+                drw_bounds_expanded = false;
+                if pal_mem_writable(cand.drw + DRAWABLE_CULL_SPHERE, 48)
+                    && !saved_drw_bounds.iter().any(|&(d, _)| d == cand.drw)
+                {
+                    let orig_sph = unsafe { rd::<[f32; 4]>(cand.drw + DRAWABLE_CULL_SPHERE) };
+                    let orig_min = unsafe { rd::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MIN) };
+                    let orig_max = unsafe { rd::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MAX) };
+                    if let Some((new_sph, new_min, new_max)) =
+                        compute_expanded_drawable_bounds(orig_sph, orig_min, orig_max, sym_lo, sym_hi)
+                    {
+                        let mut backup = [0.0f32; 12];
+                        backup[0..4].copy_from_slice(&orig_sph);
+                        backup[4..8].copy_from_slice(&orig_min);
+                        backup[8..12].copy_from_slice(&orig_max);
+                        saved_drw_bounds.push((cand.drw, backup));
+                        unsafe {
+                            wr::<[f32; 4]>(cand.drw + DRAWABLE_CULL_SPHERE, new_sph);
+                            wr::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MIN, new_min);
+                            wr::<[f32; 4]>(cand.drw + DRAWABLE_BOX_MAX, new_max);
+                        }
+                        drw_bounds_expanded = true;
+                    }
+                }
+                model_aabbs_expanded = 0usize;
+                if plausible(cand.model) && crate::live_ptrs::is_readable(cand.model + MODEL_AABBS, 8) {
+                    let aabbs_ptr = unsafe { rd::<usize>(cand.model + MODEL_AABBS) };
+                    let n_aabbs = if orig_geom_count > 1 {
+                        (orig_geom_count as usize + 1).min(32)
+                    } else {
+                        1
+                    };
+                    if pal_mem_writable(aabbs_ptr, n_aabbs * 32)
+                        && !saved_model_aabbs.iter().any(|&(p, _)| p == aabbs_ptr)
+                    {
+                        let mut orig_list: Vec<[f32; 8]> = Vec::with_capacity(n_aabbs);
+                        let mut new_list: Vec<([f32; 4], [f32; 4])> = Vec::with_capacity(n_aabbs);
+                        let mut all_valid = true;
+                        for ai in 0..n_aabbs {
+                            let omin = unsafe { rd::<[f32; 4]>(aabbs_ptr + ai * 32) };
+                            let omax = unsafe { rd::<[f32; 4]>(aabbs_ptr + ai * 32 + 16) };
+                            if let Some((nmin, nmax)) =
+                                compute_expanded_model_aabb(omin, omax, sym_lo, sym_hi)
+                            {
+                                let mut raw = [0.0f32; 8];
+                                raw[0..4].copy_from_slice(&omin);
+                                raw[4..8].copy_from_slice(&omax);
+                                orig_list.push(raw);
+                                new_list.push((nmin, nmax));
+                            } else {
+                                all_valid = false;
+                                break;
                             }
                         }
-                        model_aabbs_expanded = new_list.len();
+                        if all_valid && !new_list.is_empty() {
+                            saved_model_aabbs.push((aabbs_ptr, orig_list));
+                            for (ai, &(nmin, nmax)) in new_list.iter().enumerate() {
+                                unsafe {
+                                    wr::<[f32; 4]>(aabbs_ptr + ai * 32, nmin);
+                                    wr::<[f32; 4]>(aabbs_ptr + ai * 32 + 16, nmax);
+                                }
+                            }
+                            model_aabbs_expanded = new_list.len();
+                        }
                     }
                 }
+                if plausible(cand.gd.vb) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.vb) {
+                    sga_bufs.push((cand.gd.vb, "vb"));
+                }
+                if plausible(cand.gd.meshlet_buf) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.meshlet_buf) {
+                    sga_bufs.push((cand.gd.meshlet_buf, "md"));
+                }
+                parts.push(patch);
             }
 
             // Patch this host model's `m_BoneIds` + ALL its exact non-colliding `pmaps` in `dh`,
@@ -3806,7 +4455,24 @@ impl EnhancedAvatarSwap {
                                     pmaps_written += 1;
                                 }
                             }
-                            if pmaps_written > 0 && pal_mem_writable(pal_ptr, merged.len() * 4) {
+                            if is_cloned && pmaps_written > 0 {
+                                // Cloned drawable already owns its private `m_BoneIds` palette
+                                // (`pal_ptr: 0` so shared `cand.model::m_BoneIds` is NEVER mutated!).
+                                let orig_u16: Vec<u16> = cand
+                                    .stock_pal
+                                    .iter()
+                                    .map(|&id| skeleton_bone_index(skel, id).unwrap_or(0) as u16)
+                                    .collect();
+                                saved_palettes.push(SavedModelPalette {
+                                    pal_ptr: 0,
+                                    orig_ids: Vec::new(),
+                                    pmaps: pmap_backups,
+                                    comp_idx: cand.idx,
+                                    orig_u16,
+                                    merged_u16: merged_u16.clone(),
+                                });
+                                pal_tag = "own_pal_cloned";
+                            } else if pmaps_written > 0 && pal_mem_writable(pal_ptr, merged.len() * 4) {
                                 let orig_ids: Vec<u32> =
                                     (0..merged.len()).map(|k| rd::<u32>(pal_ptr + k * 4)).collect();
                                 for (k, &id) in merged.iter().enumerate() {
@@ -3833,7 +4499,7 @@ impl EnhancedAvatarSwap {
                         }
                     }
                 } else {
-                    pal_tag = "exact_stock";
+                    pal_tag = if is_cloned { "exact_stock_cloned" } else { "exact_stock" };
                 }
             }
 
@@ -3863,13 +4529,6 @@ impl EnhancedAvatarSwap {
                 spec_idx,
             ));
 
-            if plausible(cand.gd.vb) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.vb) {
-                sga_bufs.push((cand.gd.vb, "vb"));
-            }
-            if plausible(cand.gd.meshlet_buf) && !sga_bufs.iter().any(|&(x, _)| x == cand.gd.meshlet_buf) {
-                sga_bufs.push((cand.gd.meshlet_buf, "md"));
-            }
-            parts.push(patch);
             hosts_used.push(cand.idx);
             host_drws.push((cand.idx, cand.drw));
             for &sg in &cand.sgs {
@@ -4104,10 +4763,42 @@ impl EnhancedAvatarSwap {
                 is_uncovered_head: is_uncovered_head_palette(pal_all),
             });
         }
+        let emissive_host_comps: Vec<usize> = if baked_emissive.is_some() {
+            built_parts
+                .iter()
+                .filter(|b| b.has_emissive_tris)
+                .map(|b| cands[b.ci].idx)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let non_emissive_host_comps: Vec<usize> = built_parts
+            .iter()
+            .filter(|b| !emissive_host_comps.contains(&cands[b.ci].idx))
+            .map(|b| cands[b.ci].idx)
+            .collect();
+        let partial_emissive = !emissive_host_comps.is_empty() && !non_emissive_host_comps.is_empty();
+        if partial_emissive {
+            viper::log!(
+                "model-replacement: emissive isolation active: emissive_hosts={emissive_host_comps:?} (non_emissive_hosts={non_emissive_host_comps:?}, em_tris={em_tris_total}, non_em_tris={non_em_tris_total})"
+            );
+        }
+        // When partial-emissive isolation is active, prefer a non-emissive host as shader lender so
+        // `lender.sg` stays on native `ped_standard` / `ped_standard_skin` for clean shadows!
+        let lender_pool_base: Vec<LenderCandidate> = if partial_emissive {
+            let non_em: Vec<LenderCandidate> = lender_cands
+                .iter()
+                .copied()
+                .filter(|c| !emissive_host_comps.contains(&c.comp_idx))
+                .collect();
+            if non_em.is_empty() { lender_cands.clone() } else { non_em }
+        } else {
+            lender_cands.clone()
+        };
         let lender = if SHADER_AB_NONSKIN.load(core::sync::atomic::Ordering::Relaxed) {
             // A/B (test only): the cleanest non-skin `st20 == 4` shader instead of the skin one.
             let pool: Vec<LenderCandidate> =
-                lender_cands.iter().copied().filter(|c| !c.has_skin && c.st20 == 4).collect();
+                lender_pool_base.iter().copied().filter(|c| !c.has_skin && c.st20 == 4).collect();
             viper::log!(
                 "model-replacement:   shader A/B non-skin: {} candidate(s) {:?}",
                 pool.len(),
@@ -4117,11 +4808,11 @@ impl EnhancedAvatarSwap {
                 Some(i) => Some(pool[i]),
                 None => {
                     viper::log!("model-replacement:   shader A/B non-skin: none usable, keeping the default lender");
-                    select_shader_lender(&lender_cands).map(|idx| lender_cands[idx])
+                    select_shader_lender(&lender_pool_base).map(|idx| lender_pool_base[idx])
                 }
             }
         } else {
-            select_shader_lender(&lender_cands).map(|idx| lender_cands[idx])
+            select_shader_lender(&lender_pool_base).map(|idx| lender_pool_base[idx])
         };
         if let Some(l) = lender {
             let has_tan = (l.attr_mask & ((1u64 << 9) | (1u64 << 10))) != 0;
@@ -4175,9 +4866,10 @@ impl EnhancedAvatarSwap {
             crate::live_ptrs::is_readable(ldrw + nm::DRAWABLE_BUCKET_MASKS, 16)
                 .then(|| unsafe { rd::<[u32; 4]>(ldrw + nm::DRAWABLE_BUCKET_MASKS) })
         });
-        // `(drw_hd, expected_orig_sg_hd, target_sg_or_zero)` for render-thread LOD-0 pinning +
-        // borrowed-SG substitution inside `ped_tex::get_comp_hook` (ZERO `CPedRenderData` SG mutation!).
-        let mut pack_sg_overrides: Vec<(usize, usize, usize)> = Vec::new();
+        // `(drw_hd, expected_orig_sg_hd, target_sg_or_zero, cloned_drw_or_zero, expected_entry_or_zero)`
+        // for render-thread LOD-0 pinning + borrowed-SG + isolated cloned-drawable substitution
+        // inside `ped_tex::get_comp_hook` (ZERO `CPedRenderData` SG or shared drawable mutation!).
+        let mut pack_sg_overrides: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
         // `(dh, comp_idx, borrow_lender_mat)` for render-thread `ped_tex::mat_hook` (every swapped
         // host clears global `0x822F6C34` via `sub_144E2F670(NULL)`!).
         let mut pack_mat_targets: Vec<(usize, usize, bool)> = Vec::new();
@@ -4209,26 +4901,67 @@ impl EnhancedAvatarSwap {
             let orig_sh = drawable_first_shader_index(cand.drw);
             let own_samps = collect_sg_texture_hashes(own_sg);
 
+            let cloned_idx = cloned_drws.iter().position(|c| c.comp_idx == cand.idx);
+            let cloned_drw_ptr = cloned_idx.map(|ci| cloned_drws[ci].drw_ptr()).unwrap_or(0);
+
+            let isolate_emissive_sg = partial_emissive && b.has_emissive_tris;
             let mut borrowed = false;
             if let Some(l) = lender {
-                if should_borrow_lender(cand.idx, cand.gd.attr_mask, l.comp_idx, l.attr_mask) {
-                    let old_idxs = set_all_geometry_shaders(cand.drw, l.diff_sh);
-                    saved_geom_shaders.extend(old_idxs);
-                    // Sync opaque + shadow `DRAWABLE_BUCKET_MASKS` (`cand.drw + 0x80`) from lender
-                    // so `tex_cnt=3` / non-opaque borrowed hosts (e.g. Jason `comp[15]`/`comp[18]`)
-                    // pass `PedDraw`'s `0x1427A5D34` bucket gate in BOTH GBuffer and Shadow passes!
-                    if let Some(lbm) = lender_bmask {
-                        if own_bmask != lbm
-                            && pal_mem_writable(cand.drw + nm::DRAWABLE_BUCKET_MASKS, 16)
-                            && !saved_bucket_masks.iter().any(|&(d, _)| d == cand.drw)
-                        {
-                            saved_bucket_masks.push((cand.drw, own_bmask));
-                            unsafe { wr::<[u32; 4]>(cand.drw + nm::DRAWABLE_BUCKET_MASKS, lbm) };
+                if !isolate_emissive_sg && should_borrow_lender(cand.idx, cand.gd.attr_mask, l.comp_idx, l.attr_mask) {
+                    if let Some(ci) = cloned_idx {
+                        cloned_drws[ci].set_shader_idx(l.diff_sh);
+                        if let Some(lbm) = lender_bmask {
+                            if lbm[0] != 0 {
+                                cloned_drws[ci].set_bucket_masks(lbm);
+                            }
+                        }
+                    } else {
+                        let old_idxs = set_all_geometry_shaders(cand.drw, l.diff_sh);
+                        saved_geom_shaders.extend(old_idxs);
+                        // Sync opaque + shadow `DRAWABLE_BUCKET_MASKS` (`cand.drw + 0x80`) from lender
+                        // so `tex_cnt=3` / non-opaque borrowed hosts (e.g. Jason `comp[15]`/`comp[18]`)
+                        // pass `PedDraw`'s `0x1427A5D34` bucket gate in BOTH GBuffer and Shadow passes!
+                        if let Some(lbm) = lender_bmask {
+                            if own_bmask != lbm
+                                && pal_mem_writable(cand.drw + nm::DRAWABLE_BUCKET_MASKS, 16)
+                                && !saved_bucket_masks.iter().any(|&(d, _)| d == cand.drw)
+                            {
+                                saved_bucket_masks.push((cand.drw, own_bmask));
+                                unsafe { wr::<[u32; 4]>(cand.drw + nm::DRAWABLE_BUCKET_MASKS, lbm) };
+                            }
                         }
                     }
                     borrowed_sg_for_comp.push((cand.idx, l.sg));
-                    if plausible(hd_sg) {
-                        pack_sg_overrides.push((cand.drw, hd_sg, l.sg));
+                    for rdp in render_data_ptrs(dh) {
+                        let ep = if crate::live_ptrs::is_readable(rdp + nm::RD_COMP_ENTRIES, 8) {
+                            unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) }
+                        } else {
+                            0
+                        };
+                        let cc = if crate::live_ptrs::is_readable(rdp + nm::RD_COMP_COUNT, 4) {
+                            (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS)
+                        } else {
+                            0
+                        };
+                        if plausible(ep) && cand.idx < cc {
+                            let e = ep + cand.idx * nm::COMP_ENTRY_STRIDE;
+                            let r_drw = unsafe { rd::<usize>(e + nm::COMP_DRW_HD) };
+                            let r_sg = unsafe { rd::<usize>(e + nm::COMP_SG_HD) };
+                            if plausible(r_drw) && (plausible(r_sg) || cloned_drw_ptr != 0) {
+                                let exp_entry = if plausible(r_sg) { 0 } else { e };
+                                let tup = (r_drw, if plausible(r_sg) { r_sg } else { 0 }, l.sg, cloned_drw_ptr, exp_entry);
+                                if !pack_sg_overrides.contains(&tup) {
+                                    pack_sg_overrides.push(tup);
+                                }
+                            }
+                        }
+                    }
+                    if plausible(hd_sg) || cloned_drw_ptr != 0 {
+                        let exp_entry = if plausible(hd_sg) { 0 } else { entry0 };
+                        let tup = (cand.drw, if plausible(hd_sg) { hd_sg } else { 0 }, l.sg, cloned_drw_ptr, exp_entry);
+                        if !pack_sg_overrides.contains(&tup) {
+                            pack_sg_overrides.push(tup);
+                        }
                     }
                     pack_mat_targets.push((dh, cand.idx, true));
                     if !sgs_all.contains(&l.sg) {
@@ -4238,15 +4971,50 @@ impl EnhancedAvatarSwap {
                 }
             }
             if !borrowed {
-                if plausible(hd_sg) {
-                    // Pin LOD 0 via `get_comp_hook` without mutating `CPedRenderData`!
-                    pack_sg_overrides.push((cand.drw, hd_sg, 0));
+                for rdp in render_data_ptrs(dh) {
+                    let ep = if crate::live_ptrs::is_readable(rdp + nm::RD_COMP_ENTRIES, 8) {
+                        unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) }
+                    } else {
+                        0
+                    };
+                    let cc = if crate::live_ptrs::is_readable(rdp + nm::RD_COMP_COUNT, 4) {
+                        (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS)
+                    } else {
+                        0
+                    };
+                    if plausible(ep) && cand.idx < cc {
+                        let e = ep + cand.idx * nm::COMP_ENTRY_STRIDE;
+                        let r_drw = unsafe { rd::<usize>(e + nm::COMP_DRW_HD) };
+                        let r_sg = unsafe { rd::<usize>(e + nm::COMP_SG_HD) };
+                        if plausible(r_drw) && (plausible(r_sg) || cloned_drw_ptr != 0) {
+                            let exp_entry = if plausible(r_sg) { 0 } else { e };
+                            let tup = (r_drw, if plausible(r_sg) { r_sg } else { 0 }, 0, cloned_drw_ptr, exp_entry);
+                            if !pack_sg_overrides.contains(&tup) {
+                                pack_sg_overrides.push(tup);
+                            }
+                        }
+                    }
                 }
-                pack_mat_targets.push((dh, cand.idx, false));
+                if plausible(hd_sg) || cloned_drw_ptr != 0 {
+                    // Pin LOD 0 + swap isolated cloned drawable via `get_comp_hook` without mutating `CPedRenderData`!
+                    let exp_entry = if plausible(hd_sg) { 0 } else { entry0 };
+                    let tup = (cand.drw, if plausible(hd_sg) { hd_sg } else { 0 }, 0, cloned_drw_ptr, exp_entry);
+                    if !pack_sg_overrides.contains(&tup) {
+                        pack_sg_overrides.push(tup);
+                    }
+                }
+                pack_mat_targets.push((dh, cand.idx, isolate_emissive_sg && lender.is_some()));
+                if plausible(own_sg) && !sgs_all.contains(&own_sg) {
+                    sgs_all.push(own_sg);
+                }
                 if let Some(sh_idx) = own_diff_sh {
                     if orig_sh != Some(sh_idx) {
-                        let old_idxs = set_all_geometry_shaders(cand.drw, sh_idx);
-                        saved_geom_shaders.extend(old_idxs);
+                        if let Some(ci) = cloned_idx {
+                            cloned_drws[ci].set_shader_idx(sh_idx);
+                        } else {
+                            let old_idxs = set_all_geometry_shaders(cand.drw, sh_idx);
+                            saved_geom_shaders.extend(old_idxs);
+                        }
                     }
                 }
             }
@@ -4398,28 +5166,61 @@ impl EnhancedAvatarSwap {
             );
         }
 
-        // Install per-draw `ped_tex` hooks so `CPedDrawHandler`'s `0x0029_3C10` texture setter,
-        // `sub_144E2F530` material/mask binder (`0x822F6C34`), and `sub_1402A8970` LOD-0/SG lookup
-        // protect our custom avatar with ZERO `CPedRenderData` SG ownership mutation!
-        let used_ped_tex_hooks = match crate::ped_tex::install() {
-            Ok(()) => {
-                crate::ped_tex::set_pack_sg_map(&pack_sg_overrides);
-                let lcomp = lender.map(|l| l.comp_idx).unwrap_or_else(|| hosts_used.first().copied().unwrap_or(0));
-                crate::ped_tex::set_pack_mat_lender(dh, rd_ptr, lcomp, &pack_mat_targets);
-                crate::ped_tex::ALT_HIT_MASK.store(0, core::sync::atomic::Ordering::Relaxed);
-                crate::ped_tex::set_alt_suppress(host_mask_of(&hosts_used), &host_drws);
+        // Register per-draw `ped_tex` hooks so `CPedDrawHandler`'s `0x0029_3C10` texture setter,
+        // `sub_144E2F530` material/mask binder (`0x822F6C34`), and `sub_1402A8970` LOD-0/SG/cloned
+        // drawable lookup protect our custom avatar with ZERO `CPedRenderData` SG or shared NPC
+        // drawable mutation!
+        if used_ped_tex_hooks {
+            crate::ped_tex::set_owner_pack_sg_drw_entry_map(dh, &pack_sg_overrides);
+            let lcomp = lender.map(|l| l.comp_idx).unwrap_or_else(|| hosts_used.first().copied().unwrap_or(0));
+            crate::ped_tex::set_owner_pack_mat_lender(dh, dh, rd_ptr, lcomp, &pack_mat_targets);
+            crate::ped_tex::ALT_HIT_MASK.store(0, core::sync::atomic::Ordering::Relaxed);
+            if !cloned_drws.is_empty() {
+                // Per-ped alt-list suppression ONLY (never suppress shared `orig_drw` on nearby NPCs!).
+                crate::ped_tex::set_owner_alt_suppress(dh, host_mask_of(&hosts_used), &[]);
+                crate::ped_tex::begin_alt_snapshot();
+                let mut noted_alt = 0usize;
+                for rdp in render_data_ptrs(dh) {
+                    let ep = if crate::live_ptrs::is_readable(rdp + nm::RD_COMP_ENTRIES, 8) {
+                        unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) }
+                    } else {
+                        0
+                    };
+                    let cc = if crate::live_ptrs::is_readable(rdp + nm::RD_COMP_COUNT, 4) {
+                        (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS)
+                    } else {
+                        0
+                    };
+                    if plausible(ep) {
+                        for &h in &hosts_used {
+                            if h < cc {
+                                let head_addr = ep + h * nm::COMP_ENTRY_STRIDE + crate::ped_tex::RENDER_ENTRY_ALT_LIST;
+                                if crate::live_ptrs::is_readable(head_addr, 8) {
+                                    let head = unsafe { rd::<usize>(head_addr) };
+                                    if plausible(head) {
+                                        crate::ped_tex::note_alt_list(head, h);
+                                        noted_alt += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                viper::log!(
+                    "model-replacement: isolated cloned drawables active for hosts={:?} (alt_lists_suppressed={noted_alt}, get_comp={}, alt_drw={})",
+                    hosts_used,
+                    crate::ped_tex::get_comp_hook_active(),
+                    crate::ped_tex::alt_hook_active(),
+                );
+            } else {
+                crate::ped_tex::set_owner_alt_suppress(dh, host_mask_of(&hosts_used), &host_drws);
                 viper::log!(
                     "model-replacement: hosts {:?} always draw the custom model (game's alternate drawables suppressed: {})",
                     hosts_used,
                     if crate::ped_tex::alt_hook_active() { "hook active" } else { "HOOK NOT INSTALLED" },
                 );
-                true
             }
-            Err(e) => {
-                viper::log!("model-replacement: ped_tex hook note (continuing): {e}");
-                false
-            }
-        };
+        }
 
         // 9. Flush EVERY patched VB + meshlet buffer through our 4-layer GPU sync!
         let flush_summary = sga_flush::flush_buffers(&sga_bufs, "avatar_install");
@@ -4449,11 +5250,7 @@ impl EnhancedAvatarSwap {
             }
             g.create_texture(name, 4, 4, &v).ok()
         };
-        let pending_diffuse = if let Some((w, h, ref mut px)) = baked_diffuse {
-            let raised = force_opaque_rgba8_alpha(px);
-            if raised > 0 {
-                viper::log!("model-replacement: forced opaque diffuse alpha on {raised} pixel(s) ({w}x{h})");
-            }
+        let pending_diffuse = if let Some((w, h, px)) = baked_diffuse {
             g.create_texture(tex_name, w, h, px).ok()
         } else if let Some((ref pal, _)) = palette {
             let mut px = Vec::with_capacity(256 * 2 * 4);
@@ -4467,14 +5264,22 @@ impl EnhancedAvatarSwap {
         } else {
             solid(tex_name, [255, 255, 255, 255])
         };
-        // 11. Queue diffuse atlas, clean flat normal (avoids RAGE9 `BumpSampler` channel/OpenGL-Y
-        //     mismatch and 256px normal-atlas pixelation on multi-material avatars), neutral spec,
+        // 11. Queue diffuse atlas, RAGE9-encoded normal atlas (dual RG+AG packed, DX -Y, linear
+        //     R8G8B8A8_UNORM via `g.create_texture`!) or flat normal fallback, neutral spec,
         //     optional emissive atlas, and 3 overlay-neutralizing maps!
-        let _ = baked_normal;
-        let pending_bump = solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA);
+        let pending_bump = if let Some((w, h, px)) = baked_normal {
+            viper::log!(
+                "model-replacement: uploading custom RAGE9 normal map {w}x{h} (RG+AG dual-packed, DX -Y, UV-aligned octahedral tangents)"
+            );
+            g.create_texture(&format!("{tex_name}_n"), w, h, px)
+                .ok()
+                .or_else(|| solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA))
+        } else {
+            solid(&format!("{tex_name}_n"), crate::body_packs::FLAT_NORMAL_RGBA)
+        };
         let pending_spec = solid(&format!("{tex_name}_s"), [64, 96, 220, 255]);
         let pending_emissive = baked_emissive.and_then(|(w, h, px)| {
-            g.create_texture(&format!("{tex_name}_e"), w, h, &px).ok()
+            g.create_texture(&format!("{tex_name}_e"), w, h, px).ok()
         });
         let pending_neutral = [
             solid(&format!("{tex_name}_nd"), [128, 128, 128, 255]), // 0x7C0055B9 DetailTex + unknown extra
@@ -4482,6 +5287,10 @@ impl EnhancedAvatarSwap {
             solid(&format!("{tex_name}_nz"), crate::body_packs::ZERO_MASK_RGBA),   // SHINE_2 + 6 skin/wrinkle/dirt masks
         ];
 
+        let morph_is_discrete = flush_summary.primary_path == sga_flush::FlushPath::GbufPieces
+            || cloned_drws
+                .first()
+                .is_some_and(|c| sga_flush::is_gbuf_pieces_vb(c.vb_ptr()));
         let morph_tracker = crate::morph_targets::FacialBoneTracker::from_skeleton(skel);
         let morph_parts: Vec<crate::morph_targets::PartMorphData> =
             built_parts.into_iter().filter_map(|b| b.morph).collect();
@@ -4490,7 +5299,7 @@ impl EnhancedAvatarSwap {
             let matched = morph_bank.map(|mb| mb.matched_names.as_slice()).unwrap_or(&[]);
             let active_ch = morph_bank.map(|mb| mb.active_channel_count()).unwrap_or(0);
             viper::log!(
-                "model-replacement: facial morph targets active: {active_ch} channel(s) {matched:?} across {} part(s) ({total_aff} vert(s)), tracker=(jaw={}, lip={}, blink={})",
+                "model-replacement: facial morph targets active: {active_ch} channel(s) {matched:?} across {} part(s) ({total_aff} vert(s)), tracker=(jaw={}, lip={}, blink={}), discrete={morph_is_discrete}",
                 morph_parts.len(),
                 morph_tracker.jaw.is_some(),
                 morph_tracker.lip_lower.is_some() || morph_tracker.l_corner.is_some(),
@@ -4514,8 +5323,10 @@ impl EnhancedAvatarSwap {
             meta_m01: install_m01,
             lender_block0: None,
             sg_map_last: pack_sg_overrides.clone(),
+            cloned_drws,
             lender_block_logged: None,
             saved_bucket_masks,
+            saved_model_masks: Vec::new(),
             saved_hidden_masks,
             saved_comp_flags,
             saved_geom_shaders,
@@ -4552,13 +5363,15 @@ impl EnhancedAvatarSwap {
             morph_tracker,
             morph_last_weights: [0.0; crate::morph_targets::NUM_MORPH_CHANNELS],
             morph_last_ms: 0,
-            morph_is_discrete: false,
+            morph_is_discrete,
             pending_diffuse,
             pending_bump,
             pending_spec,
             pending_emissive,
             pending_neutral,
             custom_emissive_shader: None,
+            cloned_emissive_sg: None,
+            emissive_hosts: emissive_host_comps,
             saved_sg_shaders: Vec::new(),
             last_emissive_nits: 0.0,
             tex_bound: false,
@@ -4568,42 +5381,142 @@ impl EnhancedAvatarSwap {
     }
 
     pub fn is_live(&self) -> bool {
-        !self.parts.is_empty() && self.parts.iter().all(HostPatch::live)
+        (!self.parts.is_empty() || !self.cloned_drws.is_empty())
+            && self.parts.iter().all(HostPatch::live)
+    }
+
+    /// Computes the `target_sg` override for `ped_tex::get_comp_hook` for host component `ci`:
+    /// - When a private `ClonedEmissiveShaderGroup` is active (`emissive_sg != 0`) and `ci` carries
+    ///   emissive geometry (`emissive_hosts.is_empty() || emissive_hosts.contains(&ci)`), route ONLY
+    ///   this ped's emissive host(s) to `emissive_sg` (ZERO mutation to any shared/game `grmShaderGroup`).
+    /// - Otherwise, if `ci` borrows the lender's shader group, route to `lender_sg`.
+    /// - Otherwise, `0` (use the component's own `COMP_SG_HD`).
+    #[inline]
+    pub(crate) fn resolve_host_target_sg(
+        ci: usize,
+        emissive_sg: usize,
+        emissive_hosts: &[usize],
+        meta_borrowed: &[usize],
+        lender_sg: usize,
+    ) -> usize {
+        if emissive_sg != 0 && (emissive_hosts.is_empty() || emissive_hosts.contains(&ci)) {
+            emissive_sg
+        } else if meta_borrowed.contains(&ci) {
+            lender_sg
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn host_uses_emissive(&self, ci: usize) -> bool {
+        self.emissive_hosts.is_empty() || self.emissive_hosts.contains(&ci)
+    }
+
+    /// Guards `refresh_sg_map` against publishing a `lender_sg == 0` draw table while borrowed
+    /// hosts (such as `diff_sh=None` / `tex_cnt=3` components) depend on the lender's shader group.
+    #[inline]
+    fn should_publish_refreshed_sg_map(has_borrowed: bool, lender_sg: usize, map_empty: bool) -> bool {
+        !map_empty && (!has_borrowed || lender_sg != 0)
     }
 
     /// After an outfit rebuild (a rifle holstered on the back) the game gives the host pieces and
-    /// the lender new shader groups. The draw-time table (`ped_tex::set_pack_sg_map`) is keyed on the
-    /// old ones, so the hosts drew with their new garment groups instead of the lender's skin group
-    /// (CrAcKy, 0.4.3-beta.2: a leg turned dark and grainy after the holster). Rebuilt from the live
-    /// entries (plain reads) when they changed.
+    /// the lender new shader groups. The draw-time table (`ped_tex::set_pack_sg_map_with_drws`) is
+    /// keyed on the old ones, so the hosts drew with their new garment groups instead of the
+    /// lender's skin group (CrAcKy, 0.4.3-beta.2: a leg turned dark and grainy after the holster).
+    /// Rebuilt from the live entries (plain reads) when they changed, preserving isolated cloned
+    /// drawables so NPCs (Brian/Donnie) remain 100% untouched!
     fn refresh_sg_map(&mut self, dh: usize) {
         if !self.used_ped_tex_hooks {
             return;
         }
-        let Some(&rdp) = crate::live_ptrs::render_data_ptrs(dh).first() else { return };
-        let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
-        let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
-        if !plausible(ep) {
+        let rds = crate::live_ptrs::render_data_ptrs(dh);
+        if rds.is_empty() {
             return;
         }
-        let sg_of = |c: usize| unsafe { rd::<usize>(ep + c * nm::COMP_ENTRY_STRIDE + nm::COMP_SG_HD) };
-        let lender_sg = self.meta_lender.filter(|&l| l < cc).map(sg_of).filter(|&s| plausible(s)).unwrap_or(0);
-        let mut map: Vec<(usize, usize, usize)> = Vec::with_capacity(self.host_drws.len());
-        for &(ci, drw) in &self.host_drws {
-            if ci >= cc {
-                continue;
-            }
-            let hd_sg = sg_of(ci);
-            if !plausible(hd_sg) {
-                continue;
-            }
-            let target = if self.meta_borrowed.contains(&ci) { lender_sg } else { 0 };
-            map.push((drw, hd_sg, target));
-        }
-        if map.is_empty() || map == self.sg_map_last {
+        let lender_sg = self
+            .meta_lender
+            .and_then(|l| {
+                rds.iter().find_map(|&rdp| {
+                    let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
+                    let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+                    if !plausible(ep) || l >= cc {
+                        return None;
+                    }
+                    let le = ep + l * nm::COMP_ENTRY_STRIDE;
+                    [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW]
+                        .into_iter()
+                        .map(|off| unsafe { rd::<usize>(le + off) })
+                        .find(|&s| plausible(s))
+                })
+            })
+            .unwrap_or(0);
+        if !Self::should_publish_refreshed_sg_map(!self.meta_borrowed.is_empty(), lender_sg, false) {
             return;
         }
-        crate::ped_tex::set_pack_sg_map(&map);
+        let mut map: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(self.host_drws.len() * 2);
+        for &rdp in &rds {
+            let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
+            let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+            if !plausible(ep) {
+                continue;
+            }
+            for &(ci, drw) in &self.host_drws {
+                if ci >= cc {
+                    continue;
+                }
+                let e = ep + ci * nm::COMP_ENTRY_STRIDE;
+                let r_drw = unsafe { rd::<usize>(e + nm::COMP_DRW_HD) };
+                let eff_drw = if plausible(r_drw) { r_drw } else { drw };
+                let hd_sg = unsafe { rd::<usize>(e + nm::COMP_SG_HD) };
+                let cloned_drw = self
+                    .cloned_drws
+                    .iter()
+                    .find(|c| c.comp_idx == ci)
+                    .map(|c| c.drw_ptr())
+                    .unwrap_or(0);
+                if !plausible(hd_sg) && cloned_drw == 0 {
+                    continue;
+                }
+                let em_sg_ptr = self.cloned_emissive_sg.as_ref().map_or(0, |s| s.sg_ptr());
+                let target = Self::resolve_host_target_sg(
+                    ci,
+                    em_sg_ptr,
+                    &self.emissive_hosts,
+                    &self.meta_borrowed,
+                    lender_sg,
+                );
+                let exp_entry = if plausible(hd_sg) { 0 } else { e };
+                let tup = (eff_drw, if plausible(hd_sg) { hd_sg } else { 0 }, target, cloned_drw, exp_entry);
+                if !map.contains(&tup) {
+                    map.push(tup);
+                }
+            }
+        }
+        if !Self::should_publish_refreshed_sg_map(!self.meta_borrowed.is_empty(), lender_sg, map.is_empty())
+            || map == self.sg_map_last
+        {
+            return;
+        }
+        crate::ped_tex::set_owner_pack_sg_drw_entry_map(self.dh, &map);
+        if !self.cloned_drws.is_empty() {
+            crate::ped_tex::begin_alt_snapshot();
+            for &rdp in &rds {
+                let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
+                let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
+                if !plausible(ep) {
+                    continue;
+                }
+                for &(ci, _) in &self.host_drws {
+                    if ci < cc {
+                        let head = unsafe { rd::<usize>(ep + ci * nm::COMP_ENTRY_STRIDE + crate::ped_tex::RENDER_ENTRY_ALT_LIST) };
+                        if plausible(head) {
+                            crate::ped_tex::note_alt_list(head, ci);
+                        }
+                    }
+                }
+            }
+        }
         viper::log!(
             "model-replacement: the pieces carrying the custom model got new shader groups (outfit rebuilt); draw table updated ({} piece(s), lender group {lender_sg:#x})",
             map.len(),
@@ -4698,31 +5611,217 @@ impl EnhancedAvatarSwap {
         })
     }
 
-    /// `true` while some render data of the ped behind `dh` still points every host component at
-    /// the drawable the avatar was written into. `false` after an outfit change (the new pieces
-    /// are original clothing, and the avatar is gone from them): build the swap again.
-    pub fn hosts_still_worn(&self, dh: usize) -> bool {
-        if self.host_drws.is_empty() || !plausible(dh) {
-            return true;
+    /// Pure decision helper for `EnhancedAvatarSwap::needs_rebuild_reason`:
+    /// detects BOTH full `CPedRenderData` / `RD_COMP_ENTRIES` rebuilds (e.g. gun or duffel bag
+    /// slung on the back, entering/exiting a bed, script-forced outfit change — where RAGE9
+    /// allocates a fresh `CPedRenderData` while keeping the same base shirt/pants drawable
+    /// pointers, previously fooling `hosts_still_worn` while breaking GPU skin remaps and
+    /// disarming `PACK_MAT_BANKS`!) AND in-place host drawable swaps/clears.
+    #[inline]
+    pub(crate) fn evaluate_render_data_health(
+        installed_dh: usize,
+        installed_rd: usize,
+        installed_entries: usize,
+        cur_dh: usize,
+        live_rds: &[usize],
+        cur_rd_entries: usize,
+        host_drws: &[(usize, usize)],
+        cur_host_drws: &[(usize, usize)],
+    ) -> Option<&'static str> {
+        if host_drws.is_empty() || cur_dh == 0 || live_rds.is_empty() {
+            return None;
         }
-        // Every frame, on the live handler: plain reads of its tables.
+        if cur_dh != installed_dh
+            || !live_rds.contains(&installed_rd)
+            || cur_rd_entries != installed_entries
+        {
+            return Some("render_data_rebuilt");
+        }
+        let mut any_non_null = false;
+        for &(ci, expected_drw) in host_drws {
+            let cur = cur_host_drws
+                .iter()
+                .find(|&&(c, _)| c == ci)
+                .map(|&(_, d)| d)
+                .unwrap_or(0);
+            if cur != 0 {
+                any_non_null = true;
+                if cur != expected_drw {
+                    return Some("host_drawable_changed");
+                }
+            }
+        }
+        // When every host slot reads 0 on the SAME `rd_ptr` / `entries_ptr`, the ped is
+        // LOD-culled off-screen (e.g. partner protagonist far from camera) — do not trigger a
+        // spurious teardown/rebuild!
+        let _ = any_non_null;
+        None
+    }
+
+    /// Returns `Some(reason)` when RAGE9 has rebuilt `CPedRenderData` / `RD_COMP_ENTRIES`
+    /// (gun/duffel bag slung on back, bed enter/exit, script outfit change) or replaced/cleared
+    /// the host drawables under this custom model, signaling the caller to restore and cleanly
+    /// re-apply once the rebuild settles.
+    pub fn needs_rebuild_reason(&self, dh: usize) -> Option<&'static str> {
+        if self.host_drws.is_empty() || !plausible(dh) {
+            return None;
+        }
         let rds = crate::live_ptrs::render_data_ptrs(dh);
         if rds.is_empty() {
-            return true;
+            return None;
         }
-        rds.iter().any(|&rdp| {
+        let cur_rd_entries = if rds.contains(&self.rd_ptr) {
+            unsafe { rd::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) }
+        } else {
+            0
+        };
+        let mut cur_host_drws: Vec<(usize, usize)> = Vec::with_capacity(self.host_drws.len());
+        if plausible(cur_rd_entries) && rds.contains(&self.rd_ptr) {
+            let cc = (unsafe { rd::<u32>(self.rd_ptr + nm::RD_COMP_COUNT) } as usize)
+                .min(MAX_PED_COMPONENTS);
+            for &(ci, _) in &self.host_drws {
+                let cur = if ci < cc {
+                    unsafe { rd::<usize>(cur_rd_entries + ci * nm::COMP_ENTRY_STRIDE + self.comp_slot) }
+                } else {
+                    0
+                };
+                cur_host_drws.push((ci, cur));
+            }
+        }
+        Self::evaluate_render_data_health(
+            self.dh,
+            self.rd_ptr,
+            self.entries_ptr,
+            dh,
+            &rds,
+            cur_rd_entries,
+            &self.host_drws,
+            &cur_host_drws,
+        )
+    }
+
+    /// `true` while the ped's `CPedRenderData` and host component drawables are still intact.
+    /// `false` after a `CPedRenderData` rebuild (gun/bag on back, bed, script outfit change) or
+    /// host drawable replacement so the caller cleanly restores and re-applies once settled.
+    pub fn hosts_still_worn(&self, dh: usize) -> bool {
+        self.needs_rebuild_reason(dh).is_none()
+    }
+
+    /// Collects ONLY the `grmShaderGroup*`s currently live on `dh` (every host component's
+    /// HD/MID/LOW shader group, any non-host lender component's shader group, and any still-worn
+    /// host drawable's own shader group if tracked in `self.host_sgs`).
+    ///
+    /// Never returns install-time shader groups that RAGE9 freed during an in-place outfit or
+    /// skin-table rebuild (prevents `0xC0000005` in `grcEffectVars_LookupVar` / `bind_all_on_sg`).
+    /// Collects live shader groups for an explicit subset of host components from `dh`.
+    fn collect_live_sgs_for_hosts(
+        &self,
+        dh: usize,
+        host_list: &[usize],
+        include_meta_lender: bool,
+        include_shared_drw_sg: bool,
+    ) -> Vec<usize> {
+        let mut live_sgs: Vec<usize> = Vec::new();
+        if !plausible(dh) {
+            return live_sgs;
+        }
+        for rdp in crate::live_ptrs::render_data_ptrs(dh) {
             let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
             let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
-            plausible(ep)
-                && self.host_drws.iter().all(|&(ci, drw)| {
-                    // A null slot is a LOD state (`CPedRenderData_BuildCompDrawEntries` clears the
-                    // HD slot while only the low drawable is in), not a new outfit.
-                    ci < cc && {
-                        let cur = unsafe { rd::<usize>(ep + ci * nm::COMP_ENTRY_STRIDE + self.comp_slot) };
-                        cur == 0 || cur == drw
+            if !plausible(ep) {
+                continue;
+            }
+            for &h in host_list {
+                if h >= cc {
+                    continue;
+                }
+                let entry = ep + h * nm::COMP_ENTRY_STRIDE;
+                for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
+                    let sg = unsafe { rd::<usize>(entry + sg_off) };
+                    if plausible(sg) && !live_sgs.contains(&sg) {
+                        live_sgs.push(sg);
                     }
-                })
-        })
+                }
+                // The worn drawable's own group, only when requested AND bound at install.
+                // NEVER include this for emissive shader swaps: `*(orig_drw + 0x10)` is the
+                // shared `DwdStore` `grmShaderGroup*` used by nearby NPCs sharing that drawable!
+                if include_shared_drw_sg {
+                    let drw = unsafe { rd::<usize>(entry + self.comp_slot) };
+                    if self.host_drws.iter().any(|&(ci, d)| ci == h && d == drw) {
+                        let sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) };
+                        if plausible(sg) && self.host_sgs.contains(&sg) && !live_sgs.contains(&sg) {
+                            live_sgs.push(sg);
+                        }
+                    }
+                }
+            }
+            if include_meta_lender {
+                if let Some(l) = self.meta_lender {
+                    if l < cc && !host_list.contains(&l) {
+                        let entry = ep + l * nm::COMP_ENTRY_STRIDE;
+                        for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
+                            let sg = unsafe { rd::<usize>(entry + sg_off) };
+                            if plausible(sg) && !live_sgs.contains(&sg) {
+                                live_sgs.push(sg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        live_sgs
+    }
+
+    fn collect_live_host_sgs(&self, dh: usize) -> Vec<usize> {
+        self.collect_live_sgs_for_hosts(dh, &self.hosts, true, true)
+    }
+
+    /// Collects ONLY the per-ped `CPedRenderData` shader groups (`COMP_SG_HD/MID/LOW`) owned by
+    /// `self.emissive_hosts`, strictly excluding BOTH:
+    /// 1. `orig_drw->m_ShaderGroup` (the shared `DwdStore` drawable shader group used by NPCs), and
+    /// 2. any shader group shared with non-emissive body hosts when partial-emissive isolation is active.
+    fn collect_live_emissive_sgs(&self, dh: usize, _all_live_sgs: &[usize]) -> Vec<usize> {
+        if self.emissive_hosts.is_empty() || self.emissive_hosts.len() >= self.hosts.len() {
+            return self.collect_live_sgs_for_hosts(dh, &self.hosts, false, false);
+        }
+        let non_em_hosts: Vec<usize> = self
+            .hosts
+            .iter()
+            .copied()
+            .filter(|h| !self.emissive_hosts.contains(h))
+            .collect();
+        let non_em_sgs = self.collect_live_sgs_for_hosts(dh, &non_em_hosts, true, true);
+        let raw_em_sgs = self.collect_live_sgs_for_hosts(dh, &self.emissive_hosts, false, false);
+        crate::emissive::filter_emissive_sgs(&raw_em_sgs, &non_em_sgs)
+    }
+
+    /// Reconciles `self.host_sgs`, `ped_tex::PACK_MAP`, and `self.shader_guard` against `live_sgs`:
+    /// drops freed install-time SGs without dereferencing them, prunes dead shaders from
+    /// `shader_guard` (releasing pinned streaming refs), and captures any newly rebuilt live SGs.
+    fn reconcile_host_sgs(&mut self, live_sgs: &[usize]) {
+        let (dead_sgs, added_sgs) = reconcile_live_host_sgs(&mut self.host_sgs, live_sgs);
+        if self.used_ped_tex_hooks {
+            for dead_sg in &dead_sgs {
+                crate::ped_tex::clear_pack_sg(*dead_sg);
+            }
+        }
+        if !dead_sgs.is_empty() {
+            let _ = self.shader_guard.prune_dead_shaders_for_groups(live_sgs);
+        }
+        if !added_sgs.is_empty() {
+            let mut all_h: Vec<u32> = PED_SAMPLER_HASHES.to_vec();
+            for &sg in &added_sgs {
+                for h in collect_sg_texture_hashes(sg) {
+                    if !all_h.contains(&h) {
+                        all_h.push(h);
+                    }
+                    if !PED_SAMPLER_HASHES.contains(&h) && !self.extra_hashes.contains(&h) {
+                        self.extra_hashes.push(h);
+                    }
+                }
+            }
+            self.shader_guard.capture_groups(&added_sgs, &all_h);
+        }
     }
 
     fn bind_all_on_sg(
@@ -4735,6 +5834,9 @@ impl EnhancedAvatarSwap {
         n_bump: Option<usize>,
         n_zero: Option<usize>,
     ) -> usize {
+        if !validate_live_shader_group(sg) {
+            return 0;
+        }
         let bindings = TextureBindings {
             diffuse: Some(diff_ptr),
             bump: bump_ptr,
@@ -4788,7 +5890,7 @@ impl EnhancedAvatarSwap {
     /// grow freed our old array a second time and restore wrote saved values into the freed remap
     /// buffer (crash a few seconds after holstering). Detects that and drops everything of ours
     /// the game took over, so only live arrays are ever freed or written.
-    fn absorb_game_rebuild(&mut self, rdp: usize) {
+    fn absorb_game_rebuild(&mut self, rdp: usize) -> bool {
         if absorb_game_skin_rebuild(
             rdp,
             &mut self.saved_active_bone_bufs,
@@ -4799,6 +5901,9 @@ impl EnhancedAvatarSwap {
             viper::log!(
                 "model-replacement: the game rebuilt the character's skin tables (a piece was added, e.g. a holstered weapon); re-applying the custom model's bones on the new ones"
             );
+            true
+        } else {
+            false
         }
     }
 
@@ -4846,7 +5951,7 @@ impl EnhancedAvatarSwap {
         self.morph_last_ms = now_ms;
         for pm in &mut self.morph_parts {
             if unsafe { pm.write_to_vb(&w) } && plausible(pm.vb_sga) {
-                if !sga_flush::flush_buffer_quiet(pm.vb_sga, "morph_vb") {
+                if self.morph_is_discrete || !sga_flush::flush_buffer_quiet(pm.vb_sga, "morph_vb") {
                     self.morph_is_discrete = true;
                     unsafe {
                         let _ = pm.swap_discrete_vb();
@@ -4922,6 +6027,30 @@ impl EnhancedAvatarSwap {
             let same_rd_now = dh_now == self.dh
                 && rds.contains(&self.rd_ptr)
                 && unsafe { rd::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) } == self.entries_ptr;
+            // If RAGE9 replaced any host component's `COMP_SG_HD` in-place (without reallocating
+            // `CPedRenderData`, e.g. accessory/holster shader refresh), immediately refresh
+            // `PACK_SG_BANKS` so `ped_tex::get_comp_hook` keeps routing our isolated cloned
+            // drawable instead of falling back to the vanilla garment!
+            if same_rd_now && self.used_ped_tex_hooks && !self.sg_map_last.is_empty() {
+                let cc = (unsafe { rd::<u32>(self.rd_ptr + nm::RD_COMP_COUNT) } as usize)
+                    .min(MAX_PED_COMPONENTS);
+                let sg_drifted = self.host_drws.iter().any(|&(ci, drw)| {
+                    if ci >= cc {
+                        return false;
+                    }
+                    let cur_sg = unsafe {
+                        rd::<usize>(self.entries_ptr + ci * nm::COMP_ENTRY_STRIDE + nm::COMP_SG_HD)
+                    };
+                    plausible(cur_sg)
+                        && !self
+                            .sg_map_last
+                            .iter()
+                            .any(|&(m_drw, m_sg, _, _, _)| m_drw == drw && m_sg == cur_sg)
+                });
+                if sg_drifted {
+                    self.refresh_sg_map(dh_now);
+                }
+            }
             // The skin-table sync (compare-before-write) runs when the tables moved, after it
             // last wrote, and otherwise every 2 s.
             let now_sync = g.now_ms();
@@ -4944,6 +6073,7 @@ impl EnhancedAvatarSwap {
                 self.skin_sync_wrote = false;
             }
             let mut remap_flush: Vec<(usize, &'static str)> = Vec::new();
+            let mut any_skin_rebuilt = false;
             for &rdp in &rds {
                 {
                     unsafe {
@@ -4958,7 +6088,9 @@ impl EnhancedAvatarSwap {
                 }
                 self.keep_host_meta(rdp);
                 if same_rd_now && skin_sync_due && !self.gpu_skin_specs.is_empty() {
-                    self.absorb_game_rebuild(rdp);
+                    if self.absorb_game_rebuild(rdp) {
+                        any_skin_rebuilt = true;
+                    }
                     let _ = unsafe {
                         grow_rd_active_bones_for_specs(
                             rdp,
@@ -4994,7 +6126,50 @@ impl EnhancedAvatarSwap {
             SKIN_TRUST.store(false, core::sync::atomic::Ordering::Relaxed);
             if !remap_flush.is_empty() {
                 self.skin_sync_wrote = true;
-                let _ = sga_flush::flush_buffers(&remap_flush, "avatar_remap_resync");
+                // CRITICAL: NEVER invoke Layer 3 `gbuf_create_resource` (`remade=true`) on a
+                // game-owned `RD_SKIN_REMAP_BUF`! Use native `sga::CreateBuffer` (`0x140AD0AD0`)
+                // replacement (or in-place-only `flush_buffer_quiet`) so RAGE9's deferred-delete
+                // worker and render thread never see an in-place remade game remap buffer
+                // (fixes CrAcKy `mr-0312.log` beta.95 crash immediately after skin-table rebuild).
+                let mut replaced_origs: Vec<usize> = Vec::new();
+                for &rdp in &rds {
+                    let replaced = unsafe {
+                        install_native_skin_remap_buffer(
+                            dh_now,
+                            rdp,
+                            &mut self.gpu_skin_u16_backup,
+                            &mut self.saved_skin_remap_bufs,
+                        )
+                    };
+                    if let Some((orig_a8, new_a8, byte_len)) = replaced {
+                        replaced_origs.push(orig_a8);
+                        viper::log!(
+                            "model-replacement: sga_flush[avatar_remap_resync_native] rd={rdp:#x} orig={orig_a8:#x} -> new={new_a8:#x} len={byte_len} (0x140ad0ad0)"
+                        );
+                    }
+                }
+                for &(buf, _) in &remap_flush {
+                    if !replaced_origs.contains(&buf) {
+                        let _ = sga_flush::flush_buffer_quiet(buf, "avatar_remap_resync");
+                    }
+                }
+            }
+            if any_skin_rebuilt {
+                // RAGE9 just rebuilt skin/component tables in-place: drop cached `(shader, slot)`
+                // entries, refresh the render-thread SG map, prune freed install-time `host_sgs`
+                // and `shader_guard` entries, and defer initial texture bind / upkeep walk until
+                // the rebuild settles (prevents CrAcKy beta.98 crash from binding freed install-time
+                // `self.host_sgs` on the frame right after `avatar_remap_resync_native`!).
+                self.slot_cache = Default::default();
+                self.last_walk_ms = g.now_ms();
+                self.refresh_sg_map(dh_now);
+                let live_sgs = self.collect_live_host_sgs(dh_now);
+                if !live_sgs.is_empty() {
+                    self.reconcile_host_sgs(&live_sgs);
+                }
+                if !self.tex_bound {
+                    return;
+                }
             }
         }
 
@@ -5012,6 +6187,20 @@ impl EnhancedAvatarSwap {
             if !ready {
                 return;
             }
+            // Cache VirtualQuery regions for the one-time emissive shader + initial texture bind
+            // so VODKA/LARP does not burn hundreds of uncached VirtualQueryEx syscalls here.
+            let _region_cache = crate::live_ptrs::ScopedRegionCacheGuard::enter();
+            // Collect ONLY live shader groups from `dh_now` before initial texture/emissive bind!
+            // If RAGE9 rebuilt `CPedRenderData` between install and texture upload completion
+            // (CrAcKy beta.98: partner Lucia `rd=0x2699bdf60` rebuilt 0.58s after install),
+            // `self.host_sgs` still held freed install-time `grmShaderGroup*`s whose dereference
+            // in `bind_all_on_sg` / `grcEffectVars_LookupVar` crashed immediately.
+            let sgs = self.collect_live_host_sgs(dh_now);
+            if sgs.is_empty() {
+                return;
+            }
+            self.reconcile_host_sgs(&sgs);
+            self.refresh_sg_map(dh_now);
             let Some(diff_ptr) = resolve_runtime_texture_ptr(g, rt) else {
                 return;
             };
@@ -5040,7 +6229,6 @@ impl EnhancedAvatarSwap {
             let n_bump = aux(self.pending_neutral[1]);
             let n_zero = aux(self.pending_neutral[2]);
 
-            let sgs = self.host_sgs.clone();
             let mut total = 0usize;
             for sg in &sgs {
                 total += self.bind_all_on_sg(*sg, diff_ptr, bump_ptr, spec_ptr, n_detail, n_bump, n_zero);
@@ -5056,57 +6244,196 @@ impl EnhancedAvatarSwap {
                 if let Some(em_sh) = crate::emissive::build_ped_emissive_shader(
                     diff_ptr, bump_ptr, spec_ptr, em_ptr, n_detail, n_bump, n_zero, nits,
                 ) {
-                    // Remove host SGs from `ped_tex::PACK_MAP` BEFORE installing `em_sh` so the
-                    // render-thread `setter_hook` does not concurrently call `SetTextureByHash`
-                    // on our owned `ped_standard_emissive_layer` shader or clobber its zeroed
-                    // DetailTex/DetailBump slots!
-                    if self.used_ped_tex_hooks {
-                        for &sg in &sgs {
-                            crate::ped_tex::clear_pack_sg(sg);
-                        }
-                    }
-                    let mut swapped = 0usize;
-                    for &sg in &sgs {
+                    // Inherit the host ped shader's / drawable's upper sub-bucket render-pass mask
+                    // (`0x7F00`: CSM directional sun shadows, paraboloid/local shadows, reflections,
+                    // RT passes) onto `em_sh + 0x3C` BEFORE swapping `em_sh` into any shader group!
+                    // `InitFromEffect` leaves `*(u32*)(em_sh + 0x3C)` at `0x0000_0001` (opaque
+                    // bucket 0 only, zero shadow sub-buckets), which broke shadows on emissive VRMs.
+                    let mut orig_sh_bmask: Option<u32> = None;
+                    let mut orig_sh_tail: Option<[u8; 8]> = None;
+                    'find_orig_sh: for &sg in &sgs {
                         if !plausible(sg) || !crate::live_ptrs::is_readable(sg + nm::SG_COUNT, 2) {
                             continue;
                         }
                         let sh_arr = unsafe { rd::<usize>(sg + nm::SG_SHADERS) };
                         let sh_cnt = (unsafe { rd::<u16>(sg + nm::SG_COUNT) } as usize).min(64);
-                        if sh_cnt == 0 || !plausible(sh_arr) || !pal_mem_writable(sh_arr, sh_cnt * 8) {
+                        if sh_cnt == 0 || !plausible(sh_arr) || !crate::live_ptrs::is_readable(sh_arr, sh_cnt * 8) {
                             continue;
                         }
                         for si in 0..sh_cnt {
-                            let slot_addr = sh_arr + si * 8;
-                            let orig_sh = unsafe { rd::<usize>(slot_addr) };
-                            if orig_sh != em_sh {
-                                if !self.saved_sg_shaders.iter().any(|&(a, _)| a == slot_addr) {
-                                    self.saved_sg_shaders.push((slot_addr, orig_sh));
+                            let cand_sh = unsafe { rd::<usize>(sh_arr + si * 8) };
+                            if plausible(cand_sh) && cand_sh != em_sh {
+                                if let Some(m) = crate::emissive::shader_bucket_mask_u32(cand_sh) {
+                                    orig_sh_bmask = Some(m);
+                                    orig_sh_tail = crate::emissive::shader_tail_bytes(cand_sh);
+                                    break 'find_orig_sh;
                                 }
-                                unsafe { wr::<usize>(slot_addr, em_sh) };
-                                swapped += 1;
                             }
                         }
                     }
-                    let bucket_mask = crate::emissive::shader_bucket_mask(em_sh) as u32;
-                    for &(_, d) in &self.host_drws {
+                    let host_drw_bmask: Option<u32> = self.host_drws.iter().find_map(|&(_, d)| {
+                        (plausible(d) && crate::live_ptrs::is_readable(d + nm::DRAWABLE_BUCKET_MASKS, 4))
+                            .then(|| unsafe { rd::<u32>(d + nm::DRAWABLE_BUCKET_MASKS) })
+                            .filter(|&m| m != 0)
+                    });
+                    let em_bmask_before = crate::emissive::shader_bucket_mask_u32(em_sh).unwrap_or(1);
+                    let em_tail_before = crate::emissive::shader_tail_bytes(em_sh);
+                    let merged_bmask = crate::emissive::merge_ped_shader_bucket_mask(
+                        em_bmask_before,
+                        orig_sh_bmask,
+                        host_drw_bmask,
+                    );
+                    if merged_bmask != em_bmask_before {
+                        let _ = crate::emissive::set_shader_bucket_mask_u32(em_sh, merged_bmask);
+                    }
+                    let bucket_mask_lo = (merged_bmask & 0xFF) as u8;
+
+                    // Primary path (100% NPC-isolated, zero game-SG mutation):
+                    // Build a private `ClonedEmissiveShaderGroup` whose `m_Shaders` array points
+                    // exclusively to `em_sh`, wire it ONLY to this ped's emissive host(s) via
+                    // `ClonedHostDrawable::set_shader_group` and `ped_tex::get_comp_hook`
+                    // (`target_sg`), and NEVER mutate `orig_drw->m_ShaderGroup` or any
+                    // `COMP_SG_HD/MID/LOW`! Nearby NPCs sharing `orig_drw` remain 100% untouched.
+                    let em_sgs = self.collect_live_emissive_sgs(dh_now, &sgs);
+                    let mut swapped = 0usize;
+                    let mut cloned_em_sg_ptr = 0usize;
+                    if self.used_ped_tex_hooks {
+                        let template_sg = self
+                            .host_drws
+                            .iter()
+                            .filter(|&&(ci, _)| self.host_uses_emissive(ci))
+                            .find_map(|&(_, orig_d)| {
+                                (plausible(orig_d)
+                                    && crate::live_ptrs::is_readable(
+                                        orig_d + nm::DRAWABLE_SHADER_GROUP,
+                                        8,
+                                    ))
+                                .then(|| unsafe { rd::<usize>(orig_d + nm::DRAWABLE_SHADER_GROUP) })
+                                .filter(|&sg| plausible(sg))
+                            })
+                            .or_else(|| em_sgs.first().copied())
+                            .or_else(|| sgs.first().copied())
+                            .unwrap_or(0);
+                        let min_slots = self
+                            .cloned_drws
+                            .iter()
+                            .filter(|c| self.host_uses_emissive(c.comp_idx))
+                            .map(|c| c.shader_idx() as usize + 1)
+                            .max()
+                            .unwrap_or(1);
+                        if let Some(em_sg) = crate::emissive::ClonedEmissiveShaderGroup::build_from_live(
+                            template_sg,
+                            em_sh,
+                            min_slots,
+                        ) {
+                            let sg_ptr = em_sg.sg_ptr();
+                            for c in &mut self.cloned_drws {
+                                if self.emissive_hosts.is_empty()
+                                    || self.emissive_hosts.contains(&c.comp_idx)
+                                {
+                                    c.set_shader_group(sg_ptr);
+                                }
+                            }
+                            if let Some(prev) = self.cloned_emissive_sg.replace(em_sg) {
+                                crate::deferred_retire::retire_cloned_emissive_sg(prev);
+                            }
+                            cloned_em_sg_ptr = sg_ptr;
+                            // Publish `target_sg = sg_ptr` into `ped_tex::PACK_SG_BANKS` for ONLY
+                            // this ped's emissive host(s).
+                            self.refresh_sg_map(dh_now);
+                        }
+                    }
+                    if cloned_em_sg_ptr == 0 {
+                        // Fallback when `ped_tex` hooks are unavailable: swap ONLY per-ped
+                        // `COMP_SG_HD/MID/LOW` slots (never shared `orig_drw->m_ShaderGroup`).
+                        if self.used_ped_tex_hooks {
+                            for &sg in &em_sgs {
+                                crate::ped_tex::clear_pack_sg(sg);
+                            }
+                        }
+                        for &sg in &em_sgs {
+                            if !plausible(sg)
+                                || !crate::live_ptrs::is_readable(sg + nm::SG_COUNT, 2)
+                                || sg_diffuse_shader(sg).is_none()
+                            {
+                                continue;
+                            }
+                            let sh_arr = unsafe { rd::<usize>(sg + nm::SG_SHADERS) };
+                            let sh_cnt = (unsafe { rd::<u16>(sg + nm::SG_COUNT) } as usize).min(64);
+                            if sh_cnt == 0 || !plausible(sh_arr) || !pal_mem_writable(sh_arr, sh_cnt * 8) {
+                                continue;
+                            }
+                            for si in 0..sh_cnt {
+                                let slot_addr = sh_arr + si * 8;
+                                let orig_sh = unsafe { rd::<usize>(slot_addr) };
+                                if orig_sh != em_sh {
+                                    if !self.saved_sg_shaders.iter().any(|&(a, _)| a == slot_addr) {
+                                        self.saved_sg_shaders.push((slot_addr, orig_sh));
+                                    }
+                                    unsafe { wr::<usize>(slot_addr, em_sh) };
+                                    swapped += 1;
+                                }
+                            }
+                        }
+                    }
+                    let partial_em_drw =
+                        !self.emissive_hosts.is_empty() && self.emissive_hosts.len() < self.hosts.len();
+                    for &(ci, orig_d) in &self.host_drws {
+                        if partial_em_drw && !self.emissive_hosts.contains(&ci) {
+                            continue;
+                        }
+                        let d = self
+                            .cloned_drws
+                            .iter()
+                            .find(|c| c.comp_idx == ci)
+                            .map(|c| c.drw_ptr())
+                            .unwrap_or(orig_d);
+                        let is_cloned_d = d != orig_d;
                         if plausible(d) && pal_mem_writable(d + nm::DRAWABLE_BUCKET_MASKS, 16) {
                             let masks = unsafe { rd::<[u32; 4]>(d + nm::DRAWABLE_BUCKET_MASKS) };
                             let mut new_masks = masks;
                             for m in new_masks.iter_mut().filter(|m| **m != 0) {
-                                *m |= bucket_mask;
+                                *m |= merged_bmask;
                             }
                             if new_masks != masks {
-                                if !self.saved_bucket_masks.iter().any(|&(dd, _)| dd == d) {
+                                if !is_cloned_d && !self.saved_bucket_masks.iter().any(|&(dd, _)| dd == d) {
                                     self.saved_bucket_masks.push((d, masks));
                                 }
                                 unsafe { wr::<[u32; 4]>(d + nm::DRAWABLE_BUCKET_MASKS, new_masks) };
+                            }
+                        }
+                        if plausible(d) && crate::live_ptrs::is_readable(d + nm::DRAWABLE_LODS, 8) {
+                            let lod0 = unsafe { rd::<usize>(d + nm::DRAWABLE_LODS) };
+                            if plausible(lod0) && crate::live_ptrs::is_readable(lod0, 16) {
+                                let models = unsafe { rd::<usize>(lod0 + nm::LOD_MODELS) };
+                                let mcnt = (unsafe { rd::<u16>(lod0 + nm::LOD_COUNT) } as usize).min(16);
+                                if mcnt > 0
+                                    && plausible(models)
+                                    && crate::live_ptrs::is_readable(models, mcnt * 8)
+                                {
+                                    for mi in 0..mcnt {
+                                        let m = unsafe { rd::<usize>(models + mi * 8) };
+                                        if plausible(m) && pal_mem_writable(m + nm::MODEL_MASK, 1) {
+                                            let old_mm = unsafe { rd::<u8>(m + nm::MODEL_MASK) };
+                                            let new_mm = old_mm | bucket_mask_lo;
+                                            if new_mm != old_mm {
+                                                if !is_cloned_d && !self.saved_model_masks.iter().any(|&(mm, _)| mm == m) {
+                                                    self.saved_model_masks.push((m, old_mm));
+                                                }
+                                                unsafe { wr::<u8>(m + nm::MODEL_MASK, new_mm) };
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                     self.custom_emissive_shader = Some(em_sh);
                     self.last_emissive_nits = nits;
                     viper::log!(
-                        "model-replacement: emissive shader active (ped_standard_emissive_layer={em_sh:#x}, emissive_tex={em_ptr:#x}, clock={h:02}:{m:02}, nits={nits:.1}, bmask={bucket_mask:#x}, swapped={swapped} slot(s))"
+                        "model-replacement: emissive shader active (ped_standard_emissive_layer={em_sh:#x}, emissive_tex={em_ptr:#x}, clock={h:02}:{m:02}, nits={nits:.1}, bmask={em_bmask_before:#x}->{merged_bmask:#x}, orig_sh_bmask={orig_sh_bmask:#x?}, em_tail={em_tail_before:02x?}, orig_tail={orig_sh_tail:02x?}, em_hosts={:?}, cloned_em_sg={cloned_em_sg_ptr:#x}, em_sgs={}, swapped={swapped} slot(s))",
+                        self.emissive_hosts,
+                        em_sgs.len(),
                     );
                 } else {
                     viper::log!(
@@ -5171,36 +6498,12 @@ impl EnhancedAvatarSwap {
         let upkeep_t0 = viper_rt::sys::now_us();
         let mut rebinds = 0u32;
         let mut rebind_us = 0u64;
-        let mut live_sgs: Vec<usize> = Vec::new();
-        for rdp in crate::live_ptrs::render_data_ptrs(dh) {
-            let cc = (unsafe { rd::<u32>(rdp + nm::RD_COMP_COUNT) } as usize).min(MAX_PED_COMPONENTS);
-            let ep = unsafe { rd::<usize>(rdp + nm::RD_COMP_ENTRIES) };
-            if !plausible(ep) {
-                continue;
-            }
-            for &h in &self.hosts {
-                if h >= cc {
-                    continue;
-                }
-                let entry = ep + h * nm::COMP_ENTRY_STRIDE;
-                for sg_off in [nm::COMP_SG_HD, nm::COMP_SG_MID, nm::COMP_SG_LOW] {
-                    let sg = unsafe { rd::<usize>(entry + sg_off) };
-                    if plausible(sg) && !live_sgs.contains(&sg) {
-                        live_sgs.push(sg);
-                    }
-                }
-                // The worn drawable's own group, only when it is one we bound at install (as
-                // before the crash fix: groups we never bound are not ours to keep bound).
-                let drw = unsafe { rd::<usize>(entry + self.comp_slot) };
-                // A drawable we built into, still worn: live, plain read.
-                if self.host_drws.iter().any(|&(ci, d)| ci == h && d == drw) {
-                    let sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) };
-                    if plausible(sg) && self.host_sgs.contains(&sg) && !live_sgs.contains(&sg) {
-                        live_sgs.push(sg);
-                    }
-                }
-            }
-        }
+        let live_sgs = self.collect_live_host_sgs(dh);
+        let live_em_sgs = if self.custom_emissive_shader.is_some() && self.cloned_emissive_sg.is_none() {
+            self.collect_live_emissive_sgs(dh, &live_sgs)
+        } else {
+            Vec::new()
+        };
 
         let aux = |t: Option<RuntimeTexture>| t.and_then(|t| resolve_runtime_texture_ptr(g, t));
         let mut resolved: Option<(Option<usize>, Option<usize>, Option<usize>, Option<usize>, Option<usize>)> = None;
@@ -5217,32 +6520,26 @@ impl EnhancedAvatarSwap {
             }
             let mut drifted = false;
             if let Some(em_sh) = self.custom_emissive_shader {
-                // Keep our owned `ped_standard_emissive_layer` shader installed across all live host
-                // shader groups (and never overwrite its emissive samplers with standard `bind_all_on_sg`).
-                if pal_mem_writable(sh_arr, sh_cnt * 8) {
-                    for si in 0..sh_cnt {
-                        let slot_addr = sh_arr + si * 8;
-                        let sh = unsafe { rd::<usize>(slot_addr) };
-                        if sh != em_sh {
-                            if !self.saved_sg_shaders.iter().any(|&(a, _)| a == slot_addr) {
-                                self.saved_sg_shaders.push((slot_addr, sh));
+                if live_em_sgs.contains(&sg) {
+                    // Keep our owned `ped_standard_emissive_layer` shader installed ONLY on live
+                    // emissive host shader groups (never touching non-emissive body hosts!).
+                    if pal_mem_writable(sh_arr, sh_cnt * 8) {
+                        for si in 0..sh_cnt {
+                            let slot_addr = sh_arr + si * 8;
+                            let sh = unsafe { rd::<usize>(slot_addr) };
+                            if sh != em_sh {
+                                if !self.saved_sg_shaders.iter().any(|&(a, _)| a == slot_addr) {
+                                    self.saved_sg_shaders.push((slot_addr, sh));
+                                }
+                                unsafe { wr::<usize>(slot_addr, em_sh) };
+                                rebinds += 1;
                             }
-                            unsafe { wr::<usize>(slot_addr, em_sh) };
-                            rebinds += 1;
                         }
                     }
+                    continue;
                 }
-                continue;
             }
-            for si in 0..sh_cnt {
-                let sh = unsafe { rd::<usize>(sh_arr + si * 8) };
-                if !plausible(sh) {
-                    continue;
-                }
-                let data = unsafe { rd::<usize>(sh + nm::SHADER_DATA) };
-                if !plausible(data) {
-                    continue;
-                }
+            for (sh, data) in read_live_shader_data_entries(sg) {
                 for slot in self.slot_cache.slots(sh).into_iter().flatten() {
                     {
                         let cur_view = crate::sga_flush::safe_instance_get_texture_view(data, slot)
@@ -5258,6 +6555,9 @@ impl EnhancedAvatarSwap {
                 }
             }
             if drifted {
+                if !validate_live_shader_group(sg) {
+                    continue;
+                }
                 let t_rb = viper_rt::sys::now_us();
                 // A group of the live entries: no system call per pointer while re-binding.
                 crate::live_ptrs::TRUST_LIVE.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -5306,69 +6606,112 @@ impl EnhancedAvatarSwap {
     }
 
     /// Cleanly clears render-thread `ped_tex` overrides, restores ALL shader slots (via
+    /// Checks whether `dh` still belongs to a live ped in the world (player or any ped in the
+    /// ped pool). When a partner protagonist despawns, `self.dh` may already be freed or recycled,
+    /// so `restore` must NOT dereference or mutate `self.dh` / `keep_hidden` / `render_data_ptrs`.
+    fn is_dh_live_in_world(g: &Game<'_>, dh: usize) -> bool {
+        if !plausible(dh) {
+            return false;
+        }
+        if let Ok(me) = g.player() {
+            if crate::live_ptrs::ped_draw_handler(&me) == dh {
+                return true;
+            }
+        }
+        g.peds().iter().any(|p| crate::live_ptrs::ped_draw_handler(p) == dh)
+    }
+
     /// `ShaderSlotGuard` with balanced streaming refs), restores strand hair masks, geometry shader
     /// indices, bone palettes + cached `pmaps`, VB/MD buffers + LODs + visibility mask, flushes
-    /// GPU VRAM, and releases custom textures!
+    /// GPU VRAM, and defer-retires cloned drawables, morph VBs, and custom textures!
     pub fn restore(&mut self, g: &Game<'_>) {
-        // Restore any double-buffered discrete-VRAM morph `grcVertexBuffer` pointers back to the
-        // original stock `vb_sga` before restoring VB bytes!
-        for pm in &mut self.morph_parts {
-            unsafe { pm.restore_geom_vb() };
-        }
-        // 0. Clear render-thread `ped_tex` overrides BEFORE restoring shader slots & releasing textures!
+        // 0. Clear ONLY this ped's render-thread `ped_tex` overrides FIRST so no new render-thread
+        //    draw calls can pick up our cloned drawables or custom textures, while keeping any
+        //    simultaneous partner protagonist swap 100% intact!
         if self.used_ped_tex_hooks {
-            crate::ped_tex::set_alt_suppress(0, &[]);
-            crate::ped_tex::set_pack_sg_map(&[]);
-            crate::ped_tex::set_pack_mat_lender(0, 0, 0, &[]);
+            crate::ped_tex::set_owner_alt_suppress(self.dh, 0, &[]);
+            crate::ped_tex::clear_owner_pack_sg_map(self.dh);
+            crate::ped_tex::clear_owner_pack_mat_lender(self.dh);
             for &sg in &self.host_sgs {
                 crate::ped_tex::clear_pack_sg(sg);
             }
             self.used_ped_tex_hooks = false;
         }
 
-        // Undo the per-frame re-hides first (only the bits they changed), so the install-time
+        // Restore any double-buffered discrete-VRAM morph `grcVertexBuffer` pointers back to the
+        // original stock `vb_sga` before restoring VB bytes, and hand every retired `MorphGrcVb`
+        // CPU wrapper to `deferred_retire` so dropping `self` never UAFs the render thread!
+        let morph_write_geom = !self.cloned_drws.is_empty() || self.is_live();
+        for pm in &mut self.morph_parts {
+            let retired_vbs = unsafe { pm.restore_geom_vb(morph_write_geom) };
+            for w in retired_vbs {
+                crate::deferred_retire::retire_morph_vb(w);
+            }
+        }
+
+        // Verify `self.dh` still belongs to a live ped in the world before touching any per-ped
+        // `CPedDrawHandler` or `CPedRenderData` memory (prevents writing into a despawned or
+        // recycled partner ped when `partner ... despawned or out of range` triggers restore!).
+        let ped_alive = Self::is_dh_live_in_world(g, self.dh);
+
+        // Undo the per-frame re-hides first (only if the ped is still alive), so the install-time
         // saves below put the true originals back last.
-        self.keep_hidden.restore(self.dh);
+        if ped_alive {
+            self.keep_hidden.restore(self.dh);
+        } else {
+            self.keep_hidden.hand_off();
+        }
 
         // Check whether the original `CPedRenderData` is still live & un-rebuilt before touching
         // any per-`CPedRenderData` or `grmShaderGroup*` pointers (prevents use-after-free when a
-        // ped's outfit was rebuilt before restore!).
-        let same_rd = plausible(self.dh)
+        // ped's outfit was rebuilt or the ped despawned before restore!).
+        let same_rd = ped_alive
+            && plausible(self.dh)
             && render_data_ptrs(self.dh).contains(&self.rd_ptr)
             && crate::live_ptrs::is_readable(self.rd_ptr + nm::RD_COMP_ENTRIES, 8)
             && unsafe { rd::<usize>(self.rd_ptr + nm::RD_COMP_ENTRIES) } == self.entries_ptr;
+        // CRITICAL (CrAcKy beta.114 crash at 490.935s on `host_drawable_changed`):
+        // When isolated cloned drawables are active (`!self.cloned_drws.is_empty()`), `self.parts`
+        // is empty so `self.is_live()` was vacuously `true` even after RAGE9 swapped and freed a
+        // host drawable in-place on the same `CPedRenderData`! Verify every installed host
+        // drawable is still mounted on `self.dh` before touching any `gtaDrawable`/`grmShaderGroup`
+        // or calling `restore_ped_components(&self.comp_guard)` (which would write freed drawable
+        // pointers back into `CPedRenderData`!).
+        let hosts_worn = same_rd && self.hosts_worn_plain(self.dh);
+        let safety = evaluate_restore_safety(
+            ped_alive,
+            same_rd,
+            !self.cloned_drws.is_empty(),
+            self.is_live(),
+            hosts_worn,
+        );
+        let all_live = safety.host_drawables_live;
 
         // 1. Restore all captured shader slots BEFORE releasing custom runtime textures (only if
-        //    `CPedRenderData` is still intact; otherwise discard to release streaming refs safely).
+        //    both `CPedRenderData` AND every installed host drawable are still intact; otherwise
+        //    discard to avoid writing into freed `grmShaderGroup`s!).
         self.tex_backup.slots.clear();
-        // After an outfit change the host drawables (and their shader groups) may already be
-        // streamed out and freed: writing saved texture slots into them corrupted freed memory
-        // (crash right after a clothing change). Only restore into drawables still holding our
-        // parts.
-        let all_live = self.is_live();
-        // CRITICAL: `grmShaderGroup`s live inside static `DwdStore` drawables, NOT `CPedRenderData`!
-        // When an outfit changes (`!same_rd`) while host drawables are still streamed in (`all_live`),
-        // we MUST compare-and-restore every live `grmShaderGroup` slot still pointing to our owned
-        // `ped_standard_emissive_layer` shader BEFORE releasing custom `RuntimeTexture`s — otherwise
-        // the render thread draws a live shader group referencing freed textures (CrAcKy beta.69 crash!).
         unsafe {
             let _ = restore_emissive_sg_slots(
                 &mut self.saved_sg_shaders,
                 self.custom_emissive_shader,
-                same_rd,
+                safety.rd_live,
                 all_live,
                 pal_mem_writable,
             );
         }
-        if same_rd && all_live {
+        if safety.rd_live && all_live {
             self.shader_guard.restore();
         } else {
             self.shader_guard.discard();
         }
         self.custom_emissive_shader = None;
 
-        // 1b. Restore strand hair masks only when `CPedRenderData` is still live.
-        if same_rd {
+        // 1b. Restore `CPedRenderData`-owned strand hair masks, GPU skinning buffers, metadata,
+        //     component flags, and hidden masks whenever `CPedRenderData` itself is still live
+        //     (even if a host drawable was replaced in-place via `host_drawable_changed`!), and
+        //     always retire/defer-free our heap-allocated skin remap / active-bone buffers.
+        if safety.rd_live {
             for (rdp, orig_mask) in self.saved_hair_masks.drain(..) {
                 if crate::live_ptrs::is_readable(rdp + RD_HAIR_ACTIVE_MASK, 8) {
                     unsafe {
@@ -5381,7 +6724,8 @@ impl EnhancedAvatarSwap {
         }
 
         // 2. Restore patched geometry shader indices, frustum bounds, bone palettes + cached
-        //    `pmaps`, VBs + MDs, LODs + HD shader groups, and visibility mask.
+        //    `pmaps`, VBs + MDs, LODs + HD shader groups, and `comp_guard` ONLY when all host
+        //    drawables are verified live!
         if all_live {
             for (drw, orig) in self.saved_drw_bounds.drain(..) {
                 if pal_mem_writable(drw + DRAWABLE_CULL_SPHERE, 48) {
@@ -5413,7 +6757,7 @@ impl EnhancedAvatarSwap {
             let mut reverted = (0usize, 0usize);
             for sp in self.saved_palettes.drain(..) {
                 unsafe {
-                    if same_rd {
+                    if safety.rd_live {
                         for (pm, orig) in sp.pmaps {
                             if crate::live_ptrs::is_readable(pm, orig.len() * 2) {
                                 for (k, &bi) in orig.iter().enumerate() {
@@ -5421,7 +6765,7 @@ impl EnhancedAvatarSwap {
                                 }
                             }
                         }
-                    } else {
+                    } else if ped_alive {
                         let (p, r) = revert_rebuilt_rd_palette(
                             self.dh,
                             sp.comp_idx,
@@ -5435,7 +6779,7 @@ impl EnhancedAvatarSwap {
                         reverted.0 += p;
                         reverted.1 += r;
                     }
-                    if pal_mem_writable(sp.pal_ptr, sp.orig_ids.len() * 4) {
+                    if sp.pal_ptr != 0 && !sp.orig_ids.is_empty() && pal_mem_writable(sp.pal_ptr, sp.orig_ids.len() * 4) {
                         for (k, &id) in sp.orig_ids.iter().enumerate() {
                             wr::<u32>(sp.pal_ptr + k * 4, id);
                         }
@@ -5454,61 +6798,24 @@ impl EnhancedAvatarSwap {
                     let _ = sga_flush::flush_buffer_quiet(buf, "avatar_restore_remap_revert");
                 }
             }
-            // CRITICAL ORDERING: shrink `active_counts` (`u32_backup`) BEFORE restoring
-            // `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
-            if same_rd {
-                unsafe {
-                    restore_gpu_skin_u32_backup(&mut self.gpu_skin_u32_backup);
-                    restore_gpu_skin_u16_backup(&mut self.gpu_skin_u16_backup);
-                }
-            } else {
-                self.gpu_skin_u16_backup.clear();
-                self.gpu_skin_u32_backup.clear();
-            }
-            unsafe {
-                restore_native_skin_remap_buffers(self.dh, same_rd, &mut self.saved_skin_remap_bufs);
-                restore_active_bone_buffers(same_rd, &mut self.saved_active_bone_bufs);
-            }
             for (drw, orig_bm) in self.saved_bucket_masks.drain(..) {
                 if pal_mem_writable(drw + nm::DRAWABLE_BUCKET_MASKS, 16) {
                     unsafe { wr::<[u32; 4]>(drw + nm::DRAWABLE_BUCKET_MASKS, orig_bm) };
                 }
             }
+            for (model, orig_mm) in self.saved_model_masks.drain(..) {
+                if pal_mem_writable(model + nm::MODEL_MASK, 1) {
+                    unsafe { wr::<u8>(model + nm::MODEL_MASK, orig_mm) };
+                }
+            }
             for p in &self.parts {
                 p.restore();
             }
-            if same_rd {
-                let live_rds = render_data_ptrs(self.dh);
-                let meta_ranges = live_rd_meta_ranges(&live_rds);
-                let tables = live_rd_comp_table_ranges(&live_rds);
-                for (dst, orig) in self.saved_meta.drain(..) {
-                    if addr_in_aligned_ranges(dst, 16, 16, &meta_ranges)
-                        && crate::live_ptrs::is_readable(dst, 16)
-                    {
-                        unsafe {
-                            wr::<[u8; 16]>(dst, orig);
-                        }
-                    }
-                }
-                for (addr, orig_f) in self.saved_comp_flags.drain(..) {
-                    if addr_in_ranges(addr, 1, &tables)
-                        && valid_user_addr(addr)
-                        && crate::live_ptrs::is_readable(addr, 1)
-                    {
-                        unsafe { wr::<u8>(addr, orig_f) };
-                    }
-                }
-                for (rdp, orig_hm) in self.saved_hidden_masks.drain(..) {
-                    if live_rds.contains(&rdp)
-                        && crate::live_ptrs::is_readable(rdp + nm::RD_HIDDEN_MASK, 8)
-                    {
-                        unsafe { wr::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK, orig_hm) };
-                    }
-                }
+            if safety.rd_live {
                 restore_ped_components(&self.comp_guard);
             }
             let mut bufs = core::mem::take(&mut self.sga_bufs);
-            if !same_rd {
+            if !safety.rd_live {
                 // Never flush a freed `CPedRenderData`'s `RD_SKIN_REMAP_BUF` after an outfit rebuild!
                 bufs.retain(|&(_, tag)| tag != "skin_remap");
             }
@@ -5516,11 +6823,10 @@ impl EnhancedAvatarSwap {
                 let _ = sga_flush::flush_buffers(&bufs, "avatar_restore");
             }
         } else {
-            // Some part was no longer ours (its drawable changed), which used to leave EVERY other
-            // part holding the custom model: those shared garment drawables then showed pieces of
-            // it on whoever wore them next (a piece floating by the next model). Restore each part
-            // that is still ours, and flush its buffers.
-            // Read before the parts are restored (a restored part no longer reads as ours).
+            // Some host drawable was replaced/freed (e.g. `host_drawable_changed` or
+            // `render_data_rebuilt`): NEVER touch freed `gtaDrawable`/`grmModel`/`grmShaderGroup`
+            // pointers or restore stale `comp_guard` drawable pointers! Only restore legacy
+            // non-cloned `HostPatch` parts that still prove `.live()`.
             let live_pals: Vec<usize> = self
                 .parts
                 .iter()
@@ -5540,18 +6846,16 @@ impl EnhancedAvatarSwap {
                     }
                 }
             }
-            // Their bone palettes go back too, or the original pieces skin to the model's bones
-            // (only for models of parts still ours: the others may be freed).
             for sp in self.saved_palettes.drain(..) {
                 if !live_pals.contains(&sp.pal_ptr) {
                     continue;
                 }
-                if pal_mem_writable(sp.pal_ptr, sp.orig_ids.len() * 4) {
+                if sp.pal_ptr != 0 && !sp.orig_ids.is_empty() && pal_mem_writable(sp.pal_ptr, sp.orig_ids.len() * 4) {
                     for (k, &id) in sp.orig_ids.iter().enumerate() {
                         unsafe { wr::<u32>(sp.pal_ptr + k * 4, id) };
                     }
                 }
-                if same_rd {
+                if safety.rd_live {
                     for (pm, orig) in sp.pmaps {
                         if crate::live_ptrs::is_readable(pm, orig.len() * 2) {
                             for (k, &bi) in orig.iter().enumerate() {
@@ -5569,6 +6873,70 @@ impl EnhancedAvatarSwap {
                 let _ = sga_flush::flush_buffers(&bufs, "avatar_restore_partial");
             }
         }
+
+        // 2b. Always restore `CPedRenderData`-owned skinning buffers, metadata, component flags,
+        //     and hidden masks when `safety.rd_live` is true (and defer-free our heap-allocated
+        //     native skin remap / active-bone buffers even when `!safety.rd_live`).
+        //     CRITICAL ORDERING: shrink `active_counts` (`u32_backup`) BEFORE restoring
+        //     `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
+        if safety.rd_live {
+            discard_rebuilt_skin_backups(
+                &self.saved_active_bone_bufs,
+                &self.saved_skin_remap_bufs,
+                &mut self.gpu_skin_u32_backup,
+                &mut self.gpu_skin_u16_backup,
+            );
+            unsafe {
+                restore_gpu_skin_u32_backup(&mut self.gpu_skin_u32_backup);
+                restore_gpu_skin_u16_backup(&mut self.gpu_skin_u16_backup);
+            }
+        } else {
+            self.gpu_skin_u16_backup.clear();
+            self.gpu_skin_u32_backup.clear();
+        }
+        unsafe {
+            restore_native_skin_remap_buffers(
+                if ped_alive { self.dh } else { 0 },
+                safety.rd_live,
+                &mut self.saved_skin_remap_bufs,
+            );
+            restore_active_bone_buffers(safety.rd_live, &mut self.saved_active_bone_bufs);
+        }
+        if safety.rd_live {
+            let live_rds = render_data_ptrs(self.dh);
+            let meta_ranges = live_rd_meta_ranges(&live_rds);
+            let tables = live_rd_comp_table_ranges(&live_rds);
+            for (dst, orig) in self.saved_meta.drain(..) {
+                if addr_in_aligned_ranges(dst, 16, 16, &meta_ranges)
+                    && crate::live_ptrs::is_readable(dst, 16)
+                {
+                    unsafe {
+                        wr::<[u8; 16]>(dst, orig);
+                    }
+                }
+            }
+            for (addr, orig_f) in self.saved_comp_flags.drain(..) {
+                if addr_in_ranges(addr, 1, &tables)
+                    && valid_user_addr(addr)
+                    && crate::live_ptrs::is_readable(addr, 1)
+                {
+                    unsafe { wr::<u8>(addr, orig_f) };
+                }
+            }
+            for (rdp, orig_hm) in self.saved_hidden_masks.drain(..) {
+                if live_rds.contains(&rdp)
+                    && crate::live_ptrs::is_readable(rdp + nm::RD_HIDDEN_MASK, 8)
+                {
+                    unsafe { wr::<[u32; 2]>(rdp + nm::RD_HIDDEN_MASK, orig_hm) };
+                }
+            }
+        }
+        for c in self.cloned_drws.drain(..) {
+            crate::deferred_retire::retire_cloned_host_drawable(c);
+        }
+        if let Some(em_sg) = self.cloned_emissive_sg.take() {
+            crate::deferred_retire::retire_cloned_emissive_sg(em_sg);
+        }
         self.parts.clear();
         self.saved_geom_shaders.clear();
         self.saved_drw_bounds.clear();
@@ -5584,11 +6952,15 @@ impl EnhancedAvatarSwap {
         self.glb_fallback_parents.clear();
         self.saved_meta.clear();
         self.saved_bucket_masks.clear();
+        self.saved_model_masks.clear();
         self.saved_hidden_masks.clear();
         self.saved_comp_flags.clear();
         self.sga_bufs.clear();
 
-        // 3. Unhold & release custom runtime textures.
+        // 3. Defer unhold & release of custom runtime textures so in-flight D3D12 command lists
+        //    and render-thread `setter_hook` calls finish before `ID3D12Resource`/SRVs are freed.
+        let now_ms = g.now_ms();
+        let held = self.held_dicts;
         for slot in [
             &mut self.pending_diffuse,
             &mut self.pending_bump,
@@ -5599,16 +6971,42 @@ impl EnhancedAvatarSwap {
         .chain(self.pending_neutral.iter_mut())
         {
             if let Some(rt) = slot.take() {
-                if self.held_dicts {
-                    if let Some(d) = rt.dict(g) {
-                        d.hold(g, false);
-                    }
-                }
-                rt.release(g);
+                crate::deferred_retire::retire_runtime_texture(rt, held, now_ms);
             }
         }
         self.held_dicts = false;
         self.tex_bound = false;
+    }
+}
+
+/// Pure restore-safety decision for `EnhancedAvatarSwap::restore`: separates
+/// `CPedRenderData`-owned state (`rd_live`) from `gtaDrawable`/`grmShaderGroup`-owned state
+/// (`host_drawables_live`) so an in-place `host_drawable_changed` on a cloned-drawable swap
+/// NEVER writes into freed `DwdStore` drawables/shader groups or restores stale `comp_guard`
+/// drawable pointers back into `CPedRenderData`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RestoreSafety {
+    pub rd_live: bool,
+    pub host_drawables_live: bool,
+}
+
+#[inline]
+pub(crate) fn evaluate_restore_safety(
+    ped_alive: bool,
+    same_rd: bool,
+    has_cloned_drws: bool,
+    parts_all_live: bool,
+    hosts_worn: bool,
+) -> RestoreSafety {
+    let rd_live = ped_alive && same_rd;
+    let host_drawables_live = if has_cloned_drws {
+        rd_live && hosts_worn
+    } else {
+        parts_all_live && (!rd_live || hosts_worn)
+    };
+    RestoreSafety {
+        rd_live,
+        host_drawables_live,
     }
 }
 
@@ -6327,6 +7725,12 @@ mod tests {
         assert!(!super::is_weak_host(true, 3));
         // Any part without a DiffuseTex shader (Jason's white body hosts too).
         assert!(super::is_weak_host(false, 9));
+        // Never fall back to diff_sh=None hair/overlay hosts in normal installs (allowed == 0),
+        // even when a dense 59k-tri model (FemNardoV3.vrm) exceeds Lucia's ~38k strong_room!
+        assert!(super::should_skip_weak_hosts(true, 0));
+        assert!(!super::should_skip_weak_hosts(false, 0));
+        // Explicit NATIVE_HOSTS_MASK debug override preserves manual host pinning.
+        assert!(!super::should_skip_weak_hosts(true, 1u64 << 15));
     }
 
     #[test]
@@ -6493,5 +7897,585 @@ mod tests {
         assert_eq!(slot_a, orig_a, "live DwdStore slot holding em_sh must be reverted");
         assert_eq!(slot_b, game_new, "reused slot not holding em_sh must not be overwritten");
         assert!(saved.is_empty());
+    }
+
+    #[test]
+    fn cloned_avatar_swap_isolates_shared_npc_drawables() {
+        // Regression test for CrAcKy (`v0.4.3-beta.90`): when Jason wears `NardoV14,5.vrm` via
+        // `avatar_swap`, nearby NPCs (Brian, Donnie) who share Jason's streamed `rmcDrawable`
+        // (`orig_drw`) with their own per-ped `grmShaderGroup` (`npc_sg`) MUST receive `orig_drw`
+        // (and NEVER Jason's `cloned_drw`), while Jason (`jason_sg`) receives `cloned_drw`!
+        let orig_drw = 0x1_d100_1000usize;
+        let cloned_drw = 0x2_0c00_9000usize;
+        let jason_sg = 0x1_36c2_c040usize;
+        let lender_sg = 0x1_36ba_7cc0usize;
+        let brian_sg = 0x1_37aa_1100usize;
+        let donnie_sg = 0x1_37aa_2200usize;
+        let jason_entry = 0x2_699a_8500usize;
+        let brian_entry = 0x2_699b_1100usize;
+
+        // Skin host with non-NULL `COMP_SG_HD`: matches Jason's `hd_sg` only -> returns `cloned_drw`.
+        let entries = [(orig_drw, jason_sg, lender_sg, cloned_drw, 0)];
+        let jason_res = crate::ped_tex::match_pack_comp_override_entry(jason_entry, orig_drw, jason_sg, &entries);
+        assert_eq!(jason_res, Some((lender_sg, cloned_drw)));
+
+        // Brian & Donnie share `orig_drw` but have their own `grmShaderGroup` -> MUST NOT match!
+        assert_eq!(
+            crate::ped_tex::match_pack_comp_override_entry(brian_entry, orig_drw, brian_sg, &entries),
+            None,
+            "Brian sharing Jason's drawable must NOT receive Jason's cloned Nardo mesh"
+        );
+        assert_eq!(
+            crate::ped_tex::match_pack_comp_override_entry(brian_entry, orig_drw, donnie_sg, &entries),
+            None,
+            "Donnie sharing Jason's drawable must NOT receive Jason's cloned Nardo mesh"
+        );
+
+        // Non-skin garment host with NULL `COMP_SG_HD`: matches Jason's `entry` pointer only!
+        let null_sg_entries = [(orig_drw, 0, lender_sg, cloned_drw, jason_entry)];
+        assert_eq!(
+            crate::ped_tex::match_pack_comp_override_entry(jason_entry, orig_drw, 0, &null_sg_entries),
+            Some((lender_sg, cloned_drw))
+        );
+        assert_eq!(
+            crate::ped_tex::match_pack_comp_override_entry(brian_entry, orig_drw, 0, &null_sg_entries),
+            None,
+            "NULL-SG NPC sharing Jason's garment drawable must NOT receive Jason's cloned mesh"
+        );
+    }
+
+    #[test]
+    fn cleared_remap_slot_after_game_rebuild_allows_fresh_native_replacement() {
+        // Regression for CrAcKy (`mr-0312.log`, beta.95): when `absorb_game_skin_rebuild` clears
+        // a rebuilt `(rdp, orig_a8, new_a8)` entry to `(rdp, 0, 0)`, `has_live_native_skin_remap`
+        // MUST return `false` so `install_native_skin_remap_buffer` can natively replace the game's
+        // newly rebuilt `RD_SKIN_REMAP_BUF` instead of permanently skipping it, and
+        // `record_native_skin_remap` MUST reuse the cleared slot without duplicating `rdp`.
+        use super::{
+            absorb_game_skin_rebuild, has_live_native_skin_remap, record_native_skin_remap,
+            RD_SKIN_ACTIVE_BONES, RD_SKIN_REMAP_BUF,
+        };
+        let mut fake_rd = [0u8; 0x100];
+        let rdp = fake_rd.as_mut_ptr() as usize;
+        let orig_a8 = 0x12e2_5b3a0usize;
+        let our_a8 = 0x1369_b3a00usize;
+        let fake_a8 = [0u8; 0x40];
+        let game_rebuilt_a8 = fake_a8.as_ptr() as usize;
+        let our_a8_v2 = 0x1390_00800usize;
+
+        let mut saved_remap = vec![(rdp, orig_a8, our_a8)];
+        assert!(has_live_native_skin_remap(&saved_remap, rdp));
+
+        // Game rebuilds `RD_SKIN_REMAP_BUF` to `game_rebuilt_a8`.
+        unsafe {
+            *(rdp.wrapping_add(RD_SKIN_ACTIVE_BONES) as *mut usize) = 0;
+            *(rdp.wrapping_add(RD_SKIN_REMAP_BUF) as *mut usize) = game_rebuilt_a8;
+        }
+        let mut saved_active = [];
+        let mut u32_bk = Vec::new();
+        let mut u16_bk = Vec::new();
+        assert!(absorb_game_skin_rebuild(
+            rdp,
+            &mut saved_active,
+            &mut saved_remap,
+            &mut u32_bk,
+            &mut u16_bk,
+        ));
+        assert_eq!(saved_remap, vec![(rdp, 0, 0)]);
+        assert!(
+            !has_live_native_skin_remap(&saved_remap, rdp),
+            "cleared (rdp, 0, 0) slot must allow fresh native skin-remap replacement"
+        );
+
+        record_native_skin_remap(&mut saved_remap, rdp, game_rebuilt_a8, our_a8_v2);
+        assert_eq!(saved_remap.len(), 1, "reused cleared slot must not duplicate rdp");
+        assert_eq!(saved_remap[0], (rdp, game_rebuilt_a8, our_a8_v2));
+        assert!(has_live_native_skin_remap(&saved_remap, rdp));
+    }
+
+    #[test]
+    fn refresh_sg_map_refuses_zero_lender_when_hosts_borrow_lender() {
+        // Regression for CrAcKy (`mr-0306.log`): during an outfit rebuild when the lender's
+        // shader group transiently reads 0, `refresh_sg_map` MUST NOT publish `lender_sg = 0`
+        // for borrowed hosts (including `diff_sh=None` / `tex_cnt=3` slots).
+        use super::EnhancedAvatarSwap;
+
+        assert!(
+            !EnhancedAvatarSwap::should_publish_refreshed_sg_map(true, 0, false),
+            "must not publish lender_sg=0 when borrowed hosts exist"
+        );
+        assert!(EnhancedAvatarSwap::should_publish_refreshed_sg_map(true, 0x136d_f15c0, false));
+        assert!(EnhancedAvatarSwap::should_publish_refreshed_sg_map(false, 0, false));
+        assert!(!EnhancedAvatarSwap::should_publish_refreshed_sg_map(false, 0x136d_f15c0, true));
+    }
+
+    #[test]
+    fn reconcile_live_host_sgs_drops_freed_sgs_and_tracks_rebuilt_sgs() {
+        // Regression for CrAcKy (`cracky-beta98.log`): Partner Lucia's `CPedRenderData` rebuilt
+        // 0.58s after install (BEFORE `tex_bound` became `true`), freeing install-time `host_sgs`
+        // (`0x1361e9480`, `0x1361ea3c0`, ...) and allocating fresh shader groups. Reconciling
+        // against the live SGs MUST drop every freed SG and surface every newly rebuilt SG so
+        // initial texture/emissive bind NEVER dereferences freed install-time `grmShaderGroup*`s.
+        use super::reconcile_live_host_sgs;
+
+        let mut tracked = vec![
+            0x1361_e9480usize,
+            0x1361_ea3c0,
+            0x1361_e9d40,
+            0x1361_ebb80,
+            0x1361_eb2c0,
+        ];
+        let live_after_rebuild = vec![
+            0x1361_e9480usize, // still live
+            0x1390_10000,      // newly rebuilt
+            0x1390_20000,      // newly rebuilt
+        ];
+        let (dead, added) = reconcile_live_host_sgs(&mut tracked, &live_after_rebuild);
+        assert_eq!(
+            dead,
+            vec![0x1361_ea3c0, 0x1361_e9d40, 0x1361_ebb80, 0x1361_eb2c0],
+            "all freed install-time SGs must be dropped"
+        );
+        assert_eq!(
+            added,
+            vec![0x1390_10000, 0x1390_20000],
+            "all newly rebuilt live SGs must be reported for ShaderSlotGuard capture"
+        );
+        assert_eq!(tracked, live_after_rebuild);
+
+        // Idempotent when called again with the same live set.
+        let (dead2, added2) = reconcile_live_host_sgs(&mut tracked, &live_after_rebuild);
+        assert!(dead2.is_empty());
+        assert!(added2.is_empty());
+        assert_eq!(tracked, live_after_rebuild);
+    }
+
+    #[test]
+    fn validate_live_shader_group_rejects_freed_vtable_thunk_and_accepts_live_sg() {
+        // Regression for bobinson Lucia-switch crash (`crashes.log` unix time 1798089651):
+        // `0xc0000005` at `grcEffectVars_LookupVar` (`+0x4f298b0`) with `rcx = 0xffffa7e9f0c18348`,
+        // `rdx = 0xc8e8c282` (`DiffuseTex`), `rdi = 0x7ffc77dd2400` (readable DLL `.text` thunk
+        // reached through a freed/recycled `grmShader*`'s `+0x00` vtable!).
+        use super::{validate_live_shader_group_with, validate_live_shader_with};
+        use alloc::collections::BTreeMap;
+
+        let mut mem: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let write_u64 = |m: &mut BTreeMap<usize, Vec<u8>>, base: usize, off: usize, v: u64| {
+            m.get_mut(&base).unwrap()[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u16 = |m: &mut BTreeMap<usize, Vec<u8>>, base: usize, off: usize, v: u16| {
+            m.get_mut(&base).unwrap()[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+
+        let sg: usize = 0x1_3000_0000;
+        let sh_arr: usize = 0x1_3000_1000;
+        let sh: usize = 0x1_3000_2000;
+        let data: usize = 0x1_3000_3000;
+        let tpl: usize = 0x1_3000_4000;
+        let eff: usize = 0x1_3000_5000;
+        let locals: usize = 0x1_3000_6000;
+
+        mem.insert(sg, vec![0u8; 0x20]);
+        mem.insert(sh_arr, vec![0u8; 0x10]);
+        mem.insert(sh, vec![0u8; 0x30]);
+        mem.insert(data, vec![0u8; 0x30]);
+        mem.insert(tpl, vec![0u8; 0x10]);
+        mem.insert(eff, vec![0u8; 0x100]);
+        mem.insert(locals, vec![0u8; 12 * 16]);
+
+        write_u64(&mut mem, sg, nm::SG_SHADERS, sh_arr as u64);
+        write_u16(&mut mem, sg, nm::SG_COUNT, 1);
+        write_u64(&mut mem, sh_arr, 0, sh as u64);
+        write_u64(&mut mem, sh, nm::SHADER_TEMPLATE, tpl as u64);
+        write_u64(&mut mem, sh, nm::SHADER_DATA, data as u64);
+        write_u64(&mut mem, tpl, 0, eff as u64);
+        mem.get_mut(&eff).unwrap()[nm::EFFECT_LOCAL_COUNT] = 12;
+        write_u64(&mut mem, eff, nm::EFFECT_LOCALS, locals as u64);
+
+        fn read_mem(m: &BTreeMap<usize, Vec<u8>>, addr: usize, dst: &mut [u8]) -> bool {
+            for (&base, buf) in m.iter() {
+                if addr >= base && addr + dst.len() <= base + buf.len() {
+                    let o = addr - base;
+                    dst.copy_from_slice(&buf[o..o + dst.len()]);
+                    return true;
+                }
+            }
+            false
+        }
+
+        assert!(validate_live_shader_with(sh, &|a, d| read_mem(&mem, a, d)));
+        assert!(validate_live_shader_group_with(sg, &|a, d| read_mem(&mem, a, d)));
+
+        // Now corrupt `tpl -> eff` into the exact readable DLL thunk (`0x7ffc77dd2400`) whose
+        // `+0x50` holds the x86-64 machine-code bytes `0xffff_a7e9_f0c1_8348` from `crashes.log`!
+        let fake_dll_thunk: usize = 0x7ffc_77dd_2400;
+        let mut mem_corrupt = mem.clone();
+        mem_corrupt.insert(fake_dll_thunk, vec![0x90u8; 0x100]);
+        mem_corrupt.get_mut(&fake_dll_thunk).unwrap()[nm::EFFECT_LOCAL_COUNT] = 12;
+        write_u64(
+            &mut mem_corrupt,
+            fake_dll_thunk,
+            nm::EFFECT_LOCALS,
+            0xffff_a7e9_f0c1_8348u64,
+        );
+        write_u64(&mut mem_corrupt, tpl, 0, fake_dll_thunk as u64);
+        assert!(
+            !validate_live_shader_with(sh, &|a, d| read_mem(&mem_corrupt, a, d)),
+            "must reject freed shader whose eff->m_Locals is non-canonical machine code"
+        );
+        assert!(
+            !validate_live_shader_group_with(sg, &|a, d| read_mem(&mem_corrupt, a, d)),
+            "must reject SG containing any corrupted/freed shader"
+        );
+
+        // Even if `lcnt == 0`, non-canonical `locals` must STILL be rejected!
+        mem_corrupt.get_mut(&fake_dll_thunk).unwrap()[nm::EFFECT_LOCAL_COUNT] = 0;
+        assert!(!validate_live_shader_with(sh, &|a, d| read_mem(&mem_corrupt, a, d)));
+
+        // Non-canonical `sg` itself must be rejected.
+        assert!(!validate_live_shader_group_with(0xffff_a7e9_f0c1_8348, &|a, d| read_mem(&mem, a, d)));
+    }
+
+    #[test]
+    fn resolve_host_target_sg_routes_only_emissive_hosts_to_cloned_emissive_sg() {
+        use super::EnhancedAvatarSwap;
+        // Regression for CrAcKy (`FemNardoV3/V4.vrm` on beta.104):
+        // Partial emissive isolation puts Eyes on comp[5] while body hosts comp[2,3,4] borrow
+        // comp[6]'s lender_sg. The private ClonedEmissiveShaderGroup must ONLY be routed to
+        // Lucia's comp[5], keeping non-emissive body hosts on native ped_standard/ped_standard_skin
+        // and leaving nearby female NPCs sharing comp[5]'s orig_drw 100% untouched.
+        let lender_sg = 0x135b_60d80usize;
+        let em_sg = 0x2_0c00_e000usize;
+        let em_hosts = [5usize];
+        let borrowed = [2usize, 3, 4];
+
+        assert_eq!(
+            EnhancedAvatarSwap::resolve_host_target_sg(5, em_sg, &em_hosts, &borrowed, lender_sg),
+            em_sg,
+            "emissive host comp[5] must route to private ClonedEmissiveShaderGroup"
+        );
+        for b in borrowed {
+            assert_eq!(
+                EnhancedAvatarSwap::resolve_host_target_sg(b, em_sg, &em_hosts, &borrowed, lender_sg),
+                lender_sg,
+                "non-emissive borrowed host comp[{b}] must stay on lender_sg"
+            );
+        }
+        assert_eq!(
+            EnhancedAvatarSwap::resolve_host_target_sg(6, em_sg, &em_hosts, &borrowed, lender_sg),
+            0,
+            "non-emissive lender host comp[6] must keep its own native SG"
+        );
+
+        // Full-emissive model (empty emissive_hosts -> all hosts emissive): all hosts route to em_sg.
+        assert_eq!(
+            EnhancedAvatarSwap::resolve_host_target_sg(6, em_sg, &[], &borrowed, lender_sg),
+            em_sg
+        );
+        assert_eq!(
+            EnhancedAvatarSwap::resolve_host_target_sg(2, em_sg, &[], &borrowed, lender_sg),
+            em_sg
+        );
+
+        // Non-emissive model (em_sg == 0): preserves lender borrowing and native SG.
+        assert_eq!(
+            EnhancedAvatarSwap::resolve_host_target_sg(5, 0, &em_hosts, &borrowed, lender_sg),
+            0
+        );
+        assert_eq!(
+            EnhancedAvatarSwap::resolve_host_target_sg(2, 0, &em_hosts, &borrowed, lender_sg),
+            lender_sg
+        );
+
+        // Per-ped isolation check: Lucia's comp[5] entry matches ONLY Lucia's `hd_sg`, so a nearby
+        // female NPC sharing `orig_drw` with her own `npc_hd_sg` (or NULL `hd_sg`) NEVER receives
+        // `em_sg` or `cloned_drw`!
+        let orig_drw = 0x1_d100_5000usize;
+        let cloned_drw = 0x2_0c00_5000usize;
+        let lucia_hd_sg = 0x135b_60a80usize;
+        let npc_hd_sg = 0x135b_99000usize;
+        let lucia_entry = 0x2699_a2000usize;
+        let npc_entry = 0x2699_f5000usize;
+        let entries = [(orig_drw, lucia_hd_sg, em_sg, cloned_drw, 0)];
+
+        assert_eq!(
+            crate::ped_tex::match_pack_comp_override_entry(lucia_entry, orig_drw, lucia_hd_sg, &entries),
+            Some((em_sg, cloned_drw))
+        );
+        assert_eq!(
+            crate::ped_tex::match_pack_comp_override_entry(npc_entry, orig_drw, npc_hd_sg, &entries),
+            None,
+            "nearby female NPC with her own hd_sg must NEVER receive Lucia's ClonedEmissiveShaderGroup"
+        );
+        assert_eq!(
+            crate::ped_tex::match_pack_comp_override_entry(npc_entry, orig_drw, 0, &entries),
+            None,
+            "nearby female NPC with NULL hd_sg must NEVER receive Lucia's ClonedEmissiveShaderGroup"
+        );
+    }
+
+    #[test]
+    fn classify_skin_buf_restore_never_double_frees_after_in_place_lod_rebuild() {
+        use super::{classify_skin_buf_restore, SkinBufRestoreAction};
+        // Regression for Lucia phone crash (`crashes.log` unix 1798087163, `0xc0000005` at
+        // `+0x4faf65f <- +0x53faf45 <- +0x53faebf` with `rcx = new_a8 = 0x138973b80`):
+        // When an off-screen ped streams to low-LOD, RAGE9 rebuilds `*(rdp + 0xA8)` / `*(rdp + 0xB0)`
+        // in-place on the SAME `CPedRenderData` (`same_rd == true`) and already deferred-deletes
+        // `new_a8`. `restore_native_skin_remap_buffers` MUST NOT queue `new_a8` a second time!
+        let orig_a8 = 0x137c8e680usize;
+        let new_a8 = 0x138973b80usize;
+        let game_rebuilt_a8 = 0x139999000usize;
+
+        assert_eq!(
+            classify_skin_buf_restore(true, new_a8, orig_a8, new_a8),
+            SkinBufRestoreAction::RestoreOrigAndFreeNew
+        );
+        assert_eq!(
+            classify_skin_buf_restore(true, game_rebuilt_a8, orig_a8, new_a8),
+            SkinBufRestoreAction::FreeOrphanedOrigOnly,
+            "same_rd with in-place rebuilt *(rdp+0xA8) must NEVER double-delete new_a8"
+        );
+        assert_eq!(
+            classify_skin_buf_restore(true, 0, orig_a8, new_a8),
+            SkinBufRestoreAction::FreeOrphanedOrigOnly
+        );
+        assert_eq!(
+            classify_skin_buf_restore(false, new_a8, orig_a8, new_a8),
+            SkinBufRestoreAction::FreeOrphanedOrigOnly
+        );
+        assert_eq!(
+            classify_skin_buf_restore(true, new_a8, 0, new_a8),
+            SkinBufRestoreAction::Skip
+        );
+        assert_eq!(
+            classify_skin_buf_restore(true, new_a8, orig_a8, 0),
+            SkinBufRestoreAction::Skip
+        );
+    }
+
+    #[test]
+    fn read_live_shader_data_entries_guards_unmapped_shader_ptr_and_garbage_count() {
+        use super::read_live_shader_data_entries_with;
+        // Regression for bobinson character-switch crash (`crashes.log` unix 1798092426,
+        // `0xc0000005` at `viper_model_replacement.dll+0x10bf3d` reading `0x3e800000010`):
+        // When Lucia's `grmShaderGroup` is recycled while `outfit_unchanged` is still true,
+        // `sh_arr[3]` held `r12 = 0x3e800000000` (a canonical 4-byte-aligned unmapped pointer!).
+        const SG_ADDR: usize = 0x0000_0001_3422_E600;
+        const SH_ARR_ADDR: usize = 0x0000_0001_3422_F000;
+        const VALID_SH: usize = 0x0000_0001_3423_0000;
+        const VALID_DATA: usize = 0x0000_0001_3423_1000;
+        const UNMAPPED_SH: usize = 0x0000_03E8_0000_0000; // exact crashing r12!
+        const UNMAPPED_DATA: usize = 0x0000_03E8_0000_1000;
+        const SH_BAD_DATA: usize = 0x0000_0001_3423_2000;
+
+        let mut sg_hdr = [0u8; 0x20];
+        sg_hdr[nm::SG_SHADERS..nm::SG_SHADERS + 8].copy_from_slice(&(SH_ARR_ADDR as u64).to_le_bytes());
+        sg_hdr[nm::SG_COUNT..nm::SG_COUNT + 2].copy_from_slice(&3u16.to_le_bytes());
+
+        let mut sh_arr = [0u8; 24];
+        sh_arr[0..8].copy_from_slice(&(VALID_SH as u64).to_le_bytes());
+        sh_arr[8..16].copy_from_slice(&(UNMAPPED_SH as u64).to_le_bytes());
+        sh_arr[16..24].copy_from_slice(&(SH_BAD_DATA as u64).to_le_bytes());
+
+        let mut valid_sh_hdr = [0u8; 0x30];
+        valid_sh_hdr[nm::SHADER_DATA..nm::SHADER_DATA + 8]
+            .copy_from_slice(&(VALID_DATA as u64).to_le_bytes());
+        let mut bad_data_sh_hdr = [0u8; 0x30];
+        bad_data_sh_hdr[nm::SHADER_DATA..nm::SHADER_DATA + 8]
+            .copy_from_slice(&(UNMAPPED_DATA as u64).to_le_bytes());
+        let valid_data_hdr = [0u8; 0x30];
+
+        let read_mem = |addr: usize, dst: &mut [u8]| -> bool {
+            let regions: &[(usize, &[u8])] = &[
+                (SG_ADDR, &sg_hdr),
+                (SH_ARR_ADDR, &sh_arr),
+                (VALID_SH, &valid_sh_hdr),
+                (SH_BAD_DATA, &bad_data_sh_hdr),
+                (VALID_DATA, &valid_data_hdr),
+            ];
+            for &(base, bytes) in regions {
+                if addr >= base && addr + dst.len() <= base + bytes.len() {
+                    let off = addr - base;
+                    dst.copy_from_slice(&bytes[off..off + dst.len()]);
+                    return true;
+                }
+            }
+            false
+        };
+
+        // Valid shader is returned; unmapped `0x3e800000000` and shader with unmapped `data`
+        // are safely skipped without dereferencing `[sh + 0x10]`!
+        let entries = read_live_shader_data_entries_with(SG_ADDR, &read_mem);
+        assert_eq!(entries, vec![(VALID_SH, VALID_DATA)]);
+
+        // Recycled `sg` with garbage `sh_cnt > 64` (e.g. `0x1234`, previously clamped to 64!)
+        // must be rejected outright.
+        let mut garbage_sg = sg_hdr;
+        garbage_sg[nm::SG_COUNT..nm::SG_COUNT + 2].copy_from_slice(&0x1234u16.to_le_bytes());
+        let entries_garbage = read_live_shader_data_entries_with(SG_ADDR, &|addr, dst| {
+            if addr == SG_ADDR && dst.len() <= garbage_sg.len() {
+                dst.copy_from_slice(&garbage_sg[..dst.len()]);
+                return true;
+            }
+            read_mem(addr, dst)
+        });
+        assert!(entries_garbage.is_empty());
+    }
+
+    #[test]
+    fn avatar_render_data_health_detects_gun_bag_bed_and_outfit_rebuilds_without_false_positives() {
+        use super::EnhancedAvatarSwap;
+        let dh = 0x2624_885C0;
+        let rd = 0x27DB_EE0D0;
+        let entries = 0x27DC_10000;
+        let hosts = [(4usize, 0x3000_0004usize), (5, 0x3000_0005), (6, 0x3000_0006)];
+
+        // 1. Intact render data + matching host drawables -> healthy (None).
+        assert_eq!(
+            EnhancedAvatarSwap::evaluate_render_data_health(
+                dh,
+                rd,
+                entries,
+                dh,
+                &[rd],
+                entries,
+                &hosts,
+                &hosts,
+            ),
+            None
+        );
+
+        // 2. Single host temporarily LOD-null (cur == 0) while others match -> healthy (None).
+        assert_eq!(
+            EnhancedAvatarSwap::evaluate_render_data_health(
+                dh,
+                rd,
+                entries,
+                dh,
+                &[rd],
+                entries,
+                &hosts,
+                &[(4, 0), (5, 0x3000_0005), (6, 0x3000_0006)],
+            ),
+            None
+        );
+
+        // 3. Gun/duffel bag slung on back or bed enter/exit: RAGE9 allocates a fresh CPedRenderData
+        //    (`rd_new != rd`) while keeping the EXACT same base shirt/pants drawable pointers!
+        //    Previously `hosts_still_worn` returned true while GPU skin remaps + PACK_MAT_BANKS broke.
+        let rd_new = 0x27DB_FF990;
+        assert_eq!(
+            EnhancedAvatarSwap::evaluate_render_data_health(
+                dh,
+                rd,
+                entries,
+                dh,
+                &[rd_new],
+                entries,
+                &hosts,
+                &hosts,
+            ),
+            Some("render_data_rebuilt")
+        );
+
+        // 4. RD_COMP_ENTRIES reallocated on same rd_ptr while host drawables stay identical.
+        assert_eq!(
+            EnhancedAvatarSwap::evaluate_render_data_health(
+                dh,
+                rd,
+                entries,
+                dh,
+                &[rd],
+                entries + 0x2000,
+                &hosts,
+                &hosts,
+            ),
+            Some("render_data_rebuilt")
+        );
+
+        // 5. Mission/script-forced outfit change replaces a host drawable pointer.
+        assert_eq!(
+            EnhancedAvatarSwap::evaluate_render_data_health(
+                dh,
+                rd,
+                entries,
+                dh,
+                &[rd],
+                entries,
+                &hosts,
+                &[(4, 0x3000_9999), (5, 0x3000_0005), (6, 0x3000_0006)],
+            ),
+            Some("host_drawable_changed")
+        );
+
+        // 6. All host drawables temporarily null on the same rd/entries (partner ped LOD-culled
+        //    off-screen): must NOT trigger a spurious teardown/rebuild!
+        assert_eq!(
+            EnhancedAvatarSwap::evaluate_render_data_health(
+                dh,
+                rd,
+                entries,
+                dh,
+                &[rd],
+                entries,
+                &hosts,
+                &[(4, 0), (5, 0), (6, 0)],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn restore_safety_blocks_freed_drawable_writes_on_host_drawable_changed() {
+        use super::{evaluate_restore_safety, RestoreSafety};
+
+        // 1. Normal restore on cloned-drawable swap (ped alive, same RD, all hosts still worn).
+        assert_eq!(
+            evaluate_restore_safety(true, true, true, true, true),
+            RestoreSafety {
+                rd_live: true,
+                host_drawables_live: true,
+            }
+        );
+
+        // 2. CrAcKy beta.114 crash (`host_drawable_changed`): ped alive, SAME CPedRenderData,
+        //    cloned drawables (`parts` empty -> `parts_all_live=true` vacuously!), but one host
+        //    drawable was replaced/freed (`hosts_worn=false`). Must still restore CPedRenderData
+        //    fields (`rd_live=true`) while BLOCKING all drawable/shader/comp_guard writes!
+        assert_eq!(
+            evaluate_restore_safety(true, true, true, true, false),
+            RestoreSafety {
+                rd_live: true,
+                host_drawables_live: false,
+            }
+        );
+
+        // 3. `render_data_rebuilt`: ped alive, new CPedRenderData (`same_rd=false`).
+        assert_eq!(
+            evaluate_restore_safety(true, false, true, true, false),
+            RestoreSafety {
+                rd_live: false,
+                host_drawables_live: false,
+            }
+        );
+
+        // 4. Despawned partner ped (`ped_alive=false`).
+        assert_eq!(
+            evaluate_restore_safety(false, false, true, true, false),
+            RestoreSafety {
+                rd_live: false,
+                host_drawables_live: false,
+            }
+        );
+
+        // 5. Legacy non-cloned swap (`has_cloned_drws=false`): host swapped on same RD also
+        //    blocks full restore so partial per-part `.live()` path runs instead.
+        assert_eq!(
+            evaluate_restore_safety(true, true, false, true, false),
+            RestoreSafety {
+                rd_live: true,
+                host_drawables_live: false,
+            }
+        );
     }
 }

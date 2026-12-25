@@ -49,6 +49,7 @@ mod body_packs;
 mod body_shape;
 #[allow(dead_code)]
 mod camera;
+mod deferred_retire;
 mod draw_spy;
 #[allow(dead_code)]
 mod drawable_guard;
@@ -106,7 +107,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.4.3-beta.80";
+pub const MOD_VERSION: &str = "0.5.0";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -582,27 +583,139 @@ struct VehicleTest {
 /// Consecutive settled in-game frames required before auto-applying external `.glb` / `.vrm`
 /// rules at launch (prevents premature buffer writes and D3D12 overlay submissions while loading).
 const LAUNCH_SETTLE_FRAMES: u32 = 15;
-/// Frames between an outfit change taking the in-game swap off and building it again (the new
-/// pieces stream in over a few frames).
-const NATIVE_REBUILD_WAIT_FRAMES: u32 = 30;
+/// Minimum settled gameplay frames after a cutscene or outfit change before re-installing a
+/// native `.glb`/`.vrm` swap (lets `CPedStreamRenderGfx` finish swapping back to gameplay).
+const NATIVE_REBUILD_MIN_FRAMES: u32 = 3;
+/// Maximum frames to wait for post-cutscene/outfit settle (capped by `NATIVE_REBUILD_MAX_MS` so
+/// low-FPS cutscene fades don't stretch the wait to 6-7 seconds!).
+const NATIVE_REBUILD_MAX_FRAMES: u32 = 12;
+/// Wall-clock cap (ms) for post-cutscene/outfit settle once `NATIVE_REBUILD_MIN_FRAMES` have passed.
+const NATIVE_REBUILD_MAX_MS: u64 = 500;
 /// Frames to let a room outfit stream in before building the custom model again, and how often.
 const ROOM_DRESS_WAIT_FRAMES: u32 = 90;
 const ROOM_DRESS_TRIES: u8 = 4;
+
+/// Bounded frame + wall-clock settle timer for post-cutscene / outfit-change native swap rebuilds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NativeRebuildGate {
+    active: bool,
+    frames_waited: u32,
+    min_frames: u32,
+    max_frames: u32,
+    started_ms: u64,
+    max_ms: u64,
+}
+
+impl NativeRebuildGate {
+    const fn idle() -> Self {
+        Self {
+            active: false,
+            frames_waited: 0,
+            min_frames: 0,
+            max_frames: 0,
+            started_ms: 0,
+            max_ms: 0,
+        }
+    }
+
+    fn arm_cutscene_or_outfit(&mut self, now_ms: u64) {
+        self.active = true;
+        self.frames_waited = 0;
+        self.min_frames = NATIVE_REBUILD_MIN_FRAMES;
+        self.max_frames = NATIVE_REBUILD_MAX_FRAMES;
+        self.started_ms = now_ms;
+        self.max_ms = NATIVE_REBUILD_MAX_MS;
+    }
+
+    fn arm_frames(&mut self, frames: u32, now_ms: u64) {
+        self.active = frames > 0;
+        self.frames_waited = 0;
+        self.min_frames = frames;
+        self.max_frames = frames;
+        self.started_ms = now_ms;
+        self.max_ms = u64::MAX;
+    }
+
+    #[inline]
+    fn is_waiting(&self) -> bool {
+        self.active
+    }
+
+    /// Advances one non-cutscene tick. Returns `true` if still waiting (caller should defer
+    /// rebuilding this frame), or `false` once settled and ready to rebuild.
+    fn tick(&mut self, now_ms: u64) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.frames_waited = self.frames_waited.saturating_add(1);
+        let elapsed = now_ms.saturating_sub(self.started_ms);
+        if self.frames_waited >= self.min_frames
+            && (self.frames_waited >= self.max_frames || elapsed >= self.max_ms)
+        {
+            self.active = false;
+            return false;
+        }
+        true
+    }
+}
+
+/// Returns `true` iff `overlay_hide` is allowed to hide the player's vanilla components.
+///
+/// When native in-game replacement (`prefer_native_mesh`) is enabled and has NOT failed onto the
+/// overlay renderer, we must NEVER hide the protagonist while waiting out a cutscene or outfit
+/// rebuild — otherwise Jason/Lucia renders half-invisible (missing body/clothes while hair/props
+/// remain) during every cutscene transition!
+#[inline]
+fn should_overlay_hide_for_native(
+    prefer_native_mesh: bool,
+    build_failed: bool,
+    waiting_for_rebuild: bool,
+    cutscene_active: bool,
+) -> bool {
+    if cutscene_active {
+        return false;
+    }
+    if prefer_native_mesh && !build_failed && waiting_for_rebuild {
+        return false;
+    }
+    true
+}
+
+/// Cached parsed `.glb`/`.vrm` + pre-baked multi-material UV atlas + morph targets kept across
+/// cutscene pauses and outfit rebuilds so re-applying the same model takes < 0.5 s with zero disk
+/// reads and zero 2048x2048 PNG decodes.
+struct CachedNativeGlb {
+    full_path: String,
+    facing: avatar_swap::FacingMode,
+    is_vrm0: bool,
+    morph_bank: Option<morph_targets::MorphBank>,
+    prebuilt: avatar_swap::PrebuiltAvatarAtlas,
+}
 
 /// Launch-readiness gate for external `.glb` / `.vrm` auto-application and overlay rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct LaunchGate {
     settled_frames: u32,
     ready: bool,
+    /// Separate native-mesh readiness counter that settles on `probed && has_live_ped &&
+    /// has_components` even during cutscenes (isolated cloned drawables + `evaluate_restore_safety`
+    /// are cutscene-safe, while `fallback_d3d12` / `overlay_hide` still wait for `world_settled`).
+    native_settled_frames: u32,
+    native_ready: bool,
 }
 
 impl LaunchGate {
     const fn new() -> Self {
-        Self { settled_frames: 0, ready: false }
+        Self {
+            settled_frames: 0,
+            ready: false,
+            native_settled_frames: 0,
+            native_ready: false,
+        }
     }
 
-    /// Advances the gate by one tick and returns whether external `.glb` / `.vrm` application is
-    /// safe to run.
+    /// Advances the gate by one tick and returns whether non-cutscene overlay/fallback rendering
+    /// is safe to run.
     fn tick(
         &mut self,
         probed: bool,
@@ -610,6 +723,16 @@ impl LaunchGate {
         has_live_ped: bool,
         has_components: bool,
     ) -> bool {
+        if probed && has_live_ped && has_components {
+            if !self.native_ready {
+                self.native_settled_frames = self.native_settled_frames.saturating_add(1);
+                if self.native_settled_frames >= LAUNCH_SETTLE_FRAMES {
+                    self.native_ready = true;
+                }
+            }
+        } else {
+            self.native_settled_frames = 0;
+        }
         if !probed || cutscene_active || !has_live_ped || !has_components {
             self.settled_frames = 0;
             return self.ready && !cutscene_active && has_live_ped;
@@ -623,10 +746,222 @@ impl LaunchGate {
         self.ready
     }
 
+    #[inline]
+    fn is_native_ready(&self, has_live_ped: bool, has_components: bool) -> bool {
+        self.native_ready && has_live_ped && has_components
+    }
+
     #[cfg(test)]
     fn is_ready(&self) -> bool {
         self.ready
     }
+}
+
+/// Protagonist slot index for simultaneous dual-protagonist native `.glb`/`.vrm` swaps.
+/// Keeping Jason and Lucia in dedicated slots means switching protagonists never tears down
+/// or flickers either character's active `EnhancedAvatarSwap`!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProtagonistSlot {
+    Jason = 0,
+    Lucia = 1,
+    Other = 2,
+}
+
+impl ProtagonistSlot {
+    #[inline]
+    fn for_model(model: Model) -> Self {
+        if model.hash() == JASON.hash() {
+            Self::Jason
+        } else if model.hash() == LUCIA.hash() {
+            Self::Lucia
+        } else {
+            Self::Other
+        }
+    }
+
+    #[inline]
+    fn partner(self) -> Option<(Self, Model)> {
+        match self {
+            Self::Jason => Some((Self::Lucia, LUCIA)),
+            Self::Lucia => Some((Self::Jason, JASON)),
+            Self::Other => None,
+        }
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    fn label(self) -> &'static str {
+        match self {
+            Self::Jason => "Jason",
+            Self::Lucia => "Lucia",
+            Self::Other => "Player",
+        }
+    }
+}
+
+/// Resolved external `.glb`/`.vrm` assignment for one protagonist ped.
+#[derive(Clone, Debug, PartialEq)]
+struct ProtagonistGlbAssignment {
+    target: Target,
+    glb_path: String,
+    scale: f32,
+    z_offset: f32,
+    facing: avatar_swap::FacingMode,
+    match_joints: bool,
+}
+
+/// Resolves the best matching `ConfigRule::ExternalGlb` for `model`:
+/// 1. Exact `Target::Model(model)` (e.g. `jason -> NardoV14.vrm`, `lucia -> femNardo.vrm`)
+/// 2. Explicit `Target::Models(list)` containing `model`
+/// 3. Wildcard ped rule (`Target::AllPeds { .. }`) matching `model` (when `allow_wildcard` is true)
+fn resolve_glb_for_protagonist(
+    rules: &[ConfigRule],
+    model: Model,
+    allow_wildcard: bool,
+) -> Option<ProtagonistGlbAssignment> {
+    let make = |target: &Target, paths: &[String], opts: &GlbDefaults| {
+        Some(ProtagonistGlbAssignment {
+            target: target.clone(),
+            glb_path: paths.first()?.clone(),
+            scale: opts.scale,
+            z_offset: opts.z_offset,
+            facing: opts.facing,
+            match_joints: opts.match_joints,
+        })
+    };
+    for rule in rules {
+        if let ConfigRule::ExternalGlb { target: Target::Model(m), paths, opts } = rule {
+            if *m == model && !paths.is_empty() {
+                return make(&Target::Model(*m), paths, opts);
+            }
+        }
+    }
+    for rule in rules {
+        if let ConfigRule::ExternalGlb { target: Target::Models(ms), paths, opts } = rule {
+            if ms.contains(&model) && !paths.is_empty() {
+                return make(&Target::Models(ms.clone()), paths, opts);
+            }
+        }
+    }
+    if allow_wildcard {
+        for rule in rules {
+            if let ConfigRule::ExternalGlb { target, paths, opts } = rule {
+                if target.targets_peds()
+                    && !paths.is_empty()
+                    && target.matches_model(model, viper::EntityKind::Ped, None)
+                {
+                    return make(target, paths, opts);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Upserts a protagonist-specific external `.glb`/`.vrm` rule (for `JASON` or `LUCIA`) while
+/// preserving any existing external rule assigned to the other protagonist. Non-protagonist
+/// targets replace the rule list as before.
+fn upsert_protagonist_glb_rule(
+    rules: &mut Vec<ConfigRule>,
+    target: Target,
+    file: &str,
+    opts: GlbDefaults,
+) {
+    let new_rule = ConfigRule::ExternalGlb {
+        target: target.clone(),
+        paths: vec![String::from(file)],
+        opts,
+    };
+    let is_single_lead = matches!(target, Target::Model(m) if m == JASON || m == LUCIA);
+    if !is_single_lead {
+        *rules = vec![new_rule];
+        return;
+    }
+    let other_lead = if target == Target::Model(JASON) { LUCIA } else { JASON };
+    let mut kept: Vec<ConfigRule> = rules
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                ConfigRule::ExternalGlb { target: Target::Model(m), paths, .. }
+                    if *m == other_lead && !paths.is_empty()
+            )
+        })
+        .cloned()
+        .collect();
+    kept.push(new_rule);
+    *rules = kept;
+}
+
+/// Extracts saved per-protagonist `(jason_glb, lucia_glb)` paths from `config_rules`.
+fn protagonist_glb_pair(rules: &[ConfigRule]) -> (Option<String>, Option<String>) {
+    let mut jason = None;
+    let mut lucia = None;
+    for rule in rules {
+        if let ConfigRule::ExternalGlb { target: Target::Model(m), paths, .. } = rule {
+            if let Some(p) = paths.first() {
+                if *m == JASON && jason.is_none() {
+                    jason = Some(p.clone());
+                } else if *m == LUCIA && lucia.is_none() {
+                    lucia = Some(p.clone());
+                }
+            }
+        }
+    }
+    (jason, lucia)
+}
+
+/// Per-ped state for one active `EnhancedAvatarSwap` slot (Jason, Lucia, or non-lead player).
+struct AvatarSlot {
+    swap: Option<avatar_swap::EnhancedAvatarSwap>,
+    key: Option<(usize, String)>,
+    failed_ped: Option<usize>,
+    rebuild_gate: NativeRebuildGate,
+}
+
+impl AvatarSlot {
+    const fn empty() -> Self {
+        Self {
+            swap: None,
+            key: None,
+            failed_ped: None,
+            rebuild_gate: NativeRebuildGate::idle(),
+        }
+    }
+
+    fn restore(&mut self, g: &Game<'_>) {
+        if let Some(mut swap) = self.swap.take() {
+            swap.restore(g);
+        }
+        self.key = None;
+        self.failed_ped = None;
+    }
+}
+
+/// Max number of parsed `.glb`/`.vrm` atlases kept hot in memory (enough for both Jason + Lucia
+/// plus recent switches without re-reading disk or re-baking 2048x2048 PNGs).
+const MAX_CACHED_NATIVE_GLBS: usize = 4;
+
+/// Maximum world distance (meters) to look for the partner protagonist ped for dual-protagonist
+/// VRM swapping (avoids touching hidden/parked off-map story clones).
+const PARTNER_PROTAGONIST_MAX_DIST_SQ: f32 = 150.0 * 150.0;
+
+/// Returns `true` when `tick_native_mesh` should run on this frame.
+/// Isolated cloned drawables (`EnhancedAvatarSwap` + `evaluate_restore_safety`) run safely inside
+/// cutscenes once the ped has live streamed components (`native_ready`), so custom `.glb`/`.vrm`
+/// models load and rebuild live during cutscenes instead of waiting for gameplay to resume.
+#[inline]
+fn should_tick_native_mesh(
+    world_settled: bool,
+    native_ready: bool,
+    has_live_ped: bool,
+    has_active_swap: bool,
+) -> bool {
+    world_settled || (has_live_ped && (has_active_swap || native_ready))
 }
 
 struct FrontendState {
@@ -657,14 +992,22 @@ struct FrontendState {
     /// toml `no_ragdoll`: the player never ragdolls (kept applied to whichever ped is the player).
     no_ragdoll: bool,
     keep_timer: u32,
-    avatar_swap: Option<avatar_swap::EnhancedAvatarSwap>,
+    /// Per-protagonist isolated `EnhancedAvatarSwap` slots (`[Jason, Lucia, Other]`) so Jason and
+    /// Lucia can wear different `.vrm`/`.glb` avatars simultaneously with independent lifecycle,
+    /// rebuild gates, and per-ped `ped_tex` isolation.
+    avatar_slots: [AvatarSlot; 3],
+    /// Timestamp (`ms`) of the most recent `EnhancedAvatarSwap::install_prebuilt` call across all
+    /// protagonist slots, used to stagger dual-protagonist rebuilds (at least 250 ms apart) so
+    /// Jason + Lucia never rebuild back-to-back on the exact same frame and stall the GPU.
+    last_avatar_install_ms: u64,
     native_swap: Option<viper::native_mesh::NativePedMeshSwap>,
     native_swap_bufs: Vec<(usize, &'static str)>,
     native_shader_guard: shader_restore::ShaderSlotGuard,
     native_swap_key: Option<(usize, String)>,
     native_swap_failed_ped: Option<usize>,
-    /// Frames to wait before building the in-game swap again after an outfit change took it off.
-    native_rebuild_wait: u32,
+    /// Cached parsed `.glb`/`.vrm` + baked UV texture atlases kept across cutscene pauses/rebuilds
+    /// (holds both Jason's and Lucia's VRMs hot in memory simultaneously).
+    cached_native_glbs: Vec<CachedNativeGlb>,
     /// "Hide original entity" for a mesh drawn by the overlay renderer (or while the in-game build
     /// is still pending): every body/clothing/hair piece of the player's ped is kept from drawing,
     /// on top of the entity alpha (which left clothing pieces drawn).
@@ -1751,9 +2094,17 @@ impl FrontendState {
         }
     }
 
+    fn has_any_active_native_swap(&self) -> bool {
+        self.avatar_slots.iter().any(|s| s.swap.is_some()) || self.native_swap.is_some()
+    }
+
+    fn restore_avatar_slot(&mut self, g: &Game<'_>, slot: ProtagonistSlot) {
+        self.avatar_slots[slot.index()].restore(g);
+    }
+
     fn restore_native_swap(&mut self, g: &Game<'_>) {
-        if let Some(mut swap) = self.avatar_swap.take() {
-            swap.restore(g);
+        for slot in &mut self.avatar_slots {
+            slot.restore(g);
         }
         if let Some(mut swap) = self.native_swap.take() {
             // Bypass viper::native_mesh's legacy ShaderTextureBackup::restore() and restore all
@@ -1816,112 +2167,50 @@ impl FrontendState {
         self.release_overlay_hide();
     }
 
-    fn tick_native_mesh(&mut self, g: &Game<'_>) -> bool {
-        self.drop_stale_glb_config(g);
-        if !self.prefer_native_mesh || !self.replacer.is_enabled() {
-            if self.avatar_swap.is_some() || self.native_swap.is_some() {
-                self.restore_native_swap(g);
-            }
-            self.undress_room(g);
-            return false;
+    /// Ensures `glb_path` (at `facing`) is parsed and atlas-baked in `self.cached_native_glbs`,
+    /// returning its index. Keeps up to [`MAX_CACHED_NATIVE_GLBS`] entries hot so Jason and Lucia
+    /// never evict each other's cached VRM atlases.
+    fn ensure_cached_native_glb(
+        &mut self,
+        g: &Game<'_>,
+        glb_path: &str,
+        facing: avatar_swap::FacingMode,
+        notify_errors: bool,
+    ) -> Option<usize> {
+        let full = replace::resolve_glb_path(glb_path);
+        if let Some(idx) = self
+            .cached_native_glbs
+            .iter()
+            .position(|c| c.full_path == full && c.facing == facing)
+        {
+            let c = &self.cached_native_glbs[idx];
+            viper::log!(
+                "model-replacement: fast-cache hit for '{}' ({}v/{}t, diffuse={}, normal={}, emissive={}) — skipped disk read, VRM parse & PNG atlas bake",
+                display_mesh_label(glb_path),
+                c.prebuilt.atlas_asset.positions.len(),
+                c.prebuilt.atlas_asset.indices.len() / 3,
+                c.prebuilt.baked_diffuse.is_some(),
+                c.prebuilt.baked_normal.is_some(),
+                c.prebuilt.baked_emissive.is_some(),
+            );
+            return Some(idx);
         }
-        if g.cutscene_active() {
-            if self.avatar_swap.is_some() || self.native_swap.is_some() {
-                viper::log!(
-                    "model-replacement: pausing custom mesh for cutscene -> restoring original character drawables"
-                );
-                self.restore_native_swap(g);
-                self.native_rebuild_wait = NATIVE_REBUILD_WAIT_FRAMES;
-            }
-            return false;
-        }
-
-        let (target, glb_path, scale, z_offset) = match self.config_rules.first() {
-            Some(ConfigRule::ExternalGlb { target, paths, opts })
-                if target.targets_peds() && !paths.is_empty() =>
-            {
-                (target.clone(), paths[0].clone(), opts.scale, opts.z_offset)
-            }
-            _ => {
-                if self.avatar_swap.is_some() || self.native_swap.is_some() {
-                    self.restore_native_swap(g);
-                }
-                self.undress_room(g);
-                return false;
-            }
-        };
-
-        let Ok(me) = g.player() else {
-            return false;
-        };
-        let Ok(cur_model) = me.model() else {
-            return false;
-        };
-        if !target.matches_model(cur_model, viper::EntityKind::Ped, None) {
-            if self.avatar_swap.is_some() || self.native_swap.is_some() {
-                self.restore_native_swap(g);
-            }
-            return false;
-        }
-        let dh = crate::live_ptrs::ped_draw_handler(&me);
-        if dh == 0 {
-            return false;
-        }
-        let ped_ptr = dh;
-
-        if let Some(ref mut swap) = self.avatar_swap {
-            if self.native_swap_key.as_ref().is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path) {
-                if swap.hosts_still_worn(dh) {
-                    swap.tick_textures(g, &me);
-                    return true;
-                }
-                // The outfit was rebuilt under the swap (a clothing change, a reload): the hosts
-                // now hold original clothing. Take the old swap off and build it again on the new
-                // outfit once it has streamed in.
-                viper::log!(
-                    "model-replacement: the character's outfit changed under '{}'; building the custom model again",
-                    display_mesh_label(&glb_path),
-                );
-                self.native_rebuild_wait = NATIVE_REBUILD_WAIT_FRAMES;
-            }
-            self.restore_native_swap(g);
-        }
-        if self.native_rebuild_wait > 0 {
-            self.native_rebuild_wait -= 1;
-            return false;
-        }
-        if let Some(ref mut swap) = self.native_swap {
-            if self.native_swap_key.as_ref().is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path) {
-                swap.tick_texture(g);
-                self.native_shader_guard.snapshot_bound();
-                return true;
-            }
-            self.restore_native_swap(g);
-        }
-
-        if self.native_swap_failed_ped == Some(ped_ptr) {
-            return false;
-        }
-
-        let full = replace::resolve_glb_path(&glb_path);
         let Ok(bytes) = model_file::read(&full, "native_mesh") else {
-            self.native_swap_failed_ped = Some(ped_ptr);
-            return false;
+            return None;
         };
         let mut asset = match model_file::load_mesh_asset(&full, &bytes) {
             Ok(a) => a,
             Err(e) => {
-                self.note_overlay(g, &glb_path, glb_error_reason(e));
-                self.native_swap_failed_ped = Some(ped_ptr);
-                return false;
+                if notify_errors {
+                    self.note_overlay(g, glb_path, glb_error_reason(e));
+                }
+                return None;
             }
         };
         let blend_hints = model_file::extract_blend_hints(&full, &bytes);
         let emissive_mats = emissive::extract_glb_emissive_materials(&bytes);
         let is_vrm0 = model_file::detect_vrm0_forward(&bytes);
         let mut morph_bank = morph_targets::parse_glb_morph_targets(&bytes);
-        let facing = self.glb_opts.facing;
-        let match_joints = self.glb_opts.match_joints;
         if is_vrm0 && facing == avatar_swap::FacingMode::Auto {
             model_file::rotate_asset_y_180(&mut asset);
             if let Some(mb) = morph_bank.as_mut() {
@@ -1929,14 +2218,14 @@ impl FrontendState {
             }
             viper::log!(
                 "model-replacement: detected VRM 0.x (-Z forward) on '{}' -> auto-rotated 180 deg to glTF +Z forward",
-                display_mesh_label(&glb_path),
+                display_mesh_label(glb_path),
             );
         }
         let virt_jaw = morph_targets::synthesize_jawbone_morph_if_missing(&asset, &mut morph_bank);
         if virt_jaw > 0 {
             viper::log!(
                 "model-replacement: synthesized virtual JawOpen morph from GLB jawbone ({virt_jaw} vert(s)) for '{}'",
-                display_mesh_label(&glb_path),
+                display_mesh_label(glb_path),
             );
         }
         let vrm_mapped = asset.vrm_humanoid_bones.iter().filter(|b| b.is_some()).count();
@@ -1952,17 +2241,16 @@ impl FrontendState {
         if !asset.has_skin_weights() {
             asset.auto_skin_humanoid();
         }
-        self.native_tex_seq = self.native_tex_seq.wrapping_add(1);
-        // Unique per load: a dictionary name that is still loaded (e.g. from a previous hot-reload
-        // generation) is refused, which would leave the old texture bound.
-        let tex_name = format!("viper_nm_{:x}_{}", viper_rt::sys::now_ms() & 0xFFFF_FFFF, self.native_tex_seq);
         // Baked colour texture next to the model: `<stem>.tex` = u32 width, u32 height, RGBA8.
         let tex_path = match full.rfind('.') {
             Some(i) => alloc::format!("{}.tex", &full[..i]),
             None => alloc::format!("{full}.tex"),
         };
         let tex_wide: Vec<u16> = tex_path.encode_utf16().collect();
-        let tex_bytes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tex_wide], ""), 4096 * 4096 * 4 + 8);
+        let tex_bytes = viper_rt::sys::read_file(
+            &viper_rt::sys::WidePath::join(&[&tex_wide], ""),
+            4096 * 4096 * 4 + 8,
+        );
         let sidecar_baked = tex_bytes.as_ref().and_then(|b| {
             if b.len() < 8 {
                 return None;
@@ -1971,7 +2259,346 @@ impl FrontendState {
             let h = u32::from_le_bytes(b[4..8].try_into().ok()?);
             (b.len() == 8 + (w as usize) * (h as usize) * 4).then(|| (w, h, &b[8..]))
         });
+        let prebuilt = avatar_swap::build_avatar_atlas(&asset, sidecar_baked, &blend_hints, &emissive_mats);
+        if self.cached_native_glbs.len() >= MAX_CACHED_NATIVE_GLBS {
+            self.cached_native_glbs.remove(0);
+        }
+        self.cached_native_glbs.push(CachedNativeGlb {
+            full_path: full,
+            facing,
+            is_vrm0,
+            morph_bank,
+            prebuilt,
+        });
+        Some(self.cached_native_glbs.len() - 1)
+    }
+
+    /// Finds the live partner protagonist ped (e.g. Lucia when playing as Jason, or Jason when
+    /// playing as Lucia) nearest to the player within [`PARTNER_PROTAGONIST_MAX_DIST_SQ`].
+    fn find_partner_protagonist_ped<'g>(
+        g: &'g Game<'g>,
+        me: &Ped<'g>,
+        partner_model: Model,
+    ) -> Option<Ped<'g>> {
+        let my_addr = me.entity().address();
+        let my_pos = me.entity().position().ok()?;
+        let mut best: Option<(f32, Ped<'g>)> = None;
+        for ped in g.peds() {
+            if ped.entity().address() == my_addr || !ped.is_alive() {
+                continue;
+            }
+            if ped.model().ok() != Some(partner_model) {
+                continue;
+            }
+            if crate::live_ptrs::ped_draw_handler(&ped) == 0 {
+                continue;
+            }
+            let Ok(p) = ped.entity().position() else { continue };
+            let dx = p.x - my_pos.x;
+            let dy = p.y - my_pos.y;
+            let dz = p.z - my_pos.z;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 > PARTNER_PROTAGONIST_MAX_DIST_SQ {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(bd, _)| d2 < *bd) {
+                best = Some((d2, ped));
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    /// Ticks or installs the isolated `EnhancedAvatarSwap` for the non-player partner protagonist
+    /// ped (e.g. Lucia wearing `femNardo.vrm` while the player plays as Jason wearing `NardoV14.vrm`).
+    fn tick_partner_protagonist_mesh(
+        &mut self,
+        g: &Game<'_>,
+        me: &Ped<'_>,
+        partner_slot: ProtagonistSlot,
+        partner_model: Model,
+    ) {
+        let idx = partner_slot.index();
+        let Some(assign) = resolve_glb_for_protagonist(&self.config_rules, partner_model, false) else {
+            if self.avatar_slots[idx].swap.is_some() {
+                self.avatar_slots[idx].restore(g);
+            }
+            return;
+        };
+
+        let Some(partner_ped) = Self::find_partner_protagonist_ped(g, me, partner_model) else {
+            if self.avatar_slots[idx].swap.is_some() {
+                viper::log!(
+                    "model-replacement: partner {} despawned or out of range; restoring isolated avatar slot",
+                    partner_slot.label(),
+                );
+                self.avatar_slots[idx].restore(g);
+            }
+            return;
+        };
+        let dh = crate::live_ptrs::ped_draw_handler(&partner_ped);
+        if dh == 0 {
+            if self.avatar_slots[idx].swap.is_some() {
+                self.avatar_slots[idx].restore(g);
+            }
+            return;
+        }
+
+        if let Some(ref mut swap) = self.avatar_slots[idx].swap {
+            if self.avatar_slots[idx]
+                .key
+                .as_ref()
+                .is_some_and(|(p, path)| *p == dh && *path == assign.glb_path)
+            {
+                match swap.needs_rebuild_reason(dh) {
+                    None => {
+                        swap.tick_textures(g, &partner_ped);
+                        return;
+                    }
+                    Some(reason) => {
+                        let now_ms = viper_rt::sys::now_ms();
+                        let ctx = if g.cutscene_active() { " (cutscene)" } else { "" };
+                        viper::log!(
+                            "model-replacement: partner {}'s render data/outfit changed ({reason}{ctx}) under '{}'; rebuilding isolated avatar",
+                            partner_slot.label(),
+                            display_mesh_label(&assign.glb_path),
+                        );
+                        self.avatar_slots[idx]
+                            .rebuild_gate
+                            .arm_cutscene_or_outfit(now_ms);
+                    }
+                }
+            }
+            self.avatar_slots[idx].restore(g);
+        }
+
+        let now_ms = viper_rt::sys::now_ms();
+        if self.avatar_slots[idx].rebuild_gate.tick(now_ms) {
+            return;
+        }
+        if avatar_install_staggered(self.last_avatar_install_ms, now_ms) {
+            return;
+        }
+        if self.avatar_slots[idx].failed_ped == Some(dh) {
+            return;
+        }
+        if !viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        // Only install on a partner ped that actually has streamed components (skips hidden story
+        // dummies with 0 drawables).
+        if viper::native_mesh::ped_component_drawables(&partner_ped).is_empty() {
+            return;
+        }
+
+        let facing = self.glb_opts.facing;
+        let match_joints = self.glb_opts.match_joints;
+        let Some(cache_idx) = self.ensure_cached_native_glb(g, &assign.glb_path, facing, false) else {
+            self.avatar_slots[idx].failed_ped = Some(dh);
+            return;
+        };
+
+        self.native_tex_seq = self.native_tex_seq.wrapping_add(1);
+        let tex_name = format!(
+            "viper_nm_{:x}_{}",
+            viper_rt::sys::now_ms() & 0xFFFF_FFFF,
+            self.native_tex_seq
+        );
+        let cached = &self.cached_native_glbs[cache_idx];
+        let install_res = avatar_swap::EnhancedAvatarSwap::install_prebuilt(
+            g,
+            &partner_ped,
+            &cached.prebuilt,
+            &tex_name,
+            facing,
+            cached.is_vrm0,
+            match_joints,
+            None,
+            cached.morph_bank.as_ref(),
+        );
+        self.last_avatar_install_ms = viper_rt::sys::now_ms();
+        match install_res {
+            Ok(swap) => {
+                let _ = partner_ped.reset_alpha();
+                let note = &swap.install_note;
+                let fs = swap.flush_summary;
+                viper::log!(
+                    "model-replacement: partner {} -> '{}' built into isolated ped mesh{} [ped_model={:#x} dh={:#x} hosts={:?} gpu_flush={} bufs={}]",
+                    partner_slot.label(),
+                    assign.glb_path,
+                    if note.is_empty() { String::new() } else { alloc::format!(" ({note})") },
+                    partner_model.hash(),
+                    dh,
+                    swap.hosts,
+                    fs.primary_path.label(),
+                    fs.total,
+                );
+                self.avatar_slots[idx].swap = Some(swap);
+                self.avatar_slots[idx].key = Some((dh, assign.glb_path));
+                self.avatar_slots[idx].failed_ped = None;
+            }
+            Err(why) => {
+                viper::log!(
+                    "model-replacement: partner {} swap '{}' deferred/refused ({why})",
+                    partner_slot.label(),
+                    display_mesh_label(&assign.glb_path),
+                );
+                self.avatar_slots[idx].failed_ped = Some(dh);
+            }
+        }
+    }
+
+    fn tick_native_mesh(&mut self, g: &Game<'_>) -> bool {
+        self.drop_stale_glb_config(g);
+        if !self.prefer_native_mesh || !self.replacer.is_enabled() {
+            if self.has_any_active_native_swap() {
+                self.restore_native_swap(g);
+            }
+            self.undress_room(g);
+            return false;
+        }
+
+        let has_any_ped_glb = self
+            .config_rules
+            .iter()
+            .any(|r| matches!(r, ConfigRule::ExternalGlb { target, paths, .. } if target.targets_peds() && !paths.is_empty()));
+        if !has_any_ped_glb {
+            if self.has_any_active_native_swap() {
+                self.restore_native_swap(g);
+            }
+            self.undress_room(g);
+            return false;
+        }
+
+        let Ok(me) = g.player() else {
+            return false;
+        };
+        let Ok(cur_model) = me.model() else {
+            return false;
+        };
+        let player_slot = ProtagonistSlot::for_model(cur_model);
+        let pidx = player_slot.index();
+
+        // Tick the partner protagonist ped simultaneously when present (e.g. Lucia wearing femNardo
+        // while the player plays as Jason wearing NardoV14, or vice versa!).
+        if let Some((partner_slot, partner_model)) = player_slot.partner() {
+            // Clear the non-lead `Other` slot if we are now a lead protagonist.
+            if self.avatar_slots[ProtagonistSlot::Other.index()].swap.is_some() {
+                self.restore_avatar_slot(g, ProtagonistSlot::Other);
+            }
+            let t_partner0 = viper_rt::sys::now_ms();
+            self.tick_partner_protagonist_mesh(g, &me, partner_slot, partner_model);
+            let t_partner1 = viper_rt::sys::now_ms();
+            // If partner work did a heavy build OR first-time emissive/texture bind (>= 50 ms),
+            // stagger any player-slot rebuild to a subsequent tick so dual-protagonist work never
+            // stacks onto a single frame.
+            if t_partner1.saturating_sub(t_partner0) >= 50 {
+                self.last_avatar_install_ms = t_partner1;
+            }
+        } else {
+            // Non-lead player: release Jason/Lucia slots if unused.
+            if self.avatar_slots[ProtagonistSlot::Jason.index()].swap.is_some() {
+                self.restore_avatar_slot(g, ProtagonistSlot::Jason);
+            }
+            if self.avatar_slots[ProtagonistSlot::Lucia.index()].swap.is_some() {
+                self.restore_avatar_slot(g, ProtagonistSlot::Lucia);
+            }
+        }
+
+        let Some(assign) = resolve_glb_for_protagonist(&self.config_rules, cur_model, true) else {
+            if self.avatar_slots[pidx].swap.is_some() {
+                self.avatar_slots[pidx].restore(g);
+            }
+            if self.native_swap.is_some() {
+                if let Some(mut swap) = self.native_swap.take() {
+                    swap.forget_textures();
+                    self.native_shader_guard.restore();
+                    swap.restore(g);
+                }
+                self.native_swap_key = None;
+            }
+            return self.avatar_slots.iter().any(|s| s.swap.is_some());
+        };
+        let target = assign.target;
+        let glb_path = assign.glb_path;
+        let scale = assign.scale;
+        let z_offset = assign.z_offset;
+
+        let dh = crate::live_ptrs::ped_draw_handler(&me);
+        if dh == 0 {
+            return false;
+        }
+        let ped_ptr = dh;
+
+        if let Some(ref mut swap) = self.avatar_slots[pidx].swap {
+            if self.avatar_slots[pidx]
+                .key
+                .as_ref()
+                .is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path)
+            {
+                match swap.needs_rebuild_reason(dh) {
+                    None => {
+                        swap.tick_textures(g, &me);
+                        return true;
+                    }
+                    Some(reason) => {
+                        let now_ms = viper_rt::sys::now_ms();
+                        let ctx = if g.cutscene_active() { " (cutscene)" } else { "" };
+                        // RAGE9 rebuilt `CPedRenderData` / `RD_COMP_ENTRIES` (cutscene outfit
+                        // change, gun/duffel bag slung on back, bed enter/exit, script outfit
+                        // change) or swapped host drawables: restore safely (`evaluate_restore_safety`)
+                        // and re-apply once the new render data has settled (even mid-cutscene!).
+                        viper::log!(
+                            "model-replacement: the character's render data/outfit changed ({reason}{ctx}) under '{}'; building the custom model again",
+                            display_mesh_label(&glb_path),
+                        );
+                        self.avatar_slots[pidx]
+                            .rebuild_gate
+                            .arm_cutscene_or_outfit(now_ms);
+                    }
+                }
+            }
+            self.avatar_slots[pidx].restore(g);
+        }
+        if let Some(ref mut swap) = self.native_swap {
+            if self.native_swap_key.as_ref().is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path) {
+                swap.tick_texture(g);
+                self.native_shader_guard.snapshot_bound();
+                return true;
+            }
+            self.restore_native_swap(g);
+        }
+
+        let now_ms = viper_rt::sys::now_ms();
+        if self.avatar_slots[pidx].rebuild_gate.tick(now_ms) {
+            return false;
+        }
+        if avatar_install_staggered(self.last_avatar_install_ms, now_ms) {
+            return false;
+        }
+
+        if self.avatar_slots[pidx].failed_ped == Some(ped_ptr) || self.native_swap_failed_ped == Some(ped_ptr) {
+            return false;
+        }
+        // Only install when the protagonist actually has streamed component drawables (skips
+        // 0-drawable dummy peds during black-screen cutscene fades / loading transitions).
+        if viper::native_mesh::ped_component_drawables(&me).is_empty() {
+            return false;
+        }
+
+        let facing = self.glb_opts.facing;
+        let match_joints = self.glb_opts.match_joints;
         let use_multi = viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed);
+
+        let Some(cache_idx) = self.ensure_cached_native_glb(g, &glb_path, facing, true) else {
+            self.avatar_slots[pidx].failed_ped = Some(ped_ptr);
+            self.native_swap_failed_ped = Some(ped_ptr);
+            return false;
+        };
+
+        self.native_tex_seq = self.native_tex_seq.wrapping_add(1);
+        // Unique per load: a dictionary name that is still loaded (e.g. from a previous hot-reload
+        // generation) is refused, which would leave the old texture bound.
+        let tex_name = format!("viper_nm_{:x}_{}", viper_rt::sys::now_ms() & 0xFFFF_FFFF, self.native_tex_seq);
         // The swap install saves the ped's visibility as "original" and hides what it must
         // itself. It used to get the real originals by showing the character again first, which
         // showed it for the whole build (seconds, CrAcKy). Now the pending-swap hide stays on and
@@ -1989,20 +2616,20 @@ impl FrontendState {
             None
         };
         if use_multi {
-            match avatar_swap::EnhancedAvatarSwap::install(
+            let cached = &self.cached_native_glbs[cache_idx];
+            let install_res = avatar_swap::EnhancedAvatarSwap::install_prebuilt(
                 g,
                 &me,
-                &asset,
+                &cached.prebuilt,
                 &tex_name,
-                sidecar_baked,
-                &blend_hints,
-                &emissive_mats,
                 facing,
-                is_vrm0,
+                cached.is_vrm0,
                 match_joints,
                 pre_hide.as_ref(),
-                morph_bank.as_ref(),
-            ) {
+                cached.morph_bank.as_ref(),
+            );
+            self.last_avatar_install_ms = viper_rt::sys::now_ms();
+            match install_res {
                 Ok(swap) => {
                     if pre_hide.is_some() {
                         // The model's own visibility guard holds the originals now.
@@ -2027,8 +2654,9 @@ impl FrontendState {
                     );
                     self.render_status = RenderStatus::InGame;
                     self.room_dress_tries = 0;
-                    self.avatar_swap = Some(swap);
-                    self.native_swap_key = Some((ped_ptr, glb_path));
+                    self.avatar_slots[pidx].swap = Some(swap);
+                    self.avatar_slots[pidx].key = Some((ped_ptr, glb_path));
+                    self.avatar_slots[pidx].failed_ped = None;
                     return true;
                 }
                 Err(why) if why.starts_with(avatar_swap::ROOM_TOO_SMALL) && self.room_dress_tries < ROOM_DRESS_TRIES => {
@@ -2039,28 +2667,31 @@ impl FrontendState {
                         self.dress_for_room(g, &me, cur_model, dh);
                     }
                     viper::log!("model-replacement: {why}; dressing the character for room and trying again (try {})", self.room_dress_tries);
-                    self.native_rebuild_wait = ROOM_DRESS_WAIT_FRAMES;
+                    self.avatar_slots[pidx]
+                        .rebuild_gate
+                        .arm_frames(ROOM_DRESS_WAIT_FRAMES, viper_rt::sys::now_ms());
                     return false;
                 }
                 Err(why) => {
                     self.activate_deferred_fallback(g, &target, &glb_path);
                     self.note_overlay(g, &glb_path, &why);
+                    self.avatar_slots[pidx].failed_ped = Some(ped_ptr);
                     self.native_swap_failed_ped = Some(ped_ptr);
                     return false;
                 }
             }
         }
-        let mut embedded_rgba: Option<(u32, u32, Vec<u8>)> = None;
-        if sidecar_baked.is_some() {
-            viper::dlog!("model-replacement: using baked texture {tex_path}");
-        } else if !asset.materials.is_empty() {
-            let atlas = tex_atlas::build_material_atlas(&asset);
-            asset = atlas.asset;
-            embedded_rgba = atlas.diffuse;
-        }
-        let baked = sidecar_baked.or_else(|| embedded_rgba.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice())));
-        let installed =
-            viper::native_mesh::NativePedMeshSwap::install(g, &me, &asset, &tex_name, scale, z_offset, baked);
+        let cached = &self.cached_native_glbs[cache_idx];
+        let baked = cached.prebuilt.baked_diffuse.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice()));
+        let installed = viper::native_mesh::NativePedMeshSwap::install(
+            g,
+            &me,
+            &cached.prebuilt.atlas_asset,
+            &tex_name,
+            scale,
+            z_offset,
+            baked,
+        );
         match installed {
             Some(swap) => {
                 // Flush EVERY patched vertex & meshlet buffer through our unified write-lock +
@@ -2257,10 +2888,23 @@ impl FrontendState {
             .iter()
             .any(|r| matches!(r.replacement, Replacement::InGame { .. }) && target_hits(&r.target));
         let dh_now = crate::live_ptrs::ped_draw_handler(me);
-        let build_failed = dh_now != 0 && self.native_swap_failed_ped == Some(dh_now);
+        let pidx = ProtagonistSlot::for_model(model).index();
+        let build_failed = dh_now != 0
+            && (self.avatar_slots[pidx].failed_ped == Some(dh_now)
+                || self.native_swap_failed_ped == Some(dh_now));
+        if !should_overlay_hide_for_native(
+            self.prefer_native_mesh,
+            build_failed,
+            self.avatar_slots[pidx].rebuild_gate.is_waiting(),
+            g.cutscene_active(),
+        ) {
+            return false;
+        }
         if want.is_none() && !in_game_rule && !build_failed {
-            if let Some(ConfigRule::ExternalGlb { target, paths, opts }) = self.config_rules.first() {
-                if !paths.is_empty() && target.targets_peds() && target_hits(target) {
+            if let Some(assign) = resolve_glb_for_protagonist(&self.config_rules, model, true) {
+                if let Some(ConfigRule::ExternalGlb { opts, .. }) = self.config_rules.iter().find(|r| {
+                    matches!(r, ConfigRule::ExternalGlb { target, .. } if *target == assign.target)
+                }) {
                     want = Some((opts.hide_original, opts.skip_in_vehicle));
                 }
             }
@@ -2536,13 +3180,14 @@ pub fn register(m: &mut Mod) {
         play_jason: false,
         no_ragdoll: false,
         keep_timer: 0,
-        avatar_swap: None,
+        avatar_slots: [AvatarSlot::empty(), AvatarSlot::empty(), AvatarSlot::empty()],
+        last_avatar_install_ms: 0,
         native_swap: None,
         native_swap_bufs: Vec::new(),
         native_shader_guard: shader_restore::ShaderSlotGuard::default(),
         native_swap_key: None,
         native_swap_failed_ped: None,
-        native_rebuild_wait: 0,
+        cached_native_glbs: Vec::new(),
         overlay_hide: hide_original::HideOriginal::new(true),
         overlay_hide_dh: 0,
         room_dress: None,
@@ -2616,10 +3261,31 @@ pub fn register(m: &mut Mod) {
                 let _ = g.notify(&TR.t("notify.legacy_preset_removed"));
             }
             let saved = if s.remember { read_saved_swap(g) } else { None };
+            let saved_dual_glb = if s.remember { read_saved_dual_glb(g) } else { None };
             if !s.remember {
                 viper::log!("model-replacement: Remember rules between sessions is off: saved rule not loaded");
             }
-            if let Some(saved) = saved {
+            if let Some((jg, lg, enabled)) = saved_dual_glb {
+                let mut rules_vec = Vec::new();
+                if let Some(p) = jg {
+                    rules_vec.push(ConfigRule::ExternalGlb {
+                        target: Target::Model(JASON),
+                        paths: vec![p],
+                        opts: s.glb_opts.clone(),
+                    });
+                }
+                if let Some(p) = lg {
+                    rules_vec.push(ConfigRule::ExternalGlb {
+                        target: Target::Model(LUCIA),
+                        paths: vec![p],
+                        opts: s.glb_opts.clone(),
+                    });
+                }
+                if !rules_vec.is_empty() {
+                    s.config_rules = rules_vec;
+                    s.auto_enable = enabled;
+                }
+            } else if let Some(saved) = saved {
                 s.config_rules = vec![s.saved_config_rule(&saved)];
                 s.auto_enable = saved.enabled;
                 s.saved = Some(saved);
@@ -2691,6 +3357,10 @@ pub fn register(m: &mut Mod) {
             ph!(4, s.tick_rule_models(g, dt));
             ph!(5, s.tick_entity_swap(g));
             ph!(6, s.tick_swaps(g));
+            deferred_retire::tick(g, g.now_ms());
+            unsafe {
+                sga_flush::tick_deferred_active_bone_frees();
+            }
             ph!(7, s.tick_lipsync(g));
             ph!(8, s.npcs.tick(g));
             ph!(9, s.body_packs.tick(g));
@@ -2744,36 +3414,25 @@ pub fn register(m: &mut Mod) {
                 Err(_) => (false, false),
             };
             let cutscene = g.cutscene_active();
-            if cutscene && (s.avatar_swap.is_some() || s.native_swap.is_some()) {
-                // Cutscenes spawn separate cutscene actors that share streamed grmDrawables with
-                // gameplay peds (both the protagonist's cutscene outfit and other NPCs like Brian).
-                // Restore original drawables on cutscene start so no cutscene actor inherits
-                // mutated host meshes or unhidden clothes; `tick_native_mesh` re-applies cleanly
-                // once the cutscene finishes and the post-cutscene outfit settles.
-                viper::log!(
-                    "model-replacement: pausing custom mesh for cutscene -> restoring original character drawables"
-                );
-                s.restore_native_swap(g);
-                s.native_rebuild_wait = NATIVE_REBUILD_WAIT_FRAMES;
-            }
             let world_settled = s.launch_gate.tick(
                 probed_native,
                 cutscene,
                 has_live_ped,
                 has_components,
             );
+            let native_ready = s.launch_gate.is_native_ready(has_live_ped, has_components);
             crate::live_ptrs::phase(10, viper_rt::sys::now_us().saturating_sub(gate_t0));
-            let native_active = if world_settled {
+            let has_active_swap = s.has_any_active_native_swap();
+            let native_active = if should_tick_native_mesh(world_settled, native_ready, has_live_ped, has_active_swap) {
                 ph!(11, s.tick_native_mesh(g))
             } else {
                 false
             };
             let ped_glb_waiting_native = s.prefer_native_mesh
                 && !world_settled
-                && matches!(
-                    s.config_rules.first(),
-                    Some(ConfigRule::ExternalGlb { target, .. }) if target.targets_peds()
-                );
+                && s.config_rules.iter().any(|r| {
+                    matches!(r, ConfigRule::ExternalGlb { target, paths, .. } if target.targets_peds() && !paths.is_empty())
+                });
             if !native_active && !ped_glb_waiting_native {
                 if s.using_fallback_renderer {
                     if world_settled && !g.cutscene_active() {
@@ -2820,6 +3479,8 @@ pub fn register(m: &mut Mod) {
         s.debug_cam_mode = 0;
         s.tick_debug_camera(g);
         s.restore_native_swap(g);
+        deferred_retire::flush_all_on_unload(g);
+        s.cached_native_glbs.clear();
         s.release_overlay_hide();
         if s.strip_hide.is_active() {
             let d = s.strip_dh;
@@ -3816,6 +4477,9 @@ fn dress_ped(g: &Game<'_>, ped: &Ped<'_>, clothing: &ForcedClothing) {
     }
 }
 
+const STORE_GLB_JASON_KEY: &str = "swap.glb.jason";
+const STORE_GLB_LUCIA_KEY: &str = "swap.glb.lucia";
+
 const SAVED_KEYS: &[&str] = &[
     "swap.saved",
     "swap.source",
@@ -3824,7 +4488,31 @@ const SAVED_KEYS: &[&str] = &[
     "swap.to",
     "swap.clothing_kind",
     "swap.clothing_val",
+    STORE_GLB_JASON_KEY,
+    STORE_GLB_LUCIA_KEY,
 ];
+
+/// Reads saved per-protagonist `.glb`/`.vrm` assignments (`swap.glb.jason` / `swap.glb.lucia`)
+/// when `swap.saved == true`.
+fn read_saved_dual_glb(g: &Game<'_>) -> Option<(Option<String>, Option<String>, bool)> {
+    let store = g.store();
+    if store.get_bool("swap.saved") != Some(true) {
+        return None;
+    }
+    let clean = |k: &str| {
+        store
+            .get(k)
+            .map(|v| String::from(v.trim()))
+            .filter(|v| !v.is_empty())
+    };
+    let jason = clean(STORE_GLB_JASON_KEY);
+    let lucia = clean(STORE_GLB_LUCIA_KEY);
+    if jason.is_none() && lucia.is_none() {
+        return None;
+    }
+    let enabled = store.get_bool("swap.enabled").unwrap_or(true);
+    Some((jason, lucia, enabled))
+}
 
 /// This mod's saved swap, or (when it has none) the one the Character Swap mod saved.
 fn read_saved_swap(g: &Game<'_>) -> Option<SavedSwap> {
@@ -4033,8 +4721,23 @@ fn save_saved_state(g: &Game<'_>, s: &FrontendState, source: &str) -> Result<()>
         store.remove(protagonist_swap::STORE_SWAP_KEY);
         store.remove(protagonist_swap::STORE_VOICE_KEY);
     }
+    let (saved_jason_glb, saved_lucia_glb) = protagonist_glb_pair(&s.config_rules);
+    let has_dual_glb = saved_jason_glb.is_some() || saved_lucia_glb.is_some();
+    if let Some(ref p) = saved_jason_glb {
+        store.set(STORE_GLB_JASON_KEY, p.as_str())?;
+    } else {
+        store.remove(STORE_GLB_JASON_KEY);
+    }
+    if let Some(ref p) = saved_lucia_glb {
+        store.set(STORE_GLB_LUCIA_KEY, p.as_str())?;
+    } else {
+        store.remove(STORE_GLB_LUCIA_KEY);
+    }
     let Some(rule) = s.replacer.rules().first() else {
-        if s.protagonist.desired().is_some() || has_bp {
+        if s.protagonist.desired().is_some() || has_bp || has_dual_glb {
+            if has_dual_glb {
+                store.set("swap.enabled", s.replacer.is_enabled())?;
+            }
             store.set(saved::SOURCE_KEY, source)?;
             store.set("swap.saved", true)?;
             return store.save();
@@ -5782,6 +6485,30 @@ const PAGE_PROTAGONIST_STORY: u32 = 16;
 const PAGE_PROTAGONIST_ALL_PEDS: u32 = 17;
 const PAGE_BODY_PACKS: u32 = 18;
 const PAGE_BODY_PACK_DETAIL: u32 = 19;
+const PAGE_BODY_PACK_SETTINGS: u32 = 20;
+const PAGE_BODY_PACK_SKIN_TONE: u32 = 21;
+const PAGE_BODY_PACK_DEBUG: u32 = 22;
+
+/// Minimum gap (`ms`) between consecutive `EnhancedAvatarSwap::install_prebuilt` builds across
+/// protagonist slots so Jason + Lucia never rebuild back-to-back on the same frame.
+const AVATAR_INSTALL_STAGGER_MS: u64 = 250;
+
+#[inline]
+fn avatar_install_staggered(last_install_ms: u64, now_ms: u64) -> bool {
+    last_install_ms != 0 && now_ms.saturating_sub(last_install_ms) < AVATAR_INSTALL_STAGGER_MS
+}
+
+#[inline]
+fn is_body_pack_studio_page(pid: u32) -> bool {
+    matches!(
+        pid,
+        PAGE_BODY_PACKS
+            | PAGE_BODY_PACK_DETAIL
+            | PAGE_BODY_PACK_SETTINGS
+            | PAGE_BODY_PACK_SKIN_TONE
+            | PAGE_BODY_PACK_DEBUG
+    )
+}
 
 /// How far "Pick nearby character" looks, in metres.
 const NEARBY_RADIUS: f32 = 30.0;
@@ -5864,15 +6591,15 @@ fn claim_screen_page(p: &mut Page) {
     *p = page.drawn_by_mod();
 }
 
-/// Metadata for the 5 graphical Skin Tone Tuner sliders on `PAGE_BODY_PACKS`:
+/// Metadata for the 5 graphical Skin Tone Tuner sliders on `PAGE_BODY_PACK_SKIN_TONE`:
 /// `(label, field, min, max, default_vanilla)`.
 fn skin_slider_meta(row: usize) -> Option<(&'static str, body_packs::SkinTuneField, f32, f32, f32)> {
     match row {
-        9 => Some(("Skin Brightness", body_packs::SkinTuneField::Luma, 0.40, 1.50, body_packs::SKIN_TUNE_DEFAULT_LUMA)),
-        10 => Some(("Skin Red (R)", body_packs::SkinTuneField::R, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_R)),
-        11 => Some(("Skin Green (G)", body_packs::SkinTuneField::G, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_G)),
-        12 => Some(("Skin Blue (B)", body_packs::SkinTuneField::B, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_B)),
-        13 => Some(("Skin Matte / Roughness", body_packs::SkinTuneField::Rough, 0.50, 1.00, body_packs::SKIN_TUNE_DEFAULT_ROUGH)),
+        1 => Some(("Skin Brightness", body_packs::SkinTuneField::Luma, 0.40, 1.50, body_packs::SKIN_TUNE_DEFAULT_LUMA)),
+        2 => Some(("Skin Red (R)", body_packs::SkinTuneField::R, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_R)),
+        3 => Some(("Skin Green (G)", body_packs::SkinTuneField::G, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_G)),
+        4 => Some(("Skin Blue (B)", body_packs::SkinTuneField::B, 0.30, 1.40, body_packs::SKIN_TUNE_DEFAULT_B)),
+        5 => Some(("Skin Matte / Roughness", body_packs::SkinTuneField::Rough, 0.50, 1.00, body_packs::SKIN_TUNE_DEFAULT_ROUGH)),
         _ => None,
     }
 }
@@ -5887,9 +6614,9 @@ fn skin_tune_value(t: body_packs::SkinTune, field: body_packs::SkinTuneField) ->
     }
 }
 
-/// Builds the graphical [`studio_ui::SliderSpec`] table for `p` (rows 8..=12 on `PAGE_BODY_PACKS`).
+/// Builds the graphical [`studio_ui::SliderSpec`] table for `p` (rows 1..=5 on `PAGE_BODY_PACK_SKIN_TONE`).
 pub(crate) fn page_slider_specs(p: &Page) -> Vec<Option<studio_ui::SliderSpec>> {
-    if p.id != PAGE_BODY_PACKS {
+    if p.id != PAGE_BODY_PACK_SKIN_TONE {
         return Vec::new();
     }
     let t = body_packs::current_skin_tune();
@@ -5916,8 +6643,8 @@ pub(crate) fn page_slider_specs(p: &Page) -> Vec<Option<studio_ui::SliderSpec>> 
 pub(crate) fn page_to_screen_view_with_top(p: &Page) -> (usize, screen::View) {
     let sliders = page_slider_specs(p);
     let at = p.selected();
-    let (sub, hints) = if p.id == PAGE_BODY_PACKS {
-        let preset_lbl = format!("Body Packs > {}", body_packs::current_skin_tone().label());
+    let (sub, hints) = if p.id == PAGE_BODY_PACK_SKIN_TONE {
+        let preset_lbl = format!("Skin Tone > {}", body_packs::current_skin_tone().label());
         if skin_slider_meta(at).is_some() {
             (
                 preset_lbl,
@@ -5929,6 +6656,11 @@ pub(crate) fn page_to_screen_view_with_top(p: &Page) -> (usize, screen::View) {
                 "Click/Enter select  RMB outside=orbit  MMB=height  Wheel=zoom  B/Esc back",
             )
         }
+    } else if is_body_pack_studio_page(p.id) {
+        (
+            String::from("Body Packs"),
+            "Click/Enter select  RMB outside=orbit  MMB=height  Wheel=zoom  B/Esc back",
+        )
     } else if p.search.is_some() {
         (String::new(), "Type to search  Click/Enter select  B/Esc back")
     } else {
@@ -6603,80 +7335,30 @@ impl ReplaceMenu {
     fn body_packs_page(&self) -> Page {
         let s = self.shared.borrow();
         let pd = s.body_packs.diagnostics();
-        let mode_lbl = if s.body_packs.full_mode {
-            "Full (Head+Body)"
-        } else {
-            "Hybrid (Keep Head+Hair)"
-        };
+        let mode_short = if s.body_packs.full_mode { "Full" } else { "Hybrid" };
+        let clothes_short = if clothing_fit::wear_vanilla_clothing() { "Clothes ON" } else { "Nude" };
         let mut rows = vec![
             Row::action("Rescan mods\\body_packs\\")
                 .detail(format!("{} found", s.body_packs.packs().len()))
-                .description("Scans <game>\\mods\\body_packs\\*\\body_pack.json for custom character & body packs."),
-            Row::toggle("Full Swap Mode (OFF = Hybrid)", s.body_packs.full_mode)
-                .detail(mode_lbl)
-                .description("OFF (Recommended Hybrid): preserves retail GTA VI Head, FaceEngine facial expressions & strand hair while swapping body drawables. ON: swaps head + body."),
+                .description("Scans mods\\body_packs\\ (including Male\\ and Female\\ subfolders) for custom character & body packs."),
             Row::action("Restore Vanilla Body (All)")
                 .detail(format!("{} active", pd.active_slots))
                 .description("Restores all active Body Pack swaps back to retail GTA VI meshes."),
-            Row::action("Debug Overlay")
-                .detail(s.body_packs.debug_overlay.label())
-                .description("Cycles live 3D alignment overlay: Off -> Skeleton + Bounds (live bones + AABB + pelvis/head crosshairs) -> Vertex Cloud + Bones (host-colored vertex dots: cyan/lime/magenta/yellow)."),
-            Row::action("Live Pack Diagnostics")
-                .detail(format!("Watchdog: {}", pd.total_watchdog_reapplies))
-                .description(format!("{} — {}", pd.primary_summary, pd.primary_detail)),
-            Row::toggle(
-                "Disable game overlay textures",
-                body_packs::DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed),
-            )
-            .description("Neutralise game ped_skin overlay/cavity/mask slots (ON by default) with flat mid-grey [128,128,128,255] to prevent dark blotches while keeping diffuse sRGB-decoded and detail normals flat."),
-            Row::toggle(
-                "Unbind pack spec map",
-                body_packs::DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed),
-            )
-            .description("Debug A/B (off by default): the pack's specular map is replaced by a neutral one."),
-            Row::toggle(
-                "Skin Micro-Pores",
-                body_packs::SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed),
-            )
-            .description("Overlay Layer 1 (ON by default): binds a seamless 256x256 organic skin micro-pore normal map to DetailBump (0x0CD27763) for close-up skin grain matching Lucia's neck."),
-            Row::action("Skin Tone Match")
+            Row::submenu("Swap & Clothing Options")
+                .detail(format!("{mode_short} · {clothes_short}"))
+                .description("Hybrid/Full swap mode, Skin Source Mode (Vanilla vs VaM), Vanilla Clothing toggle, and Persist Body Packs across saves."),
+            Row::submenu("Skin Tone & Shading")
                 .detail(body_packs::current_skin_tone().label())
-                .description("Head-to-body linear skin tone preset (syncs sliders below). Click or Left/Right cycles live: Auto -> Original VaM -> Cooler -> Warmer -> Lighter -> Darker."),
-            Row::action("Skin Brightness")
-                .detail(format!("{:.2}", body_packs::current_skin_tune().luma))
-                .description("Live linear skin brightness (0.40..1.50, default 0.82). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
-            Row::action("Skin Red (R)")
-                .detail(format!("{:.2}", body_packs::current_skin_tune().r))
-                .description("Live linear Red channel gain (0.30..1.40, default 0.62). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
-            Row::action("Skin Green (G)")
-                .detail(format!("{:.2}", body_packs::current_skin_tune().g))
-                .description("Live linear Green channel gain (0.30..1.40, default 0.78). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
-            Row::action("Skin Blue (B)")
-                .detail(format!("{:.2}", body_packs::current_skin_tune().b))
-                .description("Live linear Blue channel gain (0.30..1.40, default 0.86). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
-            Row::action("Skin Matte / Roughness")
-                .detail(format!("{:.2}", body_packs::current_skin_tune().rough))
-                .description("Live PBR skin roughness (0.50=glossy, 0.86=matte default, 1.00=ultra-matte). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
-            Row::action("Log Current Skin Tone")
-                .detail("Save to log")
-                .description("Writes [SKIN_TONE_MATCH] pack=<id> luma=... r=... g=... b=... rough=... to viper-model-replacement.log and shows a toast with the exact 5 numbers."),
-            Row::action("Skin Source Mode")
-                .detail(vanilla_skin::current_skin_mode().label())
-                .description("Switch between Vanilla Skin (Hybrid) (default — reuses ped's live vanilla skin + overlays on body, VaM textures on detail zones) and VaM Skin (external VaM textures + calibrated tone)."),
-            Row::action("Vanilla Clothing")
-                .detail(if clothing_fit::wear_vanilla_clothing() { "ON" } else { "OFF" })
-                .description("ON (default): keep native GTA VI shirts, pants, dresses, shoes & accessories visible over the replacement body and smoothly tuck covered body mesh inside garments. OFF: hide all clothing (nude mode)."),
-            Row::toggle("Persist Body Packs", s.persist_body_packs)
-                .description("Independent of ped replacement rules: automatically remembers applied Body Packs (Current Player / Lucia / Jason + Skin Mode / Clothing options) and re-applies them across save loads and game restarts."),
-            Row::action("Clear Saved Body Packs")
-                .detail(if s.body_packs.snapshot_persistent().is_empty() { "None" } else { "Clear" })
-                .description("Clears persisted Body Pack assignments so they will not auto-apply on next load (does not affect ped replacement rules)."),
+                .description("Head-to-body skin tone presets, live Brightness / R / G / B / Roughness sliders, Skin Micro-Pores, and tone logger."),
+            Row::submenu("Diagnostics & Debug")
+                .detail(s.body_packs.debug_overlay.label())
+                .description("3D alignment debug overlay, live watchdog diagnostics, and texture A/B debug toggles."),
         ];
         if s.body_packs.packs().is_empty() {
             rows.push(
                 Row::action("(No packs found)")
-                    .detail("mods\\body_packs\\")
-                    .description("Place a pack folder containing body_pack.json, body.glb, and optional tex_diffuse/bump/spec PNGs into <game>\\mods\\body_packs\\<name>\\."),
+                    .detail("Male\\ / Female\\")
+                    .description("Drop pack folders into <game>\\mods\\body_packs\\Male\\<name>\\, \\Female\\<name>\\, or directly in \\body_packs\\<name>\\."),
             );
         } else {
             for pack in s.body_packs.packs() {
@@ -6704,6 +7386,89 @@ impl ReplaceMenu {
             }
         }
         Page::new(PAGE_BODY_PACKS, "Body Packs", rows)
+    }
+
+    fn body_pack_settings_page(&self) -> Page {
+        let s = self.shared.borrow();
+        let mode_lbl = if s.body_packs.full_mode {
+            "Full (Head+Body)"
+        } else {
+            "Hybrid (Keep Head+Hair)"
+        };
+        let rows = vec![
+            Row::toggle("Full Swap Mode (OFF = Hybrid)", s.body_packs.full_mode)
+                .detail(mode_lbl)
+                .description("OFF (Recommended Hybrid): preserves retail GTA VI Head, FaceEngine facial expressions & strand hair while swapping body drawables. ON: swaps head + body."),
+            Row::action("Skin Source Mode")
+                .detail(vanilla_skin::current_skin_mode().label())
+                .description("Switch between Vanilla Skin (Hybrid) (default — reuses ped's live vanilla skin + overlays on body, VaM textures on detail zones) and VaM Skin (external VaM textures + calibrated tone)."),
+            Row::action("Vanilla Clothing")
+                .detail(if clothing_fit::wear_vanilla_clothing() { "ON" } else { "OFF" })
+                .description("ON (default): keep native GTA VI shirts, pants, dresses, shoes & accessories visible over the replacement body and smoothly tuck covered body mesh inside garments. OFF: hide all clothing (nude mode)."),
+            Row::toggle("Persist Body Packs", s.persist_body_packs)
+                .description("Independent of ped replacement rules: automatically remembers applied Body Packs (Current Player / Lucia / Jason + Skin Mode / Clothing options) and re-applies them across save loads and game restarts."),
+            Row::action("Clear Saved Body Packs")
+                .detail(if s.body_packs.snapshot_persistent().is_empty() { "None" } else { "Clear" })
+                .description("Clears persisted Body Pack assignments so they will not auto-apply on next load (does not affect ped replacement rules)."),
+        ];
+        Page::new(PAGE_BODY_PACK_SETTINGS, "Swap & Clothing Options", rows)
+    }
+
+    fn body_pack_skin_tone_page(&self) -> Page {
+        let t = body_packs::current_skin_tune();
+        let rows = vec![
+            Row::action("Skin Tone Match")
+                .detail(body_packs::current_skin_tone().label())
+                .description("Head-to-body linear skin tone preset (syncs sliders below). Click or Left/Right cycles live: Auto -> Original VaM -> Cooler -> Warmer -> Lighter -> Darker."),
+            Row::action("Skin Brightness")
+                .detail(format!("{:.2}", t.luma))
+                .description("Live linear skin brightness (0.40..1.50, default 0.82). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Skin Red (R)")
+                .detail(format!("{:.2}", t.r))
+                .description("Live linear Red channel gain (0.30..1.40, default 0.62). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Skin Green (G)")
+                .detail(format!("{:.2}", t.g))
+                .description("Live linear Green channel gain (0.30..1.40, default 0.78). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Skin Blue (B)")
+                .detail(format!("{:.2}", t.b))
+                .description("Live linear Blue channel gain (0.30..1.40, default 0.86). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::action("Skin Matte / Roughness")
+                .detail(format!("{:.2}", t.rough))
+                .description("Live PBR skin roughness (0.50=glossy, 0.86=matte default, 1.00=ultra-matte). Drag slider (Shift=fine), Right-click to reset, or Left/Right +/-0.01."),
+            Row::toggle(
+                "Skin Micro-Pores",
+                body_packs::SKIN_MICRO_PORES.load(core::sync::atomic::Ordering::Relaxed),
+            )
+            .description("Overlay Layer 1 (ON by default): binds a seamless 256x256 organic skin micro-pore normal map to DetailBump (0x0CD27763) for close-up skin grain matching Lucia's neck."),
+            Row::action("Log Current Skin Tone")
+                .detail("Save to log")
+                .description("Writes [SKIN_TONE_MATCH] pack=<id> luma=... r=... g=... b=... rough=... to viper-model-replacement.log and shows a toast with the exact 5 numbers."),
+        ];
+        Page::new(PAGE_BODY_PACK_SKIN_TONE, "Skin Tone & Shading", rows)
+    }
+
+    fn body_pack_debug_page(&self) -> Page {
+        let s = self.shared.borrow();
+        let pd = s.body_packs.diagnostics();
+        let rows = vec![
+            Row::action("Debug Overlay")
+                .detail(s.body_packs.debug_overlay.label())
+                .description("Cycles live 3D alignment overlay: Off -> Skeleton + Bounds (live bones + AABB + pelvis/head crosshairs) -> Vertex Cloud + Bones (host-colored vertex dots: cyan/lime/magenta/yellow)."),
+            Row::action("Live Pack Diagnostics")
+                .detail(format!("Watchdog: {}", pd.total_watchdog_reapplies))
+                .description(format!("{} — {}", pd.primary_summary, pd.primary_detail)),
+            Row::toggle(
+                "Disable game overlay textures",
+                body_packs::DEBUG_NO_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed),
+            )
+            .description("Neutralise game ped_skin overlay/cavity/mask slots (ON by default) with flat mid-grey [128,128,128,255] to prevent dark blotches while keeping diffuse sRGB-decoded and detail normals flat."),
+            Row::toggle(
+                "Unbind pack spec map",
+                body_packs::DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed),
+            )
+            .description("Debug A/B (off by default): the pack's specular map is replaced by a neutral one."),
+        ];
+        Page::new(PAGE_BODY_PACK_DEBUG, "Diagnostics & Debug", rows)
     }
 
     fn body_pack_detail_page(&self) -> Page {
@@ -7106,7 +7871,13 @@ impl ReplaceMenu {
         if s.target_touches_player(&target) && s.protagonist.is_enabled() {
             let _ = s.protagonist.revert(g);
         }
-        s.restore_native_swap(g);
+        // For single-protagonist targets (Jason or Lucia), restore ONLY that protagonist's slot
+        // so the other protagonist keeps their active VRM swap untouched!
+        match target {
+            Target::Model(m) if m == JASON => s.restore_avatar_slot(g, ProtagonistSlot::Jason),
+            Target::Model(m) if m == LUCIA => s.restore_avatar_slot(g, ProtagonistSlot::Lucia),
+            _ => s.restore_native_swap(g),
+        }
         let for_vehicle = matches!(target, Target::AllVehicles { .. });
         let defer_fallback = s.prefer_native_mesh && !for_vehicle;
         let slot_res = s.register_external_mesh(file, defer_fallback);
@@ -7135,11 +7906,7 @@ impl ReplaceMenu {
         };
         s.primary_glb_label = String::from(file);
         let glb_opts = s.glb_opts.clone();
-        s.config_rules = vec![ConfigRule::ExternalGlb {
-            target: target.clone(),
-            paths: vec![String::from(file)],
-            opts: glb_opts,
-        }];
+        upsert_protagonist_glb_rule(&mut s.config_rules, target.clone(), file, glb_opts);
         s.replacer.set_rules(g, rule_opt.into_iter().collect());
         s.replacer.set_enabled(g, true);
         drop(s);
@@ -7161,7 +7928,7 @@ impl ReplaceMenu {
     fn sync_screen(&mut self, g: &Game<'_>, menu: &mut Menu) {
         if let Some(p) = menu.page_mut() {
             let pid = p.id;
-            let on_slider = pid == PAGE_BODY_PACKS && skin_slider_meta(p.selected()).is_some();
+            let on_slider = pid == PAGE_BODY_PACK_SKIN_TONE && skin_slider_meta(p.selected()).is_some();
             camera::set_trigger_zoom_suppressed(on_slider);
             let (top, view) = page_to_screen_view_with_top(p);
             self.studio_top = top;
@@ -7170,7 +7937,7 @@ impl ReplaceMenu {
                 claim_screen_page(p);
                 studio_mouse::set_active(true);
             }
-            if pid == PAGE_BODY_PACKS || pid == PAGE_BODY_PACK_DETAIL {
+            if is_body_pack_studio_page(pid) {
                 // Studio Orbit/Zoom camera framed on upper torso/neck/head for live skin-tone inspection.
                 self.camera.look(g, camera::Focus(0.50, 1.35, false));
             } else {
@@ -7214,8 +7981,8 @@ impl ReplaceMenu {
         }
         let v = skin_tune_value(t, field);
         if let Some(p) = menu.page_mut() {
-            if let Some(r8) = p.rows.get_mut(8) {
-                r8.detail = String::from(body_packs::current_skin_tone().label());
+            if let Some(r0) = p.rows.get_mut(0) {
+                r0.detail = String::from(body_packs::current_skin_tone().label());
             }
             if let Some(rs) = p.rows.get_mut(row) {
                 rs.detail = format!("{v:.2}");
@@ -7310,7 +8077,7 @@ impl MenuHandler for ReplaceMenu {
 
         // Continue active mouse slider drag smoothly even if cursor drifts vertically.
         if let Some(drag_row) = self.studio_drag.row {
-            if mf.l_down && page_id == PAGE_BODY_PACKS {
+            if mf.l_down && page_id == PAGE_BODY_PACK_SKIN_TONE {
                 if let Some((_, field, min, max, _)) = skin_slider_meta(drag_row) {
                     let cur = skin_tune_value(body_packs::current_skin_tune(), field);
                     let cur_norm = studio_ui::slider_norm(cur, min, max);
@@ -7352,7 +8119,7 @@ impl MenuHandler for ReplaceMenu {
                 if let Some(p) = menu.page_mut() {
                     p.select(row_idx);
                 }
-                if page_id == PAGE_BODY_PACKS {
+                if page_id == PAGE_BODY_PACK_SKIN_TONE {
                     if let Some((_, field, min, max, _)) = skin_slider_meta(row_idx) {
                         let cur = skin_tune_value(body_packs::current_skin_tune(), field);
                         let cur_norm = studio_ui::slider_norm(cur, min, max);
@@ -7384,7 +8151,7 @@ impl MenuHandler for ReplaceMenu {
         }
 
         // Right-click on a graphical slider resets it to its MatchHead / matte default!
-        if mf.r_clicked && page_id == PAGE_BODY_PACKS {
+        if mf.r_clicked && page_id == PAGE_BODY_PACK_SKIN_TONE {
             if let Some(row_idx) = hit_global {
                 if let Some((_, _, _, _, vanilla)) = skin_slider_meta(row_idx) {
                     self.apply_skin_slider_value(g, menu, row_idx, vanilla, false);
@@ -7395,7 +8162,7 @@ impl MenuHandler for ReplaceMenu {
 
         // Mouse wheel: nudge hovered slider by +/-0.01, or scroll list selection.
         if mf.wheel_steps != 0 {
-            if page_id == PAGE_BODY_PACKS {
+            if page_id == PAGE_BODY_PACK_SKIN_TONE {
                 if let Some(row_idx) = hit_global {
                     if let Some((_, field, _, _, _)) = skin_slider_meta(row_idx) {
                         if studio_mouse::PanelLayout::on_slider_track(mf.sx) {
@@ -7535,8 +8302,54 @@ impl ReplaceMenu {
                 let _ = g.notify(&TR.t("notify.saved_cleared"));
             }
 
-            // Body Packs (Hybrid / Full) submenu
-            Event::Toggled { page: PAGE_BODY_PACKS, row: 1, on } => {
+            // Body Packs hub + grouped submenus (`Swap & Clothing Options`, `Skin Tone & Shading`, `Diagnostics & Debug`)
+            Event::Selected { page: PAGE_BODY_PACKS, row } => {
+                match row {
+                    0 => {
+                        let n = self.shared.borrow_mut().body_packs.rescan();
+                        let _ = g.notify(&format!("Scanned mods\\body_packs\\: {n} pack(s) found"));
+                    }
+                    1 => {
+                        let mut s = self.shared.borrow_mut();
+                        s.body_packs.clear_all();
+                        if s.persist_body_packs {
+                            save_body_packs_state(g, &s.body_packs);
+                        }
+                        drop(s);
+                        let _ = g.notify("Restored vanilla meshes for all Body Packs");
+                    }
+                    2 => {
+                        menu.push(self.body_pack_settings_page());
+                        return Ok(());
+                    }
+                    3 => {
+                        menu.push(self.body_pack_skin_tone_page());
+                        return Ok(());
+                    }
+                    4 => {
+                        menu.push(self.body_pack_debug_page());
+                        return Ok(());
+                    }
+                    r if r >= 5 => {
+                        let idx = r - 5;
+                        let len = self.shared.borrow().body_packs.packs().len();
+                        if idx < len {
+                            self.selected_body_pack = idx;
+                            menu.push(self.body_pack_detail_page());
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_packs_page();
+                    p.select(sel);
+                }
+            }
+
+            // Body Packs > Swap & Clothing Options submenu
+            Event::Toggled { page: PAGE_BODY_PACK_SETTINGS, row: 0, on } => {
                 {
                     let mut s = self.shared.borrow_mut();
                     s.body_packs.full_mode = on;
@@ -7546,36 +8359,11 @@ impl ReplaceMenu {
                 }
                 if let Some(p) = menu.page_mut() {
                     let sel = p.selected();
-                    *p = self.body_packs_page();
+                    *p = self.body_pack_settings_page();
                     p.select(sel);
                 }
             }
-            Event::Toggled { page: PAGE_BODY_PACKS, row: 5, on } => {
-                body_packs::set_tex_debug(Some(on), None);
-                if let Some(p) = menu.page_mut() {
-                    let sel = p.selected();
-                    *p = self.body_packs_page();
-                    p.select(sel);
-                }
-            }
-            Event::Toggled { page: PAGE_BODY_PACKS, row: 6, on } => {
-                body_packs::set_tex_debug(None, Some(on));
-                if let Some(p) = menu.page_mut() {
-                    let sel = p.selected();
-                    *p = self.body_packs_page();
-                    p.select(sel);
-                }
-            }
-            Event::Toggled { page: PAGE_BODY_PACKS, row: 7, on } => {
-                body_packs::set_skin_micro_pores(on);
-                let _ = g.notify(if on { "Skin Micro-Pores: ON" } else { "Skin Micro-Pores: OFF (flat)" });
-                if let Some(p) = menu.page_mut() {
-                    let sel = p.selected();
-                    *p = self.body_packs_page();
-                    p.select(sel);
-                }
-            }
-            Event::Toggled { page: PAGE_BODY_PACKS, row: 17, on } => {
+            Event::Toggled { page: PAGE_BODY_PACK_SETTINGS, row: 3, on } => {
                 {
                     let mut s = self.shared.borrow_mut();
                     s.persist_body_packs = on;
@@ -7591,44 +8379,98 @@ impl ReplaceMenu {
                 });
                 if let Some(p) = menu.page_mut() {
                     let sel = p.selected();
-                    *p = self.body_packs_page();
+                    *p = self.body_pack_settings_page();
                     p.select(sel);
                 }
             }
-            Event::Selected { page: PAGE_BODY_PACKS, row } => {
+            Event::Selected { page: PAGE_BODY_PACK_SETTINGS, row } => {
                 match row {
-                    0 => {
-                        let n = self.shared.borrow_mut().body_packs.rescan();
-                        let _ = g.notify(&format!("Scanned mods\\body_packs\\: {n} pack(s) found"));
+                    1 => {
+                        let next = {
+                            let mut s = self.shared.borrow_mut();
+                            let n = s.body_packs.cycle_skin_mode();
+                            if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
+                                save_body_packs_state(g, &s.body_packs);
+                            }
+                            n
+                        };
+                        let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
                     }
                     2 => {
-                        let mut s = self.shared.borrow_mut();
-                        s.body_packs.clear_all();
-                        if s.persist_body_packs {
-                            save_body_packs_state(g, &s.body_packs);
-                        }
-                        drop(s);
-                        let _ = g.notify("Restored vanilla meshes for all Body Packs");
-                    }
-                    3 => {
-                        let next = self.shared.borrow_mut().body_packs.cycle_debug_overlay();
-                        let _ = g.notify(&format!("Body Pack Debug Overlay: {}", next.label()));
+                        let on = {
+                            let mut s = self.shared.borrow_mut();
+                            let on = s.body_packs.toggle_wear_vanilla_clothing();
+                            if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
+                                save_body_packs_state(g, &s.body_packs);
+                            }
+                            on
+                        };
+                        let _ = g.notify(if on {
+                            "Vanilla Clothing: ON (clothes visible + body tuck active)"
+                        } else {
+                            "Vanilla Clothing: OFF (classic nude mode)"
+                        });
                     }
                     4 => {
-                        let pd = self.shared.borrow().body_packs.diagnostics();
-                        let _ = g.notify(&format!("{}: {}", pd.primary_summary, pd.primary_detail));
+                        clear_saved_body_packs(g);
+                        self.shared.borrow_mut().body_packs.clear_pending_startup();
+                        let _ = g.notify("Cleared saved Body Packs (ped replacement rules untouched)");
                     }
-                    8 => {
+                    _ => {}
+                }
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_pack_settings_page();
+                    p.select(sel);
+                }
+            }
+            Event::Side { page: PAGE_BODY_PACK_SETTINGS, .. } => {
+                studio_mouse::hide_cursor();
+                let sel = menu.page().map(|p| p.selected()).unwrap_or(0);
+                if sel == 1 {
+                    let next = self.shared.borrow_mut().body_packs.cycle_skin_mode();
+                    let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.body_pack_settings_page();
+                        p.select(1);
+                    }
+                } else if sel == 2 {
+                    let on = self.shared.borrow_mut().body_packs.toggle_wear_vanilla_clothing();
+                    let _ = g.notify(if on {
+                        "Vanilla Clothing: ON (clothes visible + body tuck active)"
+                    } else {
+                        "Vanilla Clothing: OFF (classic nude mode)"
+                    });
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.body_pack_settings_page();
+                        p.select(2);
+                    }
+                }
+            }
+
+            // Body Packs > Skin Tone & Shading submenu
+            Event::Toggled { page: PAGE_BODY_PACK_SKIN_TONE, row: 6, on } => {
+                body_packs::set_skin_micro_pores(on);
+                let _ = g.notify(if on { "Skin Micro-Pores: ON" } else { "Skin Micro-Pores: OFF (flat)" });
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_pack_skin_tone_page();
+                    p.select(sel);
+                }
+            }
+            Event::Selected { page: PAGE_BODY_PACK_SKIN_TONE, row } => {
+                match row {
+                    0 => {
                         let next = self.shared.borrow_mut().body_packs.cycle_skin_tone(g);
                         let _ = g.notify(&format!("Skin Tone Match: {}", next.label()));
                     }
-                    9..=13 => {
+                    1..=5 => {
                         if let Some((_, field, _, _, _)) = skin_slider_meta(row) {
                             let t = self.shared.borrow_mut().body_packs.step_skin_tune_field(g, field, 0.05, true);
                             let val = skin_tune_value(t, field);
                             if let Some(p) = menu.page_mut() {
-                                if let Some(r8) = p.rows.get_mut(8) {
-                                    r8.detail = String::from(body_packs::current_skin_tone().label());
+                                if let Some(r0) = p.rows.get_mut(0) {
+                                    r0.detail = String::from(body_packs::current_skin_tone().label());
                                 }
                                 if let Some(rs) = p.rows.get_mut(row) {
                                     rs.detail = format!("{val:.2}");
@@ -7637,7 +8479,7 @@ impl ReplaceMenu {
                         }
                         return Ok(());
                     }
-                    14 => {
+                    7 => {
                         let t = body_packs::current_skin_tune();
                         let pack_id = {
                             let s = self.shared.borrow();
@@ -7663,87 +8505,65 @@ impl ReplaceMenu {
                         ));
                         return Ok(());
                     }
-                    15 => {
-                        let next = {
-                            let mut s = self.shared.borrow_mut();
-                            let n = s.body_packs.cycle_skin_mode();
-                            if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
-                                save_body_packs_state(g, &s.body_packs);
-                            }
-                            n
-                        };
-                        let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
-                    }
-                    16 => {
-                        let on = {
-                            let mut s = self.shared.borrow_mut();
-                            let on = s.body_packs.toggle_wear_vanilla_clothing();
-                            if s.persist_body_packs && !s.body_packs.snapshot_persistent().is_empty() {
-                                save_body_packs_state(g, &s.body_packs);
-                            }
-                            on
-                        };
-                        let _ = g.notify(if on {
-                            "Vanilla Clothing: ON (clothes visible + body tuck active)"
-                        } else {
-                            "Vanilla Clothing: OFF (classic nude mode)"
-                        });
-                    }
-                    18 => {
-                        clear_saved_body_packs(g);
-                        self.shared.borrow_mut().body_packs.clear_pending_startup();
-                        let _ = g.notify("Cleared saved Body Packs (ped replacement rules untouched)");
-                    }
-                    r if r >= 19 => {
-                        let idx = r - 19;
-                        let len = self.shared.borrow().body_packs.packs().len();
-                        if idx < len {
-                            self.selected_body_pack = idx;
-                            menu.push(self.body_pack_detail_page());
-                            return Ok(());
-                        }
-                    }
                     _ => {}
                 }
                 if let Some(p) = menu.page_mut() {
                     let sel = p.selected();
-                    *p = self.body_packs_page();
+                    *p = self.body_pack_skin_tone_page();
                     p.select(sel);
                 }
             }
-            Event::Side { page: PAGE_BODY_PACKS, right } => {
+            Event::Side { page: PAGE_BODY_PACK_SKIN_TONE, right } => {
                 studio_mouse::hide_cursor();
                 let sel = menu.page().map(|p| p.selected()).unwrap_or(0);
-                if sel == 8 {
+                if sel == 0 {
                     let next = self.shared.borrow_mut().body_packs.cycle_skin_tone(g);
                     let _ = g.notify(&format!("Skin Tone Match: {}", next.label()));
                     if let Some(p) = menu.page_mut() {
-                        *p = self.body_packs_page();
-                        p.select(8);
-                    }
-                } else if sel == 15 {
-                    let next = self.shared.borrow_mut().body_packs.cycle_skin_mode();
-                    let _ = g.notify(&format!("Skin Source Mode: {}", next.label()));
-                    if let Some(p) = menu.page_mut() {
-                        *p = self.body_packs_page();
-                        p.select(15);
-                    }
-                } else if sel == 16 {
-                    let on = self.shared.borrow_mut().body_packs.toggle_wear_vanilla_clothing();
-                    let _ = g.notify(if on {
-                        "Vanilla Clothing: ON (clothes visible + body tuck active)"
-                    } else {
-                        "Vanilla Clothing: OFF (classic nude mode)"
-                    });
-                    if let Some(p) = menu.page_mut() {
-                        *p = self.body_packs_page();
-                        p.select(16);
+                        *p = self.body_pack_skin_tone_page();
+                        p.select(0);
                     }
                 } else if let Some((_, field, _, _, _)) = skin_slider_meta(sel) {
                     let steps = self.studio_side.step(right, g.now_ms(), 1.0);
                     let delta = (steps * 0.01).clamp(-0.04, 0.04);
                     let cur = skin_tune_value(body_packs::current_skin_tune(), field);
                     self.apply_skin_slider_value(g, menu, sel, cur + delta, false);
+                }
+            }
+
+            // Body Packs > Diagnostics & Debug submenu
+            Event::Toggled { page: PAGE_BODY_PACK_DEBUG, row: 2, on } => {
+                body_packs::set_tex_debug(Some(on), None);
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_pack_debug_page();
+                    p.select(sel);
+                }
+            }
+            Event::Toggled { page: PAGE_BODY_PACK_DEBUG, row: 3, on } => {
+                body_packs::set_tex_debug(None, Some(on));
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_pack_debug_page();
+                    p.select(sel);
+                }
+            }
+            Event::Selected { page: PAGE_BODY_PACK_DEBUG, row } => {
+                match row {
+                    0 => {
+                        let next = self.shared.borrow_mut().body_packs.cycle_debug_overlay();
+                        let _ = g.notify(&format!("Body Pack Debug Overlay: {}", next.label()));
+                    }
+                    1 => {
+                        let pd = self.shared.borrow().body_packs.diagnostics();
+                        let _ = g.notify(&format!("{}: {}", pd.primary_summary, pd.primary_detail));
+                    }
+                    _ => {}
+                }
+                if let Some(p) = menu.page_mut() {
+                    let sel = p.selected();
+                    *p = self.body_pack_debug_page();
+                    p.select(sel);
                 }
             }
             Event::Selected { page: PAGE_BODY_PACK_DETAIL, row } => {
@@ -8301,25 +9121,33 @@ mod tests {
     #[test]
     fn appearance_menu_studio_slider_view_encodes_graphical_slider_rows() {
         let mut rows = Vec::new();
-        for i in 0..15 {
+        for i in 0..8 {
             rows.push(Row::action(format!("Row {i}")).detail(format!("d{i}")));
         }
-        rows[9] = Row::action("Skin Brightness")
+        rows[1] = Row::action("Skin Brightness")
             .detail("0.82")
             .description("Live brightness");
-        let mut p = Page::new(PAGE_BODY_PACKS, "Body Packs", rows);
-        p.select(9);
+        let mut p = Page::new(PAGE_BODY_PACK_SKIN_TONE, "Skin Tone & Shading", rows);
+        p.select(1);
         let (top, v) = page_to_screen_view_with_top(&p);
-        assert_eq!(v.title, "BODY PACKS");
+        assert_eq!(v.title, "SKIN TONE & SHADING");
         assert!(v.hints.contains("Drag slider"), "hints={}", v.hints);
-        assert_eq!(v.counter, "10/15");
-        // Row 9 must be encoded as a real graphical Scaleform slider (`\ts\t<norm>\t<zero>`).
-        let vis_idx = 9 - top;
+        assert_eq!(v.counter, "2/8");
+        // Row 1 must be encoded as a real graphical Scaleform slider (`\ts\t<norm>\t<zero>`).
+        let vis_idx = 1 - top;
         let line = v.rows.lines().nth(vis_idx).expect("visible slider line");
         let cols: Vec<&str> = line.split('\t').collect();
         assert_eq!(cols.len(), 5, "slider line={line}");
         assert_eq!(cols[0], "Skin Brightness");
         assert_eq!(cols[2], "s");
+    }
+
+    #[test]
+    fn avatar_install_stagger_prevents_same_frame_dual_rebuild() {
+        assert!(!avatar_install_staggered(0, 1000));
+        assert!(avatar_install_staggered(1000, 1000));
+        assert!(avatar_install_staggered(1000, 1249));
+        assert!(!avatar_install_staggered(1000, 1250));
     }
 
     #[test]
@@ -8619,5 +9447,128 @@ mod tests {
         // Once settled, a cutscene pauses overlay/auto-apply without losing initial settle.
         assert!(!gate.tick(true, true, true, true));
         assert!(gate.tick(true, false, true, true));
+    }
+
+    #[test]
+    fn native_rebuild_gate_bounds_low_fps_cutscene_wait() {
+        let mut gate = NativeRebuildGate::idle();
+        assert!(!gate.is_waiting());
+        assert!(!gate.tick(1000));
+
+        // At 5 FPS (200 ms/frame), finishes right after min_frames (3) once >= 500 ms elapsed
+        // instead of stalling 30 frames (6+ seconds)!
+        gate.arm_cutscene_or_outfit(1000);
+        assert!(gate.is_waiting());
+        assert!(gate.tick(1200)); // frame 1
+        assert!(gate.tick(1400)); // frame 2
+        assert!(!gate.tick(1600)); // frame 3, elapsed 600ms >= 500ms -> ready!
+        assert!(!gate.is_waiting());
+
+        // At 60 FPS (16 ms/frame), waits max_frames (12) = ~192 ms so outfit settles cleanly.
+        gate.arm_cutscene_or_outfit(5000);
+        for f in 1..NATIVE_REBUILD_MAX_FRAMES {
+            assert!(gate.tick(5000 + f as u64 * 16));
+        }
+        assert!(!gate.tick(5000 + NATIVE_REBUILD_MAX_FRAMES as u64 * 16));
+    }
+
+    #[test]
+    fn overlay_hide_never_hides_protagonist_during_cutscene_or_native_rebuild_wait() {
+        // Cutscene active -> never hide!
+        assert!(!should_overlay_hide_for_native(true, false, false, true));
+        assert!(!should_overlay_hide_for_native(false, false, false, true));
+        // Native mesh waiting to rebuild after cutscene/outfit change -> never hide (no half-invisible Jason)!
+        assert!(!should_overlay_hide_for_native(true, false, true, false));
+        // Native mesh failed onto overlay renderer -> overlay hide allowed!
+        assert!(should_overlay_hide_for_native(true, true, true, false));
+        // Overlay-only mode (prefer_native_mesh == false) -> overlay hide allowed!
+        assert!(should_overlay_hide_for_native(false, false, true, false));
+    }
+
+    #[test]
+    fn should_tick_native_mesh_allows_cutscene_installs_once_native_ready() {
+        // Active swap on a live ped stays alive right through a cutscene (world_settled=false).
+        assert!(should_tick_native_mesh(false, false, true, true));
+        // No live ped -> never tick even if swap or native_ready is true.
+        assert!(!should_tick_native_mesh(false, true, false, true));
+        assert!(!should_tick_native_mesh(false, true, false, false));
+        // Pre-settle / loading screen (world_settled=false, native_ready=false, no swap) -> defer!
+        assert!(!should_tick_native_mesh(false, false, true, false));
+        // Cutscene with live streamed ped (world_settled=false, native_ready=true) -> ALLOWED to
+        // install and rebuild isolated cloned avatars right inside cutscenes!
+        assert!(should_tick_native_mesh(false, true, true, false));
+        // Settled gameplay -> tick normally to install/maintain swap.
+        assert!(should_tick_native_mesh(true, true, true, false));
+
+        // Verify LaunchGate unlocks `is_native_ready` during a cutscene once probed + live ped
+        // with components settles for LAUNCH_SETTLE_FRAMES, while keeping `world_settled` false
+        // for fallback overlay rendering.
+        let mut gate = LaunchGate::new();
+        for _ in 0..(LAUNCH_SETTLE_FRAMES - 1) {
+            assert!(!gate.tick(true, true, true, true));
+            assert!(!gate.is_native_ready(true, true));
+        }
+        assert!(!gate.tick(true, true, true, true)); // still false for fallback overlay during cutscene
+        assert!(gate.is_native_ready(true, true)); // unlocked for isolated cloned native avatars!
+        assert!(!gate.is_native_ready(true, false)); // blocked if components vanish during fade
+    }
+
+    #[test]
+    fn dual_protagonist_glb_resolution_and_upsert_assign_jason_and_lucia_simultaneously() {
+        let opts = GlbDefaults::default();
+        let mut rules = Vec::new();
+
+        // 1. Assign Jason -> NardoV14.vrm
+        upsert_protagonist_glb_rule(&mut rules, Target::Model(JASON), "NardoV14.vrm", opts.clone());
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            resolve_glb_for_protagonist(&rules, JASON, true).map(|a| a.glb_path),
+            Some(String::from("NardoV14.vrm"))
+        );
+        assert_eq!(resolve_glb_for_protagonist(&rules, LUCIA, false), None);
+
+        // 2. Assign Lucia -> femNardo.vrm WITHOUT losing Jason's NardoV14.vrm!
+        upsert_protagonist_glb_rule(&mut rules, Target::Model(LUCIA), "femNardo.vrm", opts.clone());
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            resolve_glb_for_protagonist(&rules, JASON, true).map(|a| a.glb_path),
+            Some(String::from("NardoV14.vrm"))
+        );
+        assert_eq!(
+            resolve_glb_for_protagonist(&rules, LUCIA, false).map(|a| a.glb_path),
+            Some(String::from("femNardo.vrm"))
+        );
+        assert_eq!(
+            protagonist_glb_pair(&rules),
+            (Some(String::from("NardoV14.vrm")), Some(String::from("femNardo.vrm")))
+        );
+
+        // 3. Updating Jason's VRM preserves Lucia's femNardo.vrm
+        upsert_protagonist_glb_rule(&mut rules, Target::Model(JASON), "NardoV15.vrm", opts.clone());
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            protagonist_glb_pair(&rules),
+            (Some(String::from("NardoV15.vrm")), Some(String::from("femNardo.vrm")))
+        );
+
+        // 4. ProtagonistSlot mapping & partner symmetry
+        assert_eq!(ProtagonistSlot::for_model(JASON), ProtagonistSlot::Jason);
+        assert_eq!(ProtagonistSlot::for_model(LUCIA), ProtagonistSlot::Lucia);
+        assert_eq!(ProtagonistSlot::for_model(MANDY), ProtagonistSlot::Other);
+        assert_eq!(ProtagonistSlot::Jason.partner(), Some((ProtagonistSlot::Lucia, LUCIA)));
+        assert_eq!(ProtagonistSlot::Lucia.partner(), Some((ProtagonistSlot::Jason, JASON)));
+        assert_eq!(ProtagonistSlot::Other.partner(), None);
+
+        // 5. Wildcard ped rule applies to active player when allowed, but NOT to partner ped
+        let wild = vec![ConfigRule::ExternalGlb {
+            target: Target::AllPeds { exclude: vec![] },
+            paths: vec![String::from("shared.vrm")],
+            opts,
+        }];
+        assert_eq!(
+            resolve_glb_for_protagonist(&wild, JASON, true).map(|a| a.glb_path),
+            Some(String::from("shared.vrm"))
+        );
+        assert_eq!(resolve_glb_for_protagonist(&wild, LUCIA, false), None);
     }
 }

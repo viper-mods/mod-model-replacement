@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.0
+
+Major stable release promoting the full `0.4.3-beta.1`–`0.4.3-beta.121` cycle to mainline. Special thanks to **Vampix** (for helping with smoothing for VaM bodies), **bobinson**, **⛥C͛r͛A͛c͛K͛y͛⛥**, and **Anna (Draythianna)** for testing and feedback throughout the beta cycle.
+
+- **Dual-protagonist VaM Body Packs**: Per-owner render hook, material lender, and `alt_list` banks so Jason and Lucia can wear custom VaM body packs simultaneously without interfering with each other.
+- **Snug Vanilla Clothing Auto-Refit**: Anatomically-aware surface clearance (`1.2 mm` snug shrink-wrap for tights/fishnets and g-strings, `2.2 mm` glutes, `18–22 mm` chest dome), Pass 4b `15.5 cm` chest envelope guard, and automatic `SKEL_Spine3` breast-weight locking whenever a worn bikini top / chest garment lacks breast bones in its palette (eliminating live nipple poke-through while restoring full native breast motion when naked).
+- **Body Pack UX**: Auto-created `Male/` and `Female/` body pack folders (with full backwards compatibility for root-level packs) and organized Body Pack submenus.
+- **Live Cutscene & Outfit Stability**: Live cutscene avatar installs & mid-cutscene rebuilds, UAF-safe drawable restore guards, and debounced automatic re-apply on holster/outfit mutations.
+
 ## v0.4.3-beta.3
 
 - **Fixed: a dark, grainy piece (a leg) on the custom model after a long gun has been on the back (reported by CrAcKy on beta.2) (`src/avatar_swap.rs`).** The holster rebuilds the outfit and gives the pieces carrying the model (and the lender piece) new shader groups. MR's draw-time table, which makes those pieces draw with the lender's skin shader, was keyed on the old groups, so after the rebuild the pieces drew with their own new garment shader (a jeans piece showed its fabric). The table is now rebuilt from the live pieces when their groups change (logged: "got new shader groups ... draw table updated").

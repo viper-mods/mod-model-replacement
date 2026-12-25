@@ -1170,19 +1170,26 @@ impl PartMorphData {
         true
     }
 
-    /// Restores `*(geom + GEOM_VB)` back to the original stock `vb_sga` and defers deletion of
-    /// any private discrete-VRAM morph buffer (called on `EnhancedAvatarSwap::restore`).
-    pub unsafe fn restore_geom_vb(&mut self) {
+    /// Restores `*(geom + GEOM_VB)` back to the original stock `vb_sga` (when `write_geom` is
+    /// true) and returns all retired `MorphGrcVb` CPU wrappers (both any active discrete buffer
+    /// and any previously swapped wrappers still waiting in `self.retired`) so the caller can hand
+    /// them to `deferred_retire::retire_morph_vb` instead of dropping them immediately on
+    /// `EnhancedAvatarSwap::restore`.
+    pub unsafe fn restore_geom_vb(&mut self, write_geom: bool) -> Vec<alloc::boxed::Box<MorphGrcVb>> {
+        let mut out: Vec<alloc::boxed::Box<MorphGrcVb>> =
+            self.retired.drain(..).map(|(_, w)| w).collect();
         if let Some((old_wrapper, old_sga)) = self.active_priv.take() {
-            if plausible(self.geom_addr) && plausible(self.vb_sga) {
-                let geom_vb_slot = (self.geom_addr + viper_rt::layout::game::native_mesh::GEOM_VB) as *const core::sync::atomic::AtomicUsize;
+            if write_geom && plausible(self.geom_addr) && plausible(self.vb_sga) {
+                let geom_vb_slot = (self.geom_addr + viper_rt::layout::game::native_mesh::GEOM_VB)
+                    as *const core::sync::atomic::AtomicUsize;
                 unsafe { (*geom_vb_slot).store(self.vb_sga, core::sync::atomic::Ordering::Release) };
             }
             unsafe {
                 let _ = crate::sga_flush::deferred_delete_sga_buffer(old_sga);
             }
-            self.retired.push((8, old_wrapper));
+            out.push(old_wrapper);
         }
+        out
     }
 }
 

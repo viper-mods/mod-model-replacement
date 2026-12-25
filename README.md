@@ -60,4 +60,5 @@ LGPL-2.1-or-later. See `LICENSE`.
 - **namssuh** (`@namssuh`, [Discord](https://discord.com/users/646083118054375424)) — ped model hash names
 - **⛥C͛r͛A͛c͛K͛y͛⛥** (`@xdopeenderx`, [Discord](https://discord.com/users/295647858370150400)) — VRChat / VRM avatar request & testing
 - **ISO** (`@rellikk777`, [Discord](https://discord.com/users/1064243253009993869)) — Model Changer request
+- **Vampix** — smoothing & mesh polish for VaM body packs
 - **PixelViper** — Character Swap (merged into Model Replacement)
