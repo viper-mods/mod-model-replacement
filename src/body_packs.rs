@@ -8230,12 +8230,18 @@ fn install_pack_on_ped(
                         z_hi = z_hi.max(p[2]);
                     }
                 }
+                let mut y_after_lo = f32::MAX;
+                let mut y_after_hi = f32::MIN;
+                for &(_, _, _, blo, bhi) in &comp_geoms_refit {
+                    y_after_lo = y_after_lo.min(blo[1]);
+                    y_after_hi = y_after_hi.max(bhi[1]);
+                }
                 let (st16_0, fmt16_0, st20_0) = decoded_geoms
                     .first()
                     .map(|g| (g.st16, g.fmt16, g.st20))
                     .unwrap_or((0, 0, 0));
                 viper::log!(
-                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), opaque_geoms={opaque_geom_cnt}/{total_geom_cnt}, has_cloth={}, bmask={bmask0:#x}, y={y_lo:.2}..{y_hi:.2}, z={z_lo:.2}..{z_hi:.2}, st16={st16_0}/f{fmt16_0}/st20={st20_0}, moved={}v, nrm_upd={}, w_copy={}/{}(skip={comp_w_skipped}), out_max={:.1}mm, in_max={:.1}mm)",
+                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), opaque_geoms={opaque_geom_cnt}/{total_geom_cnt}, has_cloth={}, bmask={bmask0:#x}, y={y_lo:.3}..{y_hi:.3}->{y_after_lo:.3}..{y_after_hi:.3}, z={z_lo:.2}..{z_hi:.2}, st16={st16_0}/f{fmt16_0}/st20={st20_0}, moved={}v, nrm_upd={}, w_copy={}/{}(skip={comp_w_skipped}), out_max={:.1}mm, in_max={:.1}mm)",
                     cc.idx,
                     comp_geoms_refit.len(),
                     cc.has_cloth,

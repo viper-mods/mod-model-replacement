@@ -1266,10 +1266,10 @@ const MIN_FABRIC_CLEARANCE: f32 = 0.0012;
 /// Glute dome clearance (`2.2 mm`) — hugs fishnet tights & thongs tightly around the butt while
 /// clearing curved glute triangles.
 const MIN_GLUTE_CLEARANCE: f32 = 0.0022;
-/// Breast / bust dome clearance (`16.0 mm`, ramping to `20.0 mm` at the nipple apex) so coarse
+/// Breast / bust dome clearance (`18.0 mm`, ramping to `22.0 mm` at the nipple apex) so coarse
 /// bikini cups and tops clear full convex VaM breasts & posed gravity sag without clipping!
-const MIN_BREAST_CLEARANCE: f32 = 0.0160;
-const MIN_NIPPLE_APEX_CLEARANCE: f32 = 0.0200;
+const MIN_BREAST_CLEARANCE: f32 = 0.0180;
+const MIN_NIPPLE_APEX_CLEARANCE: f32 = 0.0220;
 /// Maximum outward garment inflation (`10.5 cm`).
 const MAX_REFIT_OUT: f32 = 0.105;
 /// Maximum inward garment conformance (`2.8 cm`, pulling loose waistbands gently onto a slimmer
@@ -1811,26 +1811,31 @@ pub fn refit_clothing_geometry_ex(
     }
     } // end if any_moved
 
-    // 4b. Forward `-Y` breast & nipple dome envelope guard (vertices + triangle centroids/edges):
-    //     on bikini tops / bras, `query_penetration` can miss steep nipple cones, curved breast
-    //     hemispheres (`lat2 > max_lat2`), double-sided inner linings (`n = +Y`), or coarse
-    //     triangle chords spanning the nipple peak! Projecting directly onto `vam_body.front_chest_min_y`
-    //     guarantees every front-chest vertex & cup triangle sits strictly in front of the VaM
-    //     breast & nipple surface!
+    // 4b. Forward `-Y` (plus subtle outward `±X` breast-contour wrap) breast & nipple dome
+    //     envelope guard (vertices + triangle centroids/edges):
+    //     strictly restricted to front-half chest vertices (`p[1] < -0.02`) so back straps at
+    //     `y >= -0.02` are NEVER yanked forward!
     for c in 0..cn {
         if ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
             continue;
         }
         let p = add3(canon_pos[c], cur[c]);
-        if p[2] < 0.10 || p[2] > 0.46 || p[1] >= 0.02 || p[0].abs() > 0.22 {
+        if p[2] < 0.12 || p[2] > 0.44 || p[1] >= -0.02 || p[0].abs() > 0.22 {
             continue;
         }
-        if let Some(y_front) = vam_body.front_chest_min_y(p[0], p[2], 0.022) {
+        if let Some(y_front) = vam_body.front_chest_min_y(p[0], p[2], 0.024) {
             let clearance = region_fabric_clearance(p, [0.0, -1.0, 0.0]);
             let target_y = y_front - clearance;
             if p[1] > target_y {
                 let dy = (target_y - p[1]).clamp(-MAX_REFIT_OUT, 0.0);
-                let mut nd = [cur[c][0], cur[c][1] + dy, cur[c][2]];
+                // Add gentle lateral breast-side wrap (`0.20 * |dy|` outward in `±X` when `|x| > 0.04`)
+                // so nipples pointing slightly outward in `±X` never poke through the outer cup rim.
+                let dx = if p[0].abs() > 0.04 {
+                    p[0].signum() * (-dy) * 0.20
+                } else {
+                    0.0
+                };
+                let mut nd = [cur[c][0] + dx, cur[c][1] + dy, cur[c][2]];
                 let dm2 = dot3(nd, nd);
                 if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
                     let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
@@ -1857,7 +1862,7 @@ pub fn refit_clothing_geometry_ex(
                 (pa[1] + pb[1] + pc[1]) / 3.0,
                 (pa[2] + pb[2] + pc[2]) / 3.0,
             ];
-            if cent[2] < 0.10 || cent[2] > 0.46 || cent[1] >= 0.02 || cent[0].abs() > 0.22 {
+            if cent[2] < 0.12 || cent[2] > 0.44 || cent[1] >= -0.02 || cent[0].abs() > 0.22 {
                 continue;
             }
             let samples = [
@@ -1868,7 +1873,7 @@ pub fn refit_clothing_geometry_ex(
             ];
             let mut min_dy = 0.0f32;
             for sp in samples {
-                if let Some(y_front) = vam_body.front_chest_min_y(sp[0], sp[2], 0.022) {
+                if let Some(y_front) = vam_body.front_chest_min_y(sp[0], sp[2], 0.024) {
                     let clearance = region_fabric_clearance(sp, [0.0, -1.0, 0.0]);
                     let target_y = y_front - clearance;
                     if sp[1] > target_y {
@@ -2324,8 +2329,14 @@ pub fn copy_bone_weights_into_vb(
         crate::body_packs::joaat_lower("sec_r_mid_breast"),
         crate::body_packs::joaat_lower("bm_r_bot_breast"),
     ];
+    const SPINE_FALLBACK: [u32; 3] = [
+        crate::body_packs::joaat_lower("skel_spine3"),
+        crate::body_packs::joaat_lower("skel_spine2"),
+        crate::body_packs::joaat_lower("skel_spine4"),
+    ];
+    let spine_pi = SPINE_FALLBACK.iter().find_map(|b| pal_lookup.get(b).copied());
     for fam in [&L_BREAST_FAMILY, &R_BREAST_FAMILY] {
-        if let Some(target_pi) = fam.iter().find_map(|b| pal_lookup.get(b).copied()) {
+        if let Some(target_pi) = fam.iter().find_map(|b| pal_lookup.get(b).copied()).or(spine_pi) {
             for &b in fam {
                 pal_lookup.entry(b).or_insert(target_pi);
             }
@@ -4175,11 +4186,11 @@ mod tests {
             c_glute * 1000.0
         );
 
-        // 4. Breast / nipple apex -> 20.0 mm clearance so bikini cups never clip at the breast!
+        // 4. Breast / nipple apex -> 22.0 mm clearance so bikini cups never clip at the breast!
         let c_nipple = region_fabric_clearance([0.09, -0.15, 0.28], [0.0, -1.0, 0.0]);
         assert!(
-            (c_nipple - 0.0200).abs() < 1e-4,
-            "breast nipple apex clearance should be 20.0 mm, got {:.2} mm",
+            (c_nipple - 0.0220).abs() < 1e-4,
+            "breast nipple apex clearance should be 22.0 mm, got {:.2} mm",
             c_nipple * 1000.0
         );
     }
