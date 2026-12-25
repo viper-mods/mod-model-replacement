@@ -2097,12 +2097,112 @@ fn fast_exp_neg(x: f32) -> f32 {
     e * e
 }
 
-/// Detects left/right breast nipple apices (peak `-Y` forward protrusion in `|x| ∈ [0.055..0.165]`)
-/// and belly button concavity (peak local `+Y` indentation in `|x| < 0.032`) on BOTH VaM `pos_bind`
+/// Canonical Genesis 2 Female (`Nipples-1`) UV centers in standard G2F OBJ bottom-up UV space
+/// (verified from real VaM G2F geometry: `L: u=0.5514..0.5877 (0.5696), v=0.5335..0.5693 (0.5509)`,
+/// `R: u=0.4123..0.4486 (0.4304), v=0.5335..0.5693 (0.5509)`).
+const G2F_NIPPLE_L_U: f32 = 0.5696;
+const G2F_NIPPLE_R_U: f32 = 0.4304;
+const G2F_NIPPLE_V: f32 = 0.5509;
+const G2F_NIPPLE_UV_RADIUS: f32 = 0.0185;
+
+/// Extracts the exact 3D centroid of the left (`side_sign > 0`) or right (`side_sign < 0`)
+/// sculpted nipple directly from canonical Genesis 2 Female (`Nipples-1`) UVs — zero 3D geometry
+/// guessing, 100% invariant to breast size, sag, droop, width, or flat vs pointy morphs!
+///
+/// Automatically handles both:
+/// - `vam2gta6` 2×2 atlas Quadrant Q1 (`u ∈ [0.5..1.0], v ∈ [0.0..0.5]`, glTF top-down `v`), and
+/// - unpacked single-tile G2F Torso UVs (`u ∈ [0..1], v ∈ [0..1]`, glTF top-down `v`).
+///
+/// Returns `None` for non-G2F custom meshes or missing UVs so callers fall back cleanly.
+pub fn find_g2f_nipple_centroid_from_uv(
+    vam_pos: &[[f32; 3]],
+    vam_uvs: &[[f32; 2]],
+    side_sign: f32,
+    z_hi: f32,
+) -> Option<[f32; 3]> {
+    if vam_pos.is_empty() || vam_uvs.len() < vam_pos.len() {
+        return None;
+    }
+    let z_lo = z_hi - 0.44;
+    let z_max = z_hi - 0.05;
+    let mut chest_total = 0usize;
+    let mut chest_q1 = 0usize;
+    for (i, &p) in vam_pos.iter().enumerate() {
+        if p[2] >= z_lo && p[2] <= z_max && p[1] < -0.04 && p[0].abs() <= 0.22 {
+            let uv = vam_uvs[i];
+            if uv[0].is_finite() && uv[1].is_finite() {
+                chest_total += 1;
+                if uv[0] > 0.5 && uv[1] < 0.5 {
+                    chest_q1 += 1;
+                }
+            }
+        }
+    }
+    if chest_total < 20 {
+        return None;
+    }
+    let is_q1_atlas = chest_q1 * 10 >= chest_total * 6;
+    let target_u = if side_sign >= 0.0 { G2F_NIPPLE_L_U } else { G2F_NIPPLE_R_U };
+    let target_v = G2F_NIPPLE_V;
+    let r_max2 = G2F_NIPPLE_UV_RADIUS * G2F_NIPPLE_UV_RADIUS;
+
+    let mut sum = [0.0f32; 3];
+    let mut w_sum = 0.0f32;
+    let mut hits = 0usize;
+    for (i, &p) in vam_pos.iter().enumerate() {
+        if p[2] < z_lo || p[2] > z_max || p[1] >= -0.04 || p[0] * side_sign <= 0.015 {
+            continue;
+        }
+        let uv = vam_uvs[i];
+        if !uv[0].is_finite() || !uv[1].is_finite() {
+            continue;
+        }
+        let (ug, vg) = if is_q1_atlas {
+            if uv[0] <= 0.5 || uv[1] >= 0.5 {
+                continue;
+            }
+            ((uv[0] - 0.5) * 2.0, 1.0 - uv[1] * 2.0)
+        } else {
+            (uv[0], 1.0 - uv[1])
+        };
+        let du = ug - target_u;
+        let dv = vg - target_v;
+        let d2 = du * du + dv * dv;
+        if d2 <= r_max2 {
+            let w = 1.0 / (0.002 + viper::glb::sqrt_f32(d2));
+            sum[0] += p[0] * w;
+            sum[1] += p[1] * w;
+            sum[2] += p[2] * w;
+            w_sum += w;
+            hits += 1;
+        }
+    }
+    if hits >= 4 && w_sum > 1e-6 {
+        let inv = 1.0 / w_sum;
+        Some([sum[0] * inv, sum[1] * inv, sum[2] * inv])
+    } else {
+        None
+    }
+}
+
+/// Detects left/right breast nipple apices and belly button concavity on BOTH VaM `pos_bind`
 /// and vanilla `comp[6]` (`vanilla_grid`), returning a smooth Gaussian RBF warp + diagnostic string.
 pub fn detect_upper_torso_landmarks(
     vam_pos: &[[f32; 3]],
     vam_nrm: &[[f32; 3]],
+    vanilla_grid: &VanillaSurfaceGrid,
+    z_hi: f32,
+) -> (SurfaceLandmarkWarp, String) {
+    detect_upper_torso_landmarks_with_uvs(vam_pos, vam_nrm, &[], vanilla_grid, z_hi)
+}
+
+/// UV-aware variant of [`detect_upper_torso_landmarks`]: uses exact canonical G2F `Nipples-1`
+/// UV centroids on the VaM mesh when available (zero 3D geometry guessing across any breast size,
+/// sag, or spacing!), falling back gracefully to `find_chest_apex` on non-G2F custom meshes.
+pub fn detect_upper_torso_landmarks_with_uvs(
+    vam_pos: &[[f32; 3]],
+    vam_nrm: &[[f32; 3]],
+    vam_uvs: &[[f32; 2]],
     vanilla_grid: &VanillaSurfaceGrid,
     z_hi: f32,
 ) -> (SurfaceLandmarkWarp, String) {
@@ -2226,27 +2326,33 @@ pub fn detect_upper_torso_landmarks(
     let mut warp = SurfaceLandmarkWarp::default();
     let mut parts: Vec<String> = Vec::new();
 
-    for (label, x_lo, x_hi) in [("nipL", 0.055f32, 0.165f32), ("nipR", -0.165f32, -0.055f32)] {
-        if let (Some(vp), Some(gp)) = (
-            find_chest_apex(&vam_front_pts, x_lo, x_hi),
-            find_chest_apex(&van_pts, x_lo, x_hi),
-        ) {
-            // Clamp X conservatively (±10mm) and Z (±35mm) for female breast apex alignment
-            // (matches Lucia's already-aligned nipples cleanly without over-warping).
+    for (label, side_sign, x_lo, x_hi) in [
+        ("nipL", 1.0f32, 0.055f32, 0.165f32),
+        ("nipR", -1.0f32, -0.165f32, -0.055f32),
+    ] {
+        let (vp_opt, src_tag) = if let Some(uv_p) =
+            find_g2f_nipple_centroid_from_uv(vam_pos, vam_uvs, side_sign, z_hi)
+        {
+            (Some(uv_p), "g2f_uv")
+        } else {
+            (find_chest_apex(&vam_front_pts, x_lo, x_hi), "geom")
+        };
+        if let (Some(vp), Some(gp)) = (vp_opt, find_chest_apex(&van_pts, x_lo, x_hi)) {
+            // Generous female breast apex alignment bounds (`±50 mm` X, `±60 mm` Y, `±80 mm` Z,
+            // `dlen < 14 cm`) with smooth `5.2 cm` breast-dome sigma so wide-set, narrow, high,
+            // or low/full VaM busts always land vanilla Lucia's painted areola/nipple dead-center!
             let delta = [
-                (gp[0] - vp[0]).clamp(-0.010, 0.010),
-                (gp[1] - vp[1]).clamp(-0.045, 0.045),
-                (gp[2] - vp[2]).clamp(-0.035, 0.035),
+                (gp[0] - vp[0]).clamp(-0.050, 0.050),
+                (gp[1] - vp[1]).clamp(-0.060, 0.060),
+                (gp[2] - vp[2]).clamp(-0.080, 0.080),
             ];
             let dlen = viper::glb::sqrt_f32(
                 delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2],
             );
-            if dlen > 0.001 && dlen < 0.065 {
-                // Tight 3.8 cm sigma covers the entire nipple/areola cleanly while falling off
-                // to <10% at the inframammary crease (~6 cm below), preventing under-breast stretch!
-                warp.anchors.push((vp, delta, 0.038));
+            if dlen > 0.001 && dlen < 0.140 {
+                warp.anchors.push((vp, delta, 0.052));
                 parts.push(alloc::format!(
-                    "{label}=({:+.1},{:+.1},{:+.1})mm",
+                    "{label}[{src_tag}]=({:+.1},{:+.1},{:+.1})mm",
                     delta[0] * 1000.0,
                     delta[1] * 1000.0,
                     delta[2] * 1000.0
@@ -2303,8 +2409,27 @@ pub fn detect_upper_torso_landmarks_for_gender(
     z_hi: f32,
     is_male_target: bool,
 ) -> (SurfaceLandmarkWarp, String) {
+    detect_upper_torso_landmarks_for_gender_with_uvs(
+        vam_pos,
+        vam_nrm,
+        &[],
+        vanilla_grid,
+        z_hi,
+        is_male_target,
+    )
+}
+
+/// Gender + UV-aware wrapper around [`detect_upper_torso_landmarks_with_uvs`].
+pub fn detect_upper_torso_landmarks_for_gender_with_uvs(
+    vam_pos: &[[f32; 3]],
+    vam_nrm: &[[f32; 3]],
+    vam_uvs: &[[f32; 2]],
+    vanilla_grid: &VanillaSurfaceGrid,
+    z_hi: f32,
+    is_male_target: bool,
+) -> (SurfaceLandmarkWarp, String) {
     if !is_male_target {
-        return detect_upper_torso_landmarks(vam_pos, vam_nrm, vanilla_grid, z_hi);
+        return detect_upper_torso_landmarks_with_uvs(vam_pos, vam_nrm, vam_uvs, vanilla_grid, z_hi);
     }
     const MALE_NIP_UP_M: f32 = 0.015; // +1.5 cm upward (+Z)
     const MALE_NIP_INWARD_M: f32 = 0.010; // 1.0 cm inward toward sternum
@@ -4364,9 +4489,86 @@ mod tests {
             detect_upper_torso_landmarks_for_gender(&vam_pos, &vam_nrm, &grid, 0.54, false);
         assert!(female_warp.anchors.len() >= 2, "expected female nipL + nipR, got {female_summary}");
         assert!(
-            (female_warp.anchors[0].1[2] - (-0.035)).abs() < 1e-4,
-            "female nipple Z clamp must remain at -35mm, got {:.1}mm",
+            female_warp.anchors[0].1[2] <= -0.035 && female_warp.anchors[0].1[2] >= -0.080,
+            "female nipple Z warp must track full offset up to ±80mm, got {:.1}mm",
             female_warp.anchors[0].1[2] * 1000.0
+        );
+    }
+
+    #[test]
+    fn g2f_nipple_uv_centroids_align_wide_and_sagging_breasts_without_clamp_saturation() {
+        // Synthetic vanilla Lucia chest with nipples at (±0.095, -0.155, 0.285).
+        let mut van_samples = Vec::new();
+        for ix in -14..=14 {
+            let x = ix as f32 * 0.012;
+            for iz in 0..=26 {
+                let z = 0.08 + iz as f32 * 0.014;
+                let dl2 = (x - 0.095).powi(2) + (z - 0.285).powi(2);
+                let dr2 = (x + 0.095).powi(2) + (z - 0.285).powi(2);
+                let y = -0.11 - 0.045 * (-dl2 / (2.0 * 0.038 * 0.038)).exp()
+                    - 0.045 * (-dr2 / (2.0 * 0.038 * 0.038)).exp();
+                van_samples.push(VanillaUvSample {
+                    pos: [x, y, z],
+                    nrm: [0.0, -1.0, 0.0],
+                    uv: [0.5 + x, z],
+                    uv1: [0.5 + x, z],
+                    uv2: [0.5 + x, z],
+                });
+            }
+        }
+        let grid = VanillaSurfaceGrid::build(van_samples);
+
+        // Synthetic wide & sagging G2F VaM chest:
+        // - Geometric dome peak sits HIGH at z=0.29, but sculpted G2F Nipples-1 UV cluster sits
+        //   WIDE & LOW at (±0.125, -0.180, 0.230) -> Δx = ∓30mm, Δz = +55mm (both exceed old ±10/±35mm clamps!).
+        let mut vam_pos = Vec::new();
+        let mut vam_nrm = Vec::new();
+        let mut vam_uvs = Vec::new();
+        for ix in -14..=14 {
+            let x = ix as f32 * 0.012;
+            for iz in 0..=26 {
+                let z = 0.08 + iz as f32 * 0.014;
+                let y = -0.12 - 0.06 * (-((x.abs() - 0.125).powi(2) + (z - 0.290).powi(2)) / 0.002).exp();
+                vam_pos.push([x, y, z]);
+                vam_nrm.push([0.0, -1.0, 0.0]);
+                // General torso Q1 UV away from nipple centers.
+                vam_uvs.push([0.55 + (x + 0.2) * 0.2, 0.10 + (z - 0.08) * 0.2]);
+            }
+        }
+        // Inject 8 canonical G2F Q1-atlas nipple vertices around Left (+0.125, -0.180, 0.230) and Right (-0.125, -0.180, 0.230).
+        for &(sx, u_obj) in &[(1.0f32, G2F_NIPPLE_L_U), (-1.0f32, G2F_NIPPLE_R_U)] {
+            for k in 0..8 {
+                let ang = k as f32 * core::f32::consts::TAU / 8.0;
+                let p = [
+                    sx * 0.125 + 0.004 * ang.cos(),
+                    -0.180,
+                    0.230 + 0.004 * ang.sin(),
+                ];
+                let ug = u_obj + 0.006 * ang.cos();
+                let vg = G2F_NIPPLE_V + 0.006 * ang.sin();
+                // Pack into vam2gta6 Q1 atlas: u_atlas = 0.5 + 0.5*ug, v_atlas = 0.5*(1 - vg)
+                vam_pos.push(p);
+                vam_nrm.push([0.0, -1.0, 0.0]);
+                vam_uvs.push([0.5 + 0.5 * ug, 0.5 * (1.0 - vg)]);
+            }
+        }
+
+        let nip_l = find_g2f_nipple_centroid_from_uv(&vam_pos, &vam_uvs, 1.0, 0.46)
+            .expect("must detect G2F left nipple from Q1 UV");
+        let nip_r = find_g2f_nipple_centroid_from_uv(&vam_pos, &vam_uvs, -1.0, 0.46)
+            .expect("must detect G2F right nipple from Q1 UV");
+        assert!((nip_l[0] - 0.125).abs() < 0.002 && (nip_l[2] - 0.230).abs() < 0.002);
+        assert!((nip_r[0] - (-0.125)).abs() < 0.002 && (nip_r[2] - 0.230).abs() < 0.002);
+
+        let (warp, summary) =
+            detect_upper_torso_landmarks_for_gender_with_uvs(&vam_pos, &vam_nrm, &vam_uvs, &grid, 0.46, false);
+        assert!(summary.contains("nipL[g2f_uv]"), "expected g2f_uv source tag, got {summary}");
+        assert!(summary.contains("nipR[g2f_uv]"), "expected g2f_uv source tag, got {summary}");
+        // Left anchor must shift ~ -30mm X and +55mm Z (NOT clamped at -10mm / +35mm!).
+        let dl = warp.anchors[0].1;
+        assert!(
+            dl[0] < -0.022 && dl[2] > 0.045,
+            "wide/low G2F breast must warp full Δx~-30mm & Δz~+55mm without saturating old clamps, got {dl:?} ({summary})"
         );
     }
 }

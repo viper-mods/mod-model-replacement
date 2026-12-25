@@ -3685,6 +3685,31 @@ pub fn part_needs_male_genital_palette_patch(
             .any(|&bid| is_male_genital_bone_id(bid) && !stock_pal.contains(&bid))
 }
 
+/// Returns `true` iff a body pack should use the male anatomy pipeline (`male_vanilla_all`,
+/// male chest landmark nudge, male soft-region stripping).
+///
+/// Exact Genesis 2 Female meshes (`15311` verts / `27718` tris) installed on Lucia or explicitly
+/// targeted as `PackPedTarget::Female` (e.g. `Female/cynthia` exported with a newer 90-bone
+/// `vam2gta6` rig that set `MASK_FLAG_MALE_ANATOMY`) are ALWAYS classified as female!
+#[inline]
+pub fn is_male_body_pack_target(
+    ped_target: PackPedTarget,
+    vmsk_is_male: bool,
+    model_key: u64,
+    raw_vert_count: usize,
+    raw_tri_count: usize,
+) -> bool {
+    if model_key == JASON_MODEL_KEY || ped_target == PackPedTarget::Male {
+        return true;
+    }
+    let is_g2f_topology = raw_vert_count == crate::vanilla_skin::BAKED_G2F_VAM_VERT_COUNT
+        && raw_tri_count == crate::vanilla_skin::BAKED_G2F_VAM_TRI_COUNT;
+    if is_g2f_topology && (model_key == LUCIA_MODEL_KEY || ped_target == PackPedTarget::Female) {
+        return false;
+    }
+    vmsk_is_male
+}
+
 /// Returns `true` iff the 18-bone female vulva/canal genital rig should be allocated and skinned.
 ///
 /// Strictly disabled for male packs (`PackPedTarget::Male`), male `VMSK` (`MASK_FLAG_MALE_ANATOMY`),
@@ -5536,13 +5561,19 @@ fn install_pack_on_ped(
 ) -> Result<PedPackSwap, String> {
     let ped_addr = ped.entity().address();
     let model_key = ped_model_key(ped);
-    let is_male_target = loaded.ped_target == PackPedTarget::Male
-        || loaded.vmsk_is_male
-        || model_key == JASON_MODEL_KEY;
+    let raw_vert_count = loaded.asset.positions.len();
+    let raw_tri_count = loaded.asset.indices.len() / 3;
+    let is_male_target = is_male_body_pack_target(
+        loaded.ped_target,
+        loaded.vmsk_is_male,
+        model_key,
+        raw_vert_count,
+        raw_tri_count,
+    );
     let genital_rig_enabled = should_enable_genital_rig(
         genital_rig_enabled,
         loaded.ped_target,
-        loaded.vmsk_is_male,
+        is_male_target,
         model_key,
     );
     let dh = ped_draw_handler(ped);
@@ -7494,13 +7525,15 @@ fn install_pack_on_ped(
                 let dci = host_vanilla_donor[uci]?;
                 let ugrid = vanilla_grids.get(dci)?.as_ref()?;
                 let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
-                let (warp, summary) = crate::vanilla_skin::detect_upper_torso_landmarks_for_gender(
-                    &pos_bind,
-                    proj_nrms,
-                    ugrid,
-                    vanilla_host_meta[dci].z_hi,
-                    is_male_target,
-                );
+                let (warp, summary) =
+                    crate::vanilla_skin::detect_upper_torso_landmarks_for_gender_with_uvs(
+                        &pos_bind,
+                        proj_nrms,
+                        &uvs,
+                        ugrid,
+                        vanilla_host_meta[dci].z_hi,
+                        is_male_target,
+                    );
                 viper::log!(
                     "body_packs: Vanilla Skin landmarks (c[{}], waist_z={}): {}",
                     cands[dci].idx,
@@ -14805,6 +14838,27 @@ mod tests {
         // Jason (JASON_MODEL_KEY) ALWAYS disables the 18-bone female genital rig.
         assert!(!should_enable_genital_rig(true, PackPedTarget::Any, false, JASON_MODEL_KEY));
         assert!(!should_enable_genital_rig(true, PackPedTarget::Female, false, JASON_MODEL_KEY));
+
+        // Exact G2F 15311v/27718t female pack on Lucia (e.g. Female/cynthia with newer 90-bone
+        // vam2gta6 rig that set MASK_FLAG_MALE_ANATOMY) must stay female, NOT male_vanilla_all!
+        assert!(!is_male_body_pack_target(
+            PackPedTarget::Female,
+            true,
+            LUCIA_MODEL_KEY,
+            15311,
+            27718
+        ));
+        assert!(!is_male_body_pack_target(
+            PackPedTarget::Any,
+            true,
+            LUCIA_MODEL_KEY,
+            15311,
+            27718
+        ));
+        // Real male packs (Jason or PackPedTarget::Male or non-G2F male VMSK) stay male!
+        assert!(is_male_body_pack_target(PackPedTarget::Any, false, JASON_MODEL_KEY, 15311, 27718));
+        assert!(is_male_body_pack_target(PackPedTarget::Male, false, LUCIA_MODEL_KEY, 15311, 27718));
+        assert!(is_male_body_pack_target(PackPedTarget::Any, true, LUCIA_MODEL_KEY, 14000, 25000));
     }
 
     #[test]
