@@ -7619,6 +7619,7 @@ fn install_pack_on_ped(
     //   culled and vanilla Lucia feet + toenails are preserved inside the heels.
     let mut high_heels_active = false;
     let mut clothing_refits: Vec<CachedClothingRefit> = Vec::new();
+    let mut chest_garment_lacks_breast_bones = false;
     if wear_vanilla_clothing && !clothing_comps.is_empty() {
         // 1. Sample live vanilla body (`has_skin` cands) into `BodySurfaceGrid` for Vanilla->VaM delta.
         let mut van_pos: Vec<[f32; 3]> = Vec::new();
@@ -8221,6 +8222,17 @@ fn install_pack_on_ped(
             }
 
             if !comp_geoms_refit.is_empty() {
+                let covers_chest =
+                    crate::clothing_fit::garment_covers_front_chest(&comp_orig_pos);
+                let pal_has_breast = decoded_geoms.iter().any(|dg| {
+                    dg.mdl_pal
+                        .iter()
+                        .any(|&bid| crate::clothing_fit::is_breast_bone_id(bid))
+                });
+                let lock_breast = covers_chest && !pal_has_breast;
+                if lock_breast {
+                    chest_garment_lacks_breast_bones = true;
+                }
                 let (mut y_lo, mut y_hi, mut z_lo, mut z_hi) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
                 for p in &comp_orig_pos {
                     if p[1].is_finite() && p[2].is_finite() {
@@ -8236,12 +8248,17 @@ fn install_pack_on_ped(
                     y_after_lo = y_after_lo.min(blo[1]);
                     y_after_hi = y_after_hi.max(bhi[1]);
                 }
+                let vam_chest_y = if covers_chest {
+                    vam_body_grid.front_chest_apex_min_y().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
                 let (st16_0, fmt16_0, st20_0) = decoded_geoms
                     .first()
                     .map(|g| (g.st16, g.fmt16, g.st20))
                     .unwrap_or((0, 0, 0));
                 viper::log!(
-                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), opaque_geoms={opaque_geom_cnt}/{total_geom_cnt}, has_cloth={}, bmask={bmask0:#x}, y={y_lo:.3}..{y_hi:.3}->{y_after_lo:.3}..{y_after_hi:.3}, z={z_lo:.2}..{z_hi:.2}, st16={st16_0}/f{fmt16_0}/st20={st20_0}, moved={}v, nrm_upd={}, w_copy={}/{}(skip={comp_w_skipped}), out_max={:.1}mm, in_max={:.1}mm)",
+                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), opaque_geoms={opaque_geom_cnt}/{total_geom_cnt}, has_cloth={}, bmask={bmask0:#x}, y={y_lo:.3}..{y_hi:.3}->{y_after_lo:.3}..{y_after_hi:.3}, vam_y={vam_chest_y:.3}, z={z_lo:.2}..{z_hi:.2}, breast_lock={lock_breast}, st16={st16_0}/f{fmt16_0}/st20={st20_0}, moved={}v, nrm_upd={}, w_copy={}/{}(skip={comp_w_skipped}), out_max={:.1}mm, in_max={:.1}mm)",
                     cc.idx,
                     comp_geoms_refit.len(),
                     cc.has_cloth,
@@ -8432,6 +8449,34 @@ fn install_pack_on_ped(
         pelvis_pos_soft,
         is_male_target,
     );
+    // When a worn chest garment (bikini top / bra / shirt) has no breast bones (`BM_*_Breast` /
+    // `SEC_*_Breast`) in its `m_BoneIds` palette, lock the VaM breasts' live GPU skinning weights
+    // onto `SKEL_Spine3` (AFTER `classify_soft_regions_for_gender`!) so the breasts and bikini cup
+    // deform 100% identically in every live idle/breathing/movement pose (zero nipple poke-through!).
+    // Removing the bikini top invalidates `BodyPackBuildKey::clothing_sig` and restores full native
+    // breast bone motion automatically!
+    if chest_garment_lacks_breast_bones && !is_male_target {
+        const SPINE_CANDS: [u32; 3] = [
+            joaat_lower("skel_spine3"),
+            joaat_lower("skel_spine2"),
+            joaat_lower("skel_spine4"),
+        ];
+        if let Some(spine_ji) = SPINE_CANDS
+            .iter()
+            .find_map(|&bid| asset_bone_ids.iter().position(|&b| b == bid))
+        {
+            let locked = crate::clothing_fit::lock_breast_weights_to_spine(
+                &mut wsorted,
+                &asset_bone_ids,
+                spine_ji as u16,
+            );
+            if locked > 0 {
+                viper::log!(
+                    "body_packs: clothing_fit: locked {locked} VaM breast vert(s) onto SKEL_Spine3 to match chest garment palette (zero live pose drift)"
+                );
+            }
+        }
+    }
     let genital_rig_res = if genital_rig_enabled {
         // Exclude all VaM body bones AND all bones used by any kept non-body component
         // (head, eyes, hair, teeth, accessories, preserved vanilla garments).

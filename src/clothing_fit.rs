@@ -1187,6 +1187,23 @@ impl BodySurfaceGrid {
             None
         }
     }
+
+    /// Returns the front-most (minimum `y`) surface coordinate of any front-facing (`t.nrm[1] < -0.05`)
+    /// VaM body triangle in the chest/breast zone (`z in [0.14..0.42]`, `|x| <= 0.22`) for diagnostics.
+    pub fn front_chest_apex_min_y(&self) -> Option<f32> {
+        let mut min_y = f32::MAX;
+        for t in &self.tris {
+            if t.nrm[1] >= -0.05 {
+                continue;
+            }
+            for p in [t.a, t.b, t.c] {
+                if p[2] >= 0.14 && p[2] <= 0.42 && p[0].abs() <= 0.22 && p[1] < 0.02 && p[1] < min_y {
+                    min_y = p[1];
+                }
+            }
+        }
+        (min_y < f32::MAX).then_some(min_y)
+    }
 }
 
 /// Closest point in the 2D `(x, z)` projection of triangle `(a, b, c)`: returns `(interp_y, dist_xz2)`.
@@ -1270,8 +1287,11 @@ const MIN_GLUTE_CLEARANCE: f32 = 0.0022;
 /// bikini cups and tops clear full convex VaM breasts & posed gravity sag without clipping!
 const MIN_BREAST_CLEARANCE: f32 = 0.0180;
 const MIN_NIPPLE_APEX_CLEARANCE: f32 = 0.0220;
-/// Maximum outward garment inflation (`10.5 cm`).
+/// Maximum outward garment inflation (`10.5 cm`) for general body refit.
 const MAX_REFIT_OUT: f32 = 0.105;
+/// Maximum outward garment inflation (`15.5 cm`) for the front-chest / breast dome envelope guard
+/// (`Pass 4b`), so flat vanilla bikini tops over large VaM busts are never clamped short of the nipple!
+const MAX_CHEST_REFIT_OUT: f32 = 0.155;
 /// Maximum inward garment conformance (`2.8 cm`, pulling loose waistbands gently onto a slimmer
 /// waist without creating a sharp V-fold pinch above full glutes).
 const MAX_REFIT_IN: f32 = 0.028;
@@ -1814,20 +1834,21 @@ pub fn refit_clothing_geometry_ex(
     // 4b. Forward `-Y` (plus subtle outward `±X` breast-contour wrap) breast & nipple dome
     //     envelope guard (vertices + triangle centroids/edges):
     //     strictly restricted to front-half chest vertices (`p[1] < -0.02`) so back straps at
-    //     `y >= -0.02` are NEVER yanked forward!
+    //     `y >= -0.02` are NEVER yanked forward! Uses `MAX_CHEST_REFIT_OUT` (`15.5 cm`) so large
+    //     VaM busts over flat vanilla bikini tops are never clamped short of the nipple apex.
     for c in 0..cn {
         if ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
             continue;
         }
         let p = add3(canon_pos[c], cur[c]);
-        if p[2] < 0.12 || p[2] > 0.44 || p[1] >= -0.02 || p[0].abs() > 0.22 {
+        if p[2] < 0.10 || p[2] > 0.46 || p[1] >= -0.02 || p[0].abs() > 0.22 {
             continue;
         }
-        if let Some(y_front) = vam_body.front_chest_min_y(p[0], p[2], 0.024) {
+        if let Some(y_front) = vam_body.front_chest_min_y(p[0], p[2], 0.032) {
             let clearance = region_fabric_clearance(p, [0.0, -1.0, 0.0]);
             let target_y = y_front - clearance;
             if p[1] > target_y {
-                let dy = (target_y - p[1]).clamp(-MAX_REFIT_OUT, 0.0);
+                let dy = (target_y - p[1]).clamp(-MAX_CHEST_REFIT_OUT, 0.0);
                 // Add gentle lateral breast-side wrap (`0.20 * |dy|` outward in `±X` when `|x| > 0.04`)
                 // so nipples pointing slightly outward in `±X` never poke through the outer cup rim.
                 let dx = if p[0].abs() > 0.04 {
@@ -1837,8 +1858,8 @@ pub fn refit_clothing_geometry_ex(
                 };
                 let mut nd = [cur[c][0] + dx, cur[c][1] + dy, cur[c][2]];
                 let dm2 = dot3(nd, nd);
-                if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
-                    let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+                if dm2 > MAX_CHEST_REFIT_OUT * MAX_CHEST_REFIT_OUT {
+                    let inv = MAX_CHEST_REFIT_OUT / sqrt_f32(dm2);
                     nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
                 }
                 cur[c] = nd;
@@ -1862,7 +1883,7 @@ pub fn refit_clothing_geometry_ex(
                 (pa[1] + pb[1] + pc[1]) / 3.0,
                 (pa[2] + pb[2] + pc[2]) / 3.0,
             ];
-            if cent[2] < 0.12 || cent[2] > 0.44 || cent[1] >= -0.02 || cent[0].abs() > 0.22 {
+            if cent[2] < 0.10 || cent[2] > 0.46 || cent[1] >= -0.02 || cent[0].abs() > 0.22 {
                 continue;
             }
             let samples = [
@@ -1873,11 +1894,11 @@ pub fn refit_clothing_geometry_ex(
             ];
             let mut min_dy = 0.0f32;
             for sp in samples {
-                if let Some(y_front) = vam_body.front_chest_min_y(sp[0], sp[2], 0.024) {
+                if let Some(y_front) = vam_body.front_chest_min_y(sp[0], sp[2], 0.032) {
                     let clearance = region_fabric_clearance(sp, [0.0, -1.0, 0.0]);
                     let target_y = y_front - clearance;
                     if sp[1] > target_y {
-                        let dy = (target_y - sp[1]).clamp(-0.045, 0.0);
+                        let dy = (target_y - sp[1]).clamp(-0.065, 0.0);
                         if dy < min_dy {
                             min_dy = dy;
                         }
@@ -1900,8 +1921,8 @@ pub fn refit_clothing_geometry_ex(
             if chord_dy[c] < -1e-4 {
                 let mut nd = [cur[c][0], cur[c][1] + chord_dy[c], cur[c][2]];
                 let dm2 = dot3(nd, nd);
-                if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
-                    let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+                if dm2 > MAX_CHEST_REFIT_OUT * MAX_CHEST_REFIT_OUT {
+                    let inv = MAX_CHEST_REFIT_OUT / sqrt_f32(dm2);
                     nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
                 }
                 cur[c] = nd;
@@ -2314,20 +2335,22 @@ pub fn copy_bone_weights_into_vb(
     if pal_lookup.is_empty() {
         return BoneWeightCopyStats::default();
     }
-    // Alias VaM secondary breast bones (`SEC_*_Breast`, `BM_*_Bot_Breast`) onto whichever breast
-    // bone (`BM_L_Breast` / `BM_R_Breast` / `SEC_*`) is present in the garment's palette so
-    // bikini tops adopt live breast-bone motion instead of skipping (`mapped_w < 0.50`)!
-    const L_BREAST_FAMILY: [u32; 4] = [
+    // Alias VaM secondary breast bones (`SEC_*_Breast`, `BM_*_Bot_Breast`, `MH_*_Breast`) onto
+    // whichever breast bone (`BM_L_Breast` / `BM_R_Breast` / `SEC_*`) is present in the garment's
+    // palette (or `SKEL_Spine3`/`2`/`4` fallback) so bikini tops adopt consistent chest skinning!
+    const L_BREAST_FAMILY: [u32; 5] = [
         crate::body_packs::joaat_lower("bm_l_breast"),
         crate::body_packs::joaat_lower("sec_l_full_breast"),
         crate::body_packs::joaat_lower("sec_l_mid_breast"),
         crate::body_packs::joaat_lower("bm_l_bot_breast"),
+        crate::body_packs::joaat_lower("mh_l_breast"),
     ];
-    const R_BREAST_FAMILY: [u32; 4] = [
+    const R_BREAST_FAMILY: [u32; 5] = [
         crate::body_packs::joaat_lower("bm_r_breast"),
         crate::body_packs::joaat_lower("sec_r_full_breast"),
         crate::body_packs::joaat_lower("sec_r_mid_breast"),
         crate::body_packs::joaat_lower("bm_r_bot_breast"),
+        crate::body_packs::joaat_lower("mh_r_breast"),
     ];
     const SPINE_FALLBACK: [u32; 3] = [
         crate::body_packs::joaat_lower("skel_spine3"),
@@ -2538,6 +2561,101 @@ pub fn copy_bone_weights_into_vb(
         blended_verts,
         skipped_unmapped_verts,
     }
+}
+
+/// Returns `true` if `bid` is one of GTA VI's 10 animated breast bones (`BM_*_Breast`,
+/// `SEC_*_Breast`, `MH_*_Breast`).
+#[inline]
+pub fn is_breast_bone_id(bid: u32) -> bool {
+    const BREAST_BONES: [u32; 10] = [
+        crate::body_packs::joaat_lower("bm_l_breast"),
+        crate::body_packs::joaat_lower("bm_r_breast"),
+        crate::body_packs::joaat_lower("sec_l_full_breast"),
+        crate::body_packs::joaat_lower("sec_r_full_breast"),
+        crate::body_packs::joaat_lower("sec_l_mid_breast"),
+        crate::body_packs::joaat_lower("sec_r_mid_breast"),
+        crate::body_packs::joaat_lower("bm_l_bot_breast"),
+        crate::body_packs::joaat_lower("bm_r_bot_breast"),
+        crate::body_packs::joaat_lower("mh_l_breast"),
+        crate::body_packs::joaat_lower("mh_r_breast"),
+    ];
+    BREAST_BONES.contains(&bid)
+}
+
+/// Returns `true` if a refitted garment has at least 20 vertices covering the front breast zone
+/// (`z in [0.16..0.38]`, `y < -0.05`, `|x| <= 0.22`) — e.g. a bikini top, bra, or shirt.
+pub fn garment_covers_front_chest(positions: &[[f32; 3]]) -> bool {
+    let mut hits = 0usize;
+    for &p in positions {
+        if p[0].is_finite()
+            && p[1].is_finite()
+            && p[2].is_finite()
+            && p[2] >= 0.16
+            && p[2] <= 0.38
+            && p[1] < -0.05
+            && p[0].abs() <= 0.22
+        {
+            hits += 1;
+            if hits >= 20 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Remaps VaM body breast-bone weights (`BM_*_Breast`, `SEC_*_Breast`, `MH_*_Breast`) onto
+/// `spine_ji` (e.g. `SKEL_Spine3`) when a worn chest garment (bikini top / bra) lacks breast bones
+/// in its `m_BoneIds` palette. Merges duplicate `spine_ji` slots and re-sorts weights descending so
+/// the VaM breasts and the bikini cup deform 100% in lockstep in every live standing/idle pose
+/// (zero live breast-bone poke-through!), while naked builds keep full native breast jiggle!
+pub fn lock_breast_weights_to_spine(
+    wsorted: &mut [([f32; 4], [u16; 4])],
+    asset_bone_ids: &[u32],
+    spine_ji: u16,
+) -> usize {
+    let mut remapped_verts = 0usize;
+    for (ws, js) in wsorted.iter_mut() {
+        let mut touched = false;
+        let mut merged = [(0u16, 0.0f32); 4];
+        let mut mlen = 0usize;
+        for k in 0..4 {
+            let w = ws[k];
+            if w <= 0.0 {
+                continue;
+            }
+            let orig_ji = js[k];
+            let bid = asset_bone_ids.get(orig_ji as usize).copied().unwrap_or(0);
+            let target_ji = if is_breast_bone_id(bid) {
+                touched = true;
+                spine_ji
+            } else {
+                orig_ji
+            };
+            if let Some(slot) = merged[..mlen].iter_mut().find(|e| e.0 == target_ji) {
+                slot.1 += w;
+            } else if mlen < 4 {
+                merged[mlen] = (target_ji, w);
+                mlen += 1;
+            }
+        }
+        if !touched || mlen == 0 {
+            continue;
+        }
+        merged[..mlen].sort_by(|a, b| b.1.total_cmp(&a.1));
+        let sum: f32 = merged[..mlen].iter().map(|e| e.1).sum::<f32>().max(1e-6);
+        let dom = merged[0].0;
+        let mut out_w = [0.0f32; 4];
+        let mut out_j = [dom; 4];
+        for k in 0..mlen {
+            out_j[k] = merged[k].0;
+            out_w[k] = merged[k].1 / sum;
+        }
+        *ws = out_w;
+        *js = out_j;
+        remapped_verts += 1;
+    }
+    remapped_verts
 }
 
 // ---------------------------------------------------------------------------
@@ -4302,5 +4420,61 @@ mod tests {
         assert_eq!(wstats.copied_verts, 3, "all 3 bikini cup verts must adopt aliased breast weight");
         let dom_idx = u16::from_le_bytes([vb8[160], vb8[161]]);
         assert_eq!(dom_idx, 1, "dominant bone must be pal[1] (bm_l_breast)");
+    }
+
+    #[test]
+    fn pass4b_chest_envelope_clears_large_bust_beyond_105mm_and_breast_spine_lock_merges() {
+        // 1. Flat vanilla bikini cup at y = -0.055 over a large VaM nipple at y = -0.175:
+        //    requires 142 mm forward displacement (beyond general MAX_REFIT_OUT = 105 mm!).
+        let big_bust_pos = [
+            [0.06, -0.175, 0.25],
+            [0.12, -0.175, 0.25],
+            [0.09, -0.175, 0.31],
+        ];
+        let big_bust_nrm = [[0.0, -1.0, 0.0]; 3];
+        let big_bust_grid = BodySurfaceGrid::build(&big_bust_pos, &big_bust_nrm, &[[0, 1, 2]]);
+        assert!(
+            (big_bust_grid.front_chest_apex_min_y().unwrap() - (-0.175)).abs() < 1e-4,
+            "front_chest_apex_min_y must report -0.175"
+        );
+        let empty_van = BodySurfaceGrid::build(&[], &[], &[]);
+        let cup_pos = [
+            [0.06, -0.055, 0.25],
+            [0.12, -0.055, 0.25],
+            [0.09, -0.055, 0.31],
+        ];
+        let cup_nrm = [[0.0, -1.0, 0.0]; 3];
+        let (refit_cup, _) =
+            refit_clothing_geometry(&cup_pos, &cup_nrm, &[[0, 1, 2]], &empty_van, &big_bust_grid, Some(-0.88));
+        for (i, p) in refit_cup.iter().enumerate() {
+            assert!(
+                p[1] <= -0.193,
+                "large bust bikini vert[{i}] must clear y=-0.175 by >=18mm (not clamped at 105mm), got y={:.4}",
+                p[1]
+            );
+        }
+
+        // 2. Clothed breast-to-spine lock: remaps BM/SEC/MH breast bones onto SKEL_Spine3,
+        //    merges duplicate spine weights cleanly, and leaves non-breast vertices untouched!
+        let spine3 = crate::body_packs::joaat_lower("skel_spine3");
+        let bm_l = crate::body_packs::joaat_lower("bm_l_breast");
+        let sec_l = crate::body_packs::joaat_lower("sec_l_full_breast");
+        let mh_r = crate::body_packs::joaat_lower("mh_r_breast");
+        let thigh = crate::body_packs::joaat_lower("skel_l_thigh");
+        let bone_ids = [spine3, bm_l, sec_l, mh_r, thigh];
+        let mut wsorted = vec![
+            ([0.50, 0.30, 0.20, 0.0], [1u16, 2, 0, 0]), // breast + spine3 -> 1.0 spine3
+            ([0.70, 0.30, 0.0, 0.0], [3u16, 4, 0, 0]),  // mh_r_breast + thigh -> 0.7 spine3 + 0.3 thigh
+            ([1.0, 0.0, 0.0, 0.0], [4u16, 4, 4, 4]),    // thigh only -> untouched
+        ];
+        let n = lock_breast_weights_to_spine(&mut wsorted, &bone_ids, 0);
+        assert_eq!(n, 2, "must remap only the 2 breast-weighted vertices");
+        assert_eq!(wsorted[0].1[0], 0);
+        assert!((wsorted[0].0[0] - 1.0).abs() < 1e-5, "merged spine3 weight must be 1.0, got {:?}", wsorted[0]);
+        assert_eq!(wsorted[1].1[0], 0);
+        assert_eq!(wsorted[1].1[1], 4);
+        assert!((wsorted[1].0[0] - 0.70).abs() < 1e-5);
+        assert!((wsorted[1].0[1] - 0.30).abs() < 1e-5);
+        assert_eq!(wsorted[2], ([1.0, 0.0, 0.0, 0.0], [4, 4, 4, 4]));
     }
 }
