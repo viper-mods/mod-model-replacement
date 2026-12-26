@@ -1619,6 +1619,62 @@ mod win64 {
     }
 
     #[repr(C)]
+    struct CallGetTexViewBatchArg {
+        fn_addr: usize,
+        queries_ptr: *const (usize, u16),
+        out_ptr: *mut usize,
+        len: usize,
+        done: usize,
+    }
+
+    extern "win64" fn thunk_get_tex_view_batch(ctx: *mut c_void) -> u32 {
+        unsafe {
+            let a = &mut *(ctx as *mut CallGetTexViewBatchArg);
+            type FnGetTexView = unsafe extern "C" fn(usize, u16) -> usize;
+            let f: FnGetTexView = core::mem::transmute(a.fn_addr);
+            let mut i = 0usize;
+            while i < a.len {
+                let (data, slot) = *a.queries_ptr.add(i);
+                let v = if plausible(data) && slot < 256 {
+                    f(data, slot)
+                } else {
+                    0
+                };
+                *a.out_ptr.add(i) = v;
+                i += 1;
+                a.done = i;
+            }
+            1
+        }
+    }
+
+    /// Batched VEH-guarded `grcInstanceData::GetTextureView` across all `(data, slot)` pairs in a
+    /// single `AddVectoredExceptionHandler`/`RemoveVectoredExceptionHandler` scope (~200x fewer
+    /// VEH syscalls under VODKA/LARP than per-slot `safe_instance_get_texture_view`!).
+    pub unsafe fn safe_instance_get_texture_views_batch(
+        queries: &[(usize, u16)],
+        out: &mut [usize],
+    ) -> usize {
+        let len = queries.len().min(out.len());
+        if len == 0 {
+            return 0;
+        }
+        let base = hooks::game_base();
+        if !plausible(base) {
+            return 0;
+        }
+        let mut arg = CallGetTexViewBatchArg {
+            fn_addr: base + GRC_INSTANCE_GET_TEXTURE_VIEW_RVA,
+            queries_ptr: queries.as_ptr(),
+            out_ptr: out.as_mut_ptr(),
+            len,
+            done: 0,
+        };
+        let _ = call_guarded(thunk_get_tex_view_batch, &mut arg as *mut _ as *mut c_void);
+        arg.done.min(len)
+    }
+
+    #[repr(C)]
     struct CallInitShaderArg {
         alloc_f: usize,
         init_f: usize,
@@ -2026,6 +2082,23 @@ pub fn safe_instance_get_texture_view(data: usize, slot: u16) -> Option<usize> {
         return None;
     }
     Some(0)
+}
+
+/// Batched VEH-guarded `grcInstanceData::GetTextureView` across many `(data, slot)` pairs under
+/// ONE VEH registration. Returns how many leading entries in `out` were populated.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub fn safe_instance_get_texture_views_batch(queries: &[(usize, u16)], out: &mut [usize]) -> usize {
+    unsafe { win64::safe_instance_get_texture_views_batch(queries, out) }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub fn safe_instance_get_texture_views_batch(queries: &[(usize, u16)], out: &mut [usize]) -> usize {
+    let n = queries.len().min(out.len());
+    for i in 0..n {
+        let (data, slot) = queries[i];
+        out[i] = if data >= 0x1_0000 && slot < 256 { 0 } else { 0 };
+    }
+    n
 }
 
 /// VEH-guarded `Game_AllocAligned16` + `grmShader::InitFromEffect(dst, eff, 0)`.
@@ -2597,5 +2670,11 @@ mod tests {
         assert_eq!(safe_instance_get_texture_view(0x1_0000_0000, 256), None);
         assert_eq!(safe_instance_get_texture_view(0x1_0000_0000, u16::MAX), None);
         assert!(safe_instance_get_texture_view(0x1_0000_0000, 4).is_some());
+
+        let queries = [(0x1_0000_0000, 4u16), (0, 0u16), (0x1_0000_0000, 300u16)];
+        let mut out = [99usize; 3];
+        assert_eq!(safe_instance_get_texture_views_batch(&queries, &mut out), 3);
+        assert_eq!(out, [0, 0, 0]);
+        assert_eq!(safe_instance_get_texture_views_batch(&[], &mut out), 0);
     }
 }
