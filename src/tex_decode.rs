@@ -18,8 +18,9 @@ use zune_jpeg::JpegDecoder;
 pub const MAX_TEX_DIM: u32 = 512;
 /// Hard safety limit on raw encoded image dimensions to avoid OOM on corrupt inputs.
 const MAX_RAW_DIM: u32 = 16_384;
-/// Hard safety limit on inflated PNG scanline buffer size (128 MiB).
-const MAX_PNG_INFLATE_BYTES: usize = 128 * 1024 * 1024;
+/// Hard safety limit on inflated PNG scanline buffer size (300 MiB — covers 4096×4096 16-bit
+/// RGBA = 128.004 MiB and 8192×8192 8-bit RGBA = 256.008 MiB VRChat/VRM avatar textures!).
+const MAX_PNG_INFLATE_BYTES: usize = 300 * 1024 * 1024;
 
 /// Decoded RGBA8 texture image ready for CPU UV sampling.
 #[derive(Clone, Debug)]
