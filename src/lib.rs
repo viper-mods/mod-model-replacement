@@ -107,7 +107,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.5.2-beta.2";
+pub const MOD_VERSION: &str = "0.5.2-beta.3";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.

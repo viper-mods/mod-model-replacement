@@ -526,6 +526,43 @@ pub fn is_vanilla_toenail_component_with_skel(
     false
 }
 
+/// Returns `true` when a preserved vanilla clothing component's bone palette belongs exclusively
+/// to rigid wrist/hand/finger jewelry (bracelets, watches, bangles, rings) or head/neck jewelry
+/// (earrings, glasses, hats, chokers).
+///
+/// Per GTA V / FiveM / Outfit Studio practice, rigid extremity jewelry is rigidly skinned to its
+/// skeleton bone (`SKEL_L_Forearm`/`SKEL_R_Forearm`/`SKEL_L_Hand`/`SKEL_R_Hand`/`SKEL_Head`) and
+/// MUST NOT be per-vertex surface-deformed or have VaM finger/wrist weights copied onto it (which
+/// crushes circular bangles/bracelets into jagged shards). Shirts, jackets, and sleeves always
+/// include `SKEL_Spine*`/`SKEL_Clavicle`/`SKEL_UpperArm` so they return `false`.
+pub fn is_rigid_extremity_accessory_palette<F1, F2>(
+    stock_pal: &[u32],
+    mut is_forearm_or_hand_bone: F1,
+    mut is_head_or_neck_bone: F2,
+) -> bool
+where
+    F1: FnMut(u32) -> bool,
+    F2: FnMut(u32) -> bool,
+{
+    if stock_pal.is_empty() {
+        return false;
+    }
+    let mut all_forearm_hand = true;
+    let mut all_head_neck = true;
+    for &bid in stock_pal {
+        if all_forearm_hand && !is_forearm_or_hand_bone(bid) {
+            all_forearm_hand = false;
+        }
+        if all_head_neck && !is_head_or_neck_bone(bid) {
+            all_head_neck = false;
+        }
+        if !all_forearm_hand && !all_head_neck {
+            return false;
+        }
+    }
+    all_forearm_hand || all_head_neck
+}
+
 /// Palette-aware vanilla toenail detector (static-hash wrapper around
 /// [`is_vanilla_toenail_component_with_skel`]).
 #[inline]
@@ -1082,7 +1119,12 @@ impl BodySurfaceGrid {
         let max_lat2 = max_lat * max_lat;
         let c = cell_of_5cm(p);
         let mut best_score = f32::MAX;
-        let mut best: Option<([f32; 3], [f32; 3], f32)> = None;
+        let mut best: Option<([f32; 3], [f32; 3], f32, f32)> = None;
+        // Closest front-facing outer body surface where `p` is ALREADY cleanly outside
+        // (`signed_d >= clearance`). A distant triangle behind the outer skin (e.g. an internal
+        // vaginal/anal canal wall, opposite inner thigh, or far side of a wrist 60–105 mm away)
+        // MUST NEVER override an outer skin triangle right in front of `p`!
+        let mut closest_clear_d2 = f32::MAX;
 
         for gx in (c[0] - 2)..=(c[0] + 2) {
             for gy in (c[1] - 2)..=(c[1] + 2) {
@@ -1106,12 +1148,36 @@ impl BodySurfaceGrid {
                         let q = closest_point_on_triangle(p, t.a, t.b, t.c);
                         let d = sub3(p, q);
                         let signed_d = dot3(d, t.nrm);
-                        if signed_d >= clearance || signed_d < -MAX_REFIT_OUT {
-                            continue;
-                        }
                         let d2 = dot3(d, d);
                         let lat2 = (d2 - signed_d * signed_d).max(0.0);
                         if lat2 > max_lat2 {
+                            continue;
+                        }
+                        // Record closer front-facing outer skin where `p` is already clear.
+                        if signed_d >= clearance {
+                            if (!has_nrm || ndot >= 0.25) && d2 < closest_clear_d2 {
+                                closest_clear_d2 = d2;
+                            }
+                            continue;
+                        }
+                        let in_breast_dome = t.nrm[1] < -0.10
+                            && p[2] >= 0.14
+                            && p[2] <= 0.44
+                            && p[0].abs() <= 0.22;
+                        let in_glute_dome = t.nrm[1] > 0.10
+                            && p[2] >= -0.28
+                            && p[2] <= 0.10
+                            && p[0].abs() <= 0.22;
+                        // Allow full `MAX_REFIT_OUT` penetration depth on convex breast and glute
+                        // domes (e.g. flat tube skirts buried inside full VaM glutes), while
+                        // capping narrow limbs/pubis/wrists at 4.5 cm so opposite-side limb or
+                        // internal-cavity walls never launch 90-105 mm spikes.
+                        let max_pen_depth = if in_breast_dome || in_glute_dome {
+                            MAX_REFIT_OUT
+                        } else {
+                            0.045
+                        };
+                        if signed_d < -max_pen_depth {
                             continue;
                         }
                         // Allow steeper normal angles on:
@@ -1119,10 +1185,6 @@ impl BodySurfaceGrid {
                         // 2) steep front-chest breast/nipple domes (`t.nrm[1] < -0.10`,
                         //    `z in [0.14..0.44]`, `|x| < 0.22`) where bikini cup normals face
                         //    straight forward while the nipple cone & curved breast slope tilt!
-                        let in_breast_dome = t.nrm[1] < -0.10
-                            && p[2] >= 0.14
-                            && p[2] <= 0.44
-                            && p[0].abs() <= 0.22;
                         if has_nrm
                             && ndot < 0.25
                             && !(t.nrm[2] < -0.35 && signed_d < 0.0 && lat2 <= 0.025 * 0.025 && ndot >= 0.05)
@@ -1137,13 +1199,21 @@ impl BodySurfaceGrid {
                         let score = signed_d + sqrt_f32(lat2) * 0.45;
                         if score < best_score {
                             best_score = score;
-                            best = Some((q, t.nrm, signed_d));
+                            best = Some((q, t.nrm, signed_d, d2));
                         }
                     }
                 }
             }
         }
-        best
+        best.and_then(|(q, nrm, sd, d2)| {
+            // If `p` is already cleanly outside a CLOSER front-facing outer skin triangle, do NOT
+            // let a farther triangle behind the skin launch `p` outward!
+            if closest_clear_d2 < f32::MAX && d2 > closest_clear_d2 {
+                None
+            } else {
+                Some((q, nrm, sd))
+            }
+        })
     }
 
     /// Exact forward `-Y` projection query in the front chest / breast zone: returns the
@@ -2055,6 +2125,7 @@ pub fn refit_clothing_geometry_ex(
     //     `region_fabric_clearance` (`1.2 mm` legs/pelvis/g-string, `2.2 mm` glutes) so fishnet
     //     stockings and g-strings hug the VaM skin instead of floating in a puffy bubble!
     if tight_conform {
+        let mut pass4c_moved = false;
         for c in 0..cn {
             if ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
                 continue;
@@ -2077,9 +2148,74 @@ pub fn refit_clothing_geometry_ex(
                             cur[c][1] - n_vam[1] * pull,
                             cur[c][2] - n_vam[2] * pull,
                         ];
+                        pass4c_moved = true;
                     }
                 }
             }
+        }
+        // Smooth Pass 4c pulls gently so g-strings and tights sit crease-free without sharp folds.
+        if pass4c_moved && !cloth_tris.is_empty() {
+            let mut adj4c: Vec<Vec<u32>> = vec![Vec::new(); cn];
+            for &[ia, ib, ic] in cloth_tris {
+                let (a_i, b_i, c_i) = (ia as usize, ib as usize, ic as usize);
+                if a_i >= vn || b_i >= vn || c_i >= vn {
+                    continue;
+                }
+                let (a, b, c) = (canon_of[a_i], canon_of[b_i], canon_of[c_i]);
+                let mut add = |u: usize, v: usize| {
+                    if u == v {
+                        return;
+                    }
+                    let list = &mut adj4c[u];
+                    let v32 = v as u32;
+                    if list.len() < 16 && !list.contains(&v32) {
+                        list.push(v32);
+                    }
+                };
+                add(a, b);
+                add(a, c);
+                add(b, a);
+                add(b, c);
+                add(c, a);
+                add(c, b);
+            }
+            let mut next4c = vec![[0.0f32; 3]; cn];
+            for c in 0..cn {
+                let nbrs = &adj4c[c];
+                if nbrs.len() < 2
+                    || ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az)
+                    || add3(canon_pos[c], cur[c])[2] >= 0.14
+                {
+                    next4c[c] = cur[c];
+                    continue;
+                }
+                let (mut sx, mut sy, mut sz) = (0.0f32, 0.0f32, 0.0f32);
+                for &nb in nbrs {
+                    let v = cur[nb as usize];
+                    sx += v[0];
+                    sy += v[1];
+                    sz += v[2];
+                }
+                let inv = 1.0 / nbrs.len() as f32;
+                let avg = [sx * inv, sy * inv, sz * inv];
+                let diff = sub3(cur[c], avg);
+                let d2 = dot3(diff, diff);
+                if d2 > 0.012 * 0.012 {
+                    let scale = 0.012 / sqrt_f32(d2);
+                    next4c[c] = [
+                        avg[0] + diff[0] * scale,
+                        avg[1] + diff[1] * scale,
+                        avg[2] + diff[2] * scale,
+                    ];
+                } else {
+                    next4c[c] = [
+                        0.75 * cur[c][0] + 0.25 * avg[0],
+                        0.75 * cur[c][1] + 0.25 * avg[1],
+                        0.75 * cur[c][2] + 0.25 * avg[2],
+                    ];
+                }
+            }
+            core::mem::swap(&mut cur, &mut next4c);
         }
     }
 
@@ -4606,6 +4742,76 @@ mod tests {
             (refit_sw[2][1] - 0.020).abs() < 1e-3,
             "side/armpit vertex at y=+0.020 must NOT be yanked forward by Pass 4b chord loop, got y={:.4}",
             refit_sw[2][1]
+        );
+
+        // 1c. Closest-surface-first penetration guard (bobinson v0.5.2-beta.1 g-string bug):
+        //     A g-string vertex sitting 2mm outside the outer pubic skin (y=-0.100, skin at
+        //     y=-0.098) with a deep internal vaginal-canal triangle 85mm behind it (y=-0.015,
+        //     same -Y normal) MUST NOT skip the outer skin and blast outward by 85mm!
+        let pubis_plus_canal = BodySurfaceGrid::build(
+            &[
+                // Outer pubic skin at y = -0.098
+                [-0.04, -0.098, -0.14],
+                [0.04, -0.098, -0.14],
+                [0.00, -0.098, -0.06],
+                // Deep internal vaginal canal wall at y = -0.015 (85 mm behind g-string)
+                [-0.03, -0.015, -0.14],
+                [0.03, -0.015, -0.14],
+                [0.00, -0.015, -0.06],
+            ],
+            &[[0.0, -1.0, 0.0]; 6],
+            &[[0, 1, 2], [3, 4, 5]],
+        );
+        let gstring_pos = [
+            [-0.02, -0.100, -0.11],
+            [0.02, -0.100, -0.11],
+            [0.00, -0.100, -0.08],
+        ];
+        let gstring_nrm = [[0.0, -1.0, 0.0]; 3];
+        let (refit_gs, gs_stats) = refit_clothing_geometry_ex(
+            &gstring_pos,
+            &gstring_nrm,
+            &[[0, 1, 2]],
+            &empty_van,
+            &pubis_plus_canal,
+            Some(-0.92),
+            true,
+        );
+        assert!(
+            gs_stats.max_out_mm < 5.0 && (refit_gs[0][1] - (-0.100)).abs() < 0.005,
+            "g-string outside pubic skin must NOT latch onto deep canal wall: out_max={:.1}mm y={:.4}",
+            gs_stats.max_out_mm,
+            refit_gs[0][1],
+        );
+
+        // 1d. Rigid extremity accessory palette guard (bobinson v0.5.2-beta.1 bracelet bug):
+        let l_forearm = crate::body_packs::joaat_lower("skel_l_forearm");
+        let l_hand = crate::body_packs::joaat_lower("skel_l_hand");
+        let head = crate::body_packs::joaat_lower("skel_head");
+        let pelvis = crate::body_packs::joaat_lower("skel_pelvis");
+        assert!(
+            is_rigid_extremity_accessory_palette(
+                &[l_forearm, l_hand],
+                |b| b == l_forearm || b == l_hand,
+                |b| b == head,
+            ),
+            "wrist/hand bracelet palette must be kept stock"
+        );
+        assert!(
+            is_rigid_extremity_accessory_palette(
+                &[head],
+                |b| b == l_forearm || b == l_hand,
+                |b| b == head,
+            ),
+            "head/earring accessory palette must be kept stock"
+        );
+        assert!(
+            !is_rigid_extremity_accessory_palette(
+                &[pelvis, l_forearm, l_hand],
+                |b| b == l_forearm || b == l_hand,
+                |b| b == head,
+            ),
+            "full torso/sleeve garment with pelvis/spine must still be refitted"
         );
 
         // 2. Clothed breast-to-spine lock: remaps BM/SEC/MH breast bones onto SKEL_Spine3,
