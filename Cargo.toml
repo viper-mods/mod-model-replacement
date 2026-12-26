@@ -1,7 +1,7 @@
 [package]
 name = "viper-model-replacement"
 description = "VIper model replacement and character swap: replace any ped, vehicle, or object with another in-game model (model -> model swaps, forced outfits, Appearance Menu presets, copy the nearest NPC) or an external .glb / .vrm / .fbx 3D mesh."
-version = "0.5.2-beta.3"
+version = "0.5.2-beta.4"
 edition = "2021"
 license = "LGPL-2.1-or-later"
 publish = false
