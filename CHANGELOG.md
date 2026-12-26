@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.1
+
+- **Fixed: Vanilla Skin (Hybrid) nipple & belly-button alignment across all female VaM (Genesis 2 Female) body packs (`src/vanilla_skin.rs`).** Uses exact canonical G2F `Nipples-1` and `Torso` navel UV centroids (zero 3D geometry guessing across any breast size, sag, width, or waist height), calibrated Lucia painted-nipple alignment, abdomen-restricted vanilla navel detection (`z_hi - 0.46..z_hi - 0.36`, eliminating solar-plexus lock-on), back-only normal gating, midline L/R breast isolation, and Lipschitz-safe adaptive RBF sigma (`σ >= 1.25 * ||Δ||`) for strictly monotone, smear-free UVs.
+- **Fixed: 90-bone female G2F VaM packs (e.g. `Female/cynthia`) misclassified as `male_vanilla_all` on Lucia (`src/body_packs.rs`).**
+- **Fixed: Custom VRM/GLB bone-palette fallback (`stock`, `cost<=108.8`) after cutscene outfit changes (`src/avatar_swap.rs`)** by restoring `CPedRenderData`-owned `pmaps` whenever `CPedRenderData` is live.
+- **Improved: Batched VEH texture-walk checks (`src/sga_flush.rs`, `src/avatar_swap.rs`)** (~200× fewer `AddVectoredExceptionHandler` syscalls + 1.5 s walk interval), eliminating 30–95 ms texture-walk stutters on Vodka.
+
 ## v0.5.0
 
 Major stable release promoting the full `0.4.3-beta.1`–`0.4.3-beta.121` cycle to mainline. Special thanks to **Vampix** (for helping with smoothing for VaM bodies), **bobinson**, **⛥C͛r͛A͛c͛K͛y͛⛥**, and **Anna (Draythianna)** for testing and feedback throughout the beta cycle.
