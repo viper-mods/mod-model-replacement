@@ -7818,6 +7818,7 @@ fn install_pack_on_ped(
         //    component JOINTLY across all `(mi, gi)` sub-meshes (eliminating multi-geom &
         //    high-flow seam cracks!), detect high heels, and upload refitted VBs!
         let mut raw_shoe_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
+        let mut opaque_shoe_pts: Vec<[f32; 3]> = Vec::new();
         let mut refitted_cloth_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
         let mut refitted_cloth_tris: Vec<[u32; 3]> = Vec::new();
 
@@ -8148,6 +8149,13 @@ fn install_pack_on_ped(
                         total_geom_cnt += 1;
                         if geom_opaque {
                             opaque_geom_cnt += 1;
+                            if let Some(az) = ankle_z {
+                                for &bp in &comp_orig_pos[vert_start..vert_start + vn] {
+                                    if bp[2].is_finite() && bp[2] <= az + 0.03 {
+                                        opaque_shoe_pts.push(bp);
+                                    }
+                                }
+                            }
                         }
                         decoded_geoms.push(DecodedClothingGeom {
                             mi,
@@ -8448,6 +8456,21 @@ fn install_pack_on_ped(
                         hdet.right_drop_mm,
                     );
                 }
+            } else if crate::clothing_fit::detect_closed_flat_shoes(
+                ankle_l,
+                ankle_r,
+                &opaque_shoe_pts,
+            ) {
+                let (fmask, fc) =
+                    crate::clothing_fit::compute_heel_foot_cull_mask(&pos_bind, &work_indices, az);
+                for (k, &fk) in tri_keep.iter_mut().zip(fmask.iter()) {
+                    *k &= fk;
+                }
+                heel_culled = fc;
+                viper::log!(
+                    "body_packs: clothing_fit: closed opaque flat shoes detected ({} shoe vert(s)) -> culled {heel_culled} VaM foot tri(s) below ankle_z={az:.3}",
+                    opaque_shoe_pts.len(),
+                );
             }
         }
 
