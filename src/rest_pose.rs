@@ -504,7 +504,7 @@ where
         [0xB5A0_6CFF, 0xBFA6_810B, 0xD21B_25F4, 0xFC3C_7A36], // SKEL_R_Finger30..33 (Ring)
         [0xD2B3_2788, 0xBD22_FC68, 0x8B55_18CD, 0x998A_3537], // SKEL_R_Finger40..43 (Little/Pinky)
     ];
-    let mut solve_finger_chain = |hand_id: u32, fids: [u32; 4]| {
+    let mut solve_finger_chain = |hand_id: u32, fids: [u32; 4], is_thumb: bool| {
         let Some(j_hand) = find_recognised(hand_id) else {
             return;
         };
@@ -532,16 +532,18 @@ where
         // Shift target knuckles by `(rot_hand - dst_hand)` (0 when `match_pivots == true`).
         let hand_shift = v_sub(rot_hand, dst_hand);
 
-        // Anchor first knuckle cleanly onto GTA VI's knuckle pivot (clamped to <= 3.5 cm shift
-        // from hand-transformed `src0` so palm skin stretches smoothly with zero tearing).
+        // Keep the thumb base (`Finger00`) rigidly anchored at `hand_src0` (`0 mm` step-off from
+        // `SKEL_*_Hand`) so the fleshy thumb-index web NEVER pinches into a V-cut! For fingers
+        // (`Index..Pinky`), clamp the proximal knuckle shift to `<= 1.0 cm` so fingers & rings
+        // align cleanly with GTA VI knuckles without creasing the palm web.
         let (_, src0, dst0) = chain[0];
         let tgt0 = v_add(dst0, hand_shift);
         let hand_src0 = hand_xf.apply_point(src0);
-        let mut cur_anchor = if match_pivots {
+        let mut cur_anchor = if match_pivots && !is_thumb {
             let diff = v_sub(tgt0, hand_src0);
             let d = v_len(diff);
-            if d > 0.035 && d > 1e-6 {
-                v_add(hand_src0, v_scale(diff, 0.035 / d))
+            if d > 0.010 && d > 1e-6 {
+                v_add(hand_src0, v_scale(diff, 0.010 / d))
             } else {
                 tgt0
             }
@@ -549,21 +551,25 @@ where
             hand_src0
         };
 
+        let max_angle = if is_thumb {
+            35.0 * (core::f32::consts::PI / 180.0)
+        } else {
+            55.0 * (core::f32::consts::PI / 180.0)
+        };
         for k in 0..(clen - 1) {
             let (jk, srck, dstk) = chain[k];
             let (_, src_next, dst_next) = chain[k + 1];
             let tgt_next = v_add(dst_next, hand_shift);
             let uk = v_sub(src_next, srck);
             let uk_rot = q_prev.rotate(uk);
-            let vk = if match_pivots {
+            let vk = if match_pivots && !(is_thumb && k == 0) {
                 v_sub(tgt_next, cur_anchor)
             } else {
                 v_sub(dst_next, dstk)
             };
-            let (qk_rel, _) =
-                quat_from_two_vectors_clamped(uk_rot, vk, 55.0 * (core::f32::consts::PI / 180.0));
+            let (qk_rel, _) = quat_from_two_vectors_clamped(uk_rot, vk, max_angle);
             let qk = qk_rel.mul(q_prev);
-            xforms[jk] = if match_pivots {
+            xforms[jk] = if match_pivots && !(is_thumb && k == 0) {
                 let (axis, s) = pivot_stretch(qk.rotate(uk), v_len(vk), v_len(uk));
                 BoneAffine::stretched(srck, cur_anchor, qk, axis, s, v_len(uk))
             } else {
@@ -581,11 +587,11 @@ where
         stats.rotated_joints += 1;
     };
 
-    for fids in L_FINGERS {
-        solve_finger_chain(nm::BONE_L_HAND, fids);
+    for (fi, fids) in L_FINGERS.into_iter().enumerate() {
+        solve_finger_chain(nm::BONE_L_HAND, fids, fi == 0);
     }
-    for fids in R_FINGERS {
-        solve_finger_chain(nm::BONE_R_HAND, fids);
+    for (fi, fids) in R_FINGERS.into_iter().enumerate() {
+        solve_finger_chain(nm::BONE_R_HAND, fids, fi == 0);
     }
 
     // Solve both leg chains (`Thigh -> Calf -> Foot`) rigidly around the avatar's own hip origin
@@ -1094,8 +1100,8 @@ mod tests {
         );
         assert!(stats.rotated_joints >= 6);
         assert!(
-            v_len(v_sub(pos[0], gta(f10).unwrap())) < 1e-3,
-            "proximal knuckle f10 should land on GTA VI pivot, got {:?}",
+            v_len(v_sub(pos[0], gta(f10).unwrap())) < 0.015,
+            "proximal knuckle f10 should align within <=10mm clamp of GTA VI pivot, got {:?}",
             pos[0]
         );
         assert!(
@@ -1141,7 +1147,7 @@ mod tests {
             gta2,
         );
         assert!(stats2.rotated_joints >= 6, "Finger11..13 chain must retarget all 3 phalanges");
-        assert!(v_len(v_sub(pos2[0], gta2(f11).unwrap())) < 1e-3);
+        assert!(v_len(v_sub(pos2[0], gta2(f11).unwrap())) < 0.015);
         assert!(v_len(v_sub(pos2[2], gta2(f13).unwrap())) < 1e-3);
     }
 }

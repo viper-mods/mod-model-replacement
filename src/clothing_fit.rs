@@ -563,6 +563,19 @@ where
     all_forearm_hand || all_head_neck
 }
 
+/// Returns `true` when a preserved vanilla clothing component's bone palette belongs exclusively
+/// to lower-leg / foot / toe bones (`SKEL_L_Calf`, `SKEL_R_Calf`, `SKEL_L_Foot`, `SKEL_R_Foot`,
+/// and their descendants — zero thigh/pelvis/spine/arm/head bones).
+///
+/// Matches GTA V/VI footwear components (`feet` slot: sneakers, boots, loafers, sandals) even
+/// when the drawable's quantized vertex buffer stores ankle-local Z coordinates (`z ≈ -0.15..0.0`).
+pub fn is_footwear_only_palette<F>(stock_pal: &[u32], mut is_calf_or_foot_bone: F) -> bool
+where
+    F: FnMut(u32) -> bool,
+{
+    !stock_pal.is_empty() && stock_pal.iter().all(|&bid| is_calf_or_foot_bone(bid))
+}
+
 /// Palette-aware vanilla toenail detector (static-hash wrapper around
 /// [`is_vanilla_toenail_component_with_skel`]).
 #[inline]
@@ -1957,9 +1970,14 @@ pub fn refit_clothing_geometry_ex(
                     break;
                 }
                 let mut nd = add3(cur[c], penetration_push_vec(n_vam, canon_nrm[c], push));
+                let max_out_p4b = if tight_conform && canon_pos[c][2] < 0.14 {
+                    MAX_TIGHT_PELVIS_REFIT
+                } else {
+                    MAX_REFIT_OUT
+                };
                 let dm2 = dot3(nd, nd);
-                if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
-                    let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+                if dm2 > max_out_p4b * max_out_p4b {
+                    let inv = max_out_p4b / sqrt_f32(dm2);
                     nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
                     cur[c] = nd;
                     break;
@@ -2207,9 +2225,9 @@ pub fn refit_clothing_geometry_ex(
             if let Some((q, n_vam, _dist)) = vam_body.closest_surface(p_cand, n, 0.026, 0.25) {
                 let signed_d = dot3(sub3(p_cand, q), n_vam);
                 let target = region_fabric_clearance(p_cand, n);
-                if signed_d > target && signed_d < 0.026 {
+                if signed_d > target + 0.0012 && signed_d < 0.026 {
                     let w = 1.0 - smoothstep(0.015, 0.026, signed_d);
-                    let pull = (signed_d - target) * w;
+                    let pull = ((signed_d - target) * w).min(0.012);
                     if pull > 1e-4 {
                         cur[c] = [
                             cur[c][0] - n_vam[0] * pull,

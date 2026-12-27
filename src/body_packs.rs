@@ -5743,6 +5743,7 @@ fn install_pack_on_ped(
         has_cloth: bool,
         is_toenail: bool,
         is_rigid_accessory: bool,
+        is_footwear: bool,
     }
     let wear_vanilla_clothing = crate::clothing_fit::wear_vanilla_clothing();
     let ankle_l: Option<[f32; 3]> = skeleton_bone_index(skel, joaat_lower("skel_l_foot"))
@@ -5794,6 +5795,8 @@ fn install_pack_on_ped(
         .map(|p| p[2]);
     let foot_l_bi = skeleton_bone_index(skel, nm::BONE_L_FOOT).map(|i| i as usize);
     let foot_r_bi = skeleton_bone_index(skel, nm::BONE_R_FOOT).map(|i| i as usize);
+    let calf_l_bi = skeleton_bone_index(skel, nm::BONE_L_CALF).map(|i| i as usize);
+    let calf_r_bi = skeleton_bone_index(skel, nm::BONE_R_CALF).map(|i| i as usize);
     let toe_l_bi = skeleton_bone_index(skel, nm::BONE_L_TOE0).map(|i| i as usize);
     let toe_r_bi = skeleton_bone_index(skel, nm::BONE_R_TOE0).map(|i| i as usize);
 
@@ -6226,6 +6229,19 @@ fn install_pack_on_ped(
                     stock_pal.len(),
                 );
             }
+            let is_footwear = !is_toenail
+                && !is_rigid_accessory
+                && crate::clothing_fit::is_footwear_only_palette(&stock_pal, |bid| {
+                    skeleton_bone_index(skel, bid)
+                        .map(|bi| {
+                            let bi = bi as usize;
+                            is_skel_bone_descendant(bi, &parents, calf_l_bi)
+                                || is_skel_bone_descendant(bi, &parents, calf_r_bi)
+                                || is_skel_bone_descendant(bi, &parents, foot_l_bi)
+                                || is_skel_bone_descendant(bi, &parents, foot_r_bi)
+                        })
+                        .unwrap_or(false)
+                });
             clothing_comps.push(ClothingCompInfo {
                 idx: i,
                 drw,
@@ -6235,6 +6251,7 @@ fn install_pack_on_ped(
                 has_cloth,
                 is_toenail,
                 is_rigid_accessory,
+                is_footwear,
             });
         }
         // Detect dedicated vanilla `has_skin` feet component for High-Heel Option A (keep vanilla
@@ -7819,6 +7836,7 @@ fn install_pack_on_ped(
         //    high-flow seam cracks!), detect high heels, and upload refitted VBs!
         let mut raw_shoe_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
         let mut opaque_shoe_pts: Vec<[f32; 3]> = Vec::new();
+        let mut closed_footwear_opaque_tris: usize = 0;
         let mut refitted_cloth_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
         let mut refitted_cloth_tris: Vec<[u32; 3]> = Vec::new();
 
@@ -8149,6 +8167,9 @@ fn install_pack_on_ped(
                         total_geom_cnt += 1;
                         if geom_opaque {
                             opaque_geom_cnt += 1;
+                            if cc.is_footwear {
+                                closed_footwear_opaque_tris += local_tris.len();
+                            }
                             if let Some(az) = ankle_z {
                                 for &bp in &comp_orig_pos[vert_start..vert_start + vn] {
                                     if bp[2].is_finite() && bp[2] <= az + 0.03 {
@@ -8460,7 +8481,8 @@ fn install_pack_on_ped(
                 ankle_l,
                 ankle_r,
                 &opaque_shoe_pts,
-            ) {
+            ) || closed_footwear_opaque_tris >= 2500
+            {
                 let (fmask, fc) =
                     crate::clothing_fit::compute_heel_foot_cull_mask(&pos_bind, &work_indices, az);
                 for (k, &fk) in tri_keep.iter_mut().zip(fmask.iter()) {
@@ -8468,7 +8490,7 @@ fn install_pack_on_ped(
                 }
                 heel_culled = fc;
                 viper::log!(
-                    "body_packs: clothing_fit: closed opaque flat shoes detected ({} shoe vert(s)) -> culled {heel_culled} VaM foot tri(s) below ankle_z={az:.3}",
+                    "body_packs: clothing_fit: closed opaque flat shoes detected (pts={}, fw_tris={closed_footwear_opaque_tris}) -> culled {heel_culled} VaM foot tri(s) below ankle_z={az:.3}",
                     opaque_shoe_pts.len(),
                 );
             } else if opaque_shoe_pts.len() >= 100 {
