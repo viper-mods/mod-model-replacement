@@ -1729,6 +1729,23 @@ fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
 }
 
 #[inline]
+fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn overhang_outward_normal(n: [f32; 3]) -> [f32; 3] {
+    if n[2] < -0.35 {
+        let horiz = [n[0], n[1], n[2] * 0.35];
+        if let Some(u) = norm3(horiz) {
+            return u;
+        }
+    }
+    n
+}
+
+#[inline]
 fn wendland_c2_f64(r: f64, support_r: f64) -> f64 {
     if r >= support_r {
         return 0.0;
@@ -2134,16 +2151,18 @@ pub fn refit_clothing_geometry_volumetric(
     let cn = canon_pos.len();
     let z_freeze = ankle_z.map(|az| az + 0.02);
     let mut def_pos: Vec<[f32; 3]> = Vec::with_capacity(cn);
-    let mut orig_outside: Vec<bool> = vec![true; cn];
+    // Smooth continuous vanilla-outside weight `w_van in [0.0, 1.0]` (NO binary cliff!):
+    // - Genuine tucked-in pockets (`sd_van < -28 mm`) smoothly ramp to `0.0` so they stay tucked.
+    // - Outer shells & slightly-compressed skirts (`sd_van >= -14 mm`) get full `1.0`.
+    let mut w_van: Vec<f32> = vec![1.0; cn];
 
-    // 2. Apply smooth volumetric Wendland C2 RBF + record whether each vertex was originally
-    //    outside `vanilla_body` (`sd_van > -4 mm`).
+    // 2. Apply smooth volumetric Wendland C2 RBF + compute smooth `w_van`.
     for ci in 0..cn {
         let p = canon_pos[ci];
         if let Some(zf) = z_freeze {
             if p[2] <= zf {
                 def_pos.push(p);
-                orig_outside[ci] = false;
+                w_van[ci] = 0.0;
                 continue;
             }
         }
@@ -2162,27 +2181,27 @@ pub fn refit_clothing_geometry_volumetric(
 
         if let Some((q_van, n_van, _)) = vanilla_body.closest_surface(p, [0.0; 3], 0.06, -2.0) {
             let sd_van = dot3(sub3(p, q_van), n_van);
-            if sd_van <= -0.004 {
-                orig_outside[ci] = false;
-            }
+            w_van[ci] = smoothstep_f32(-0.028, -0.014, sd_van);
         }
     }
 
-    // 3. Vanilla-outside-gated post-RBF outer-SDF safety floor (`+2.5 mm` minimum clearance)
-    //    with 2 gentle graph-diffusion passes so residual pushes stay completely smooth.
-    const CLEARANCE_M: f32 = 0.0025;
+    // 3. Smoothly-gated post-RBF outer-SDF safety floor (`+3.5 mm` minimum clearance, `55 mm`
+    //    search radius for fuller glutes/busts) with 4 continuous graph-diffusion passes (NO
+    //    binary zero-clamping of neighbors -> zero g-string front-edge creases!).
+    const CLEARANCE_M: f32 = 0.0035;
     let mut push_vec: Vec<[f32; 3]> = vec![[0.0; 3]; cn];
     let mut any_push = false;
     for ci in 0..cn {
-        if !orig_outside[ci] {
+        if w_van[ci] <= 0.02 {
             continue;
         }
         let p = def_pos[ci];
-        if let Some((q_vam, n_vam, _)) = vam_body.closest_surface(p, [0.0; 3], 0.04, -2.0) {
+        if let Some((q_vam, n_vam, _)) = vam_body.closest_surface(p, [0.0; 3], 0.055, -2.0) {
             let sd_vam = dot3(sub3(p, q_vam), n_vam);
             if sd_vam < CLEARANCE_M {
-                let deficit = (CLEARANCE_M - sd_vam).clamp(0.0, 0.025);
-                push_vec[ci] = scale3(n_vam, deficit);
+                let deficit = (CLEARANCE_M - sd_vam).clamp(0.0, 0.040) * w_van[ci];
+                let push_dir = overhang_outward_normal(n_vam);
+                push_vec[ci] = scale3(push_dir, deficit);
                 any_push = true;
             }
         }
@@ -2192,7 +2211,7 @@ pub fn refit_clothing_geometry_volumetric(
         let mut adj_sum: Vec<[f32; 3]> = vec![[0.0; 3]; cn];
         let mut adj_cnt: Vec<u32> = vec![0; cn];
         let mut next_push: Vec<[f32; 3]> = vec![[0.0; 3]; cn];
-        for _ in 0..2 {
+        for _ in 0..4 {
             for v in &mut adj_sum {
                 *v = [0.0; 3];
             }
@@ -2216,17 +2235,13 @@ pub fn refit_clothing_geometry_volumetric(
                 }
             }
             for ci in 0..cn {
-                if !orig_outside[ci] {
-                    next_push[ci] = [0.0; 3];
-                    continue;
-                }
                 if adj_cnt[ci] > 0 {
                     let inv = 1.0 / (adj_cnt[ci] as f32);
                     let avg = scale3(adj_sum[ci], inv);
                     next_push[ci] = [
-                        0.65 * push_vec[ci][0] + 0.35 * avg[0],
-                        0.65 * push_vec[ci][1] + 0.35 * avg[1],
-                        0.65 * push_vec[ci][2] + 0.35 * avg[2],
+                        0.55 * push_vec[ci][0] + 0.45 * avg[0],
+                        0.55 * push_vec[ci][1] + 0.45 * avg[1],
+                        0.55 * push_vec[ci][2] + 0.45 * avg[2],
                     ];
                 } else {
                     next_push[ci] = push_vec[ci];
@@ -2234,17 +2249,18 @@ pub fn refit_clothing_geometry_volumetric(
             }
             core::mem::swap(&mut push_vec, &mut next_push);
         }
-        // Final hard clearance check on still-penetrating originally-outside vertices.
+        // Final hard clearance check on still-penetrating outer-shell vertices (`w_van > 0.5`).
         for ci in 0..cn {
-            if !orig_outside[ci] {
+            if w_van[ci] <= 0.5 {
                 continue;
             }
             let p_tmp = add3(def_pos[ci], push_vec[ci]);
-            if let Some((q_vam, n_vam, _)) = vam_body.closest_surface(p_tmp, [0.0; 3], 0.04, -2.0) {
+            if let Some((q_vam, n_vam, _)) = vam_body.closest_surface(p_tmp, [0.0; 3], 0.055, -2.0) {
                 let sd2 = dot3(sub3(p_tmp, q_vam), n_vam);
-                if sd2 < CLEARANCE_M * 0.8 {
-                    let rem = (CLEARANCE_M - sd2).clamp(0.0, 0.020);
-                    push_vec[ci] = add3(push_vec[ci], scale3(n_vam, rem));
+                if sd2 < CLEARANCE_M * 0.85 {
+                    let rem = (CLEARANCE_M - sd2).clamp(0.0, 0.025);
+                    let push_dir = overhang_outward_normal(n_vam);
+                    push_vec[ci] = add3(push_vec[ci], scale3(push_dir, rem));
                 }
             }
         }
@@ -5836,6 +5852,13 @@ mod tests {
                 out[2][1],
                 out[1][1]
             );
+            // Smoothstep ramp & downward overhang outward bias checks:
+            assert_eq!(smoothstep_f32(-0.028, -0.014, -0.030), 0.0);
+            assert_eq!(smoothstep_f32(-0.028, -0.014, -0.012), 1.0);
+            let mid = smoothstep_f32(-0.028, -0.014, -0.021);
+            assert!((mid - 0.5).abs() < 1e-4, "smoothstep midpoint must be 0.5, got {mid}");
+            let ov = overhang_outward_normal([0.0, 0.707, -0.707]);
+            assert!(ov[1] > 0.90 && ov[2] > -0.45, "lower-glute overhang must bias radially outward, got {ov:?}");
         }
 
         // 2. Clothed breast-to-spine lock: remaps BM/SEC/MH breast bones onto SKEL_Spine3,

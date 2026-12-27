@@ -8635,8 +8635,16 @@ fn install_pack_on_ped(
             if let Some(hdet) =
                 crate::clothing_fit::detect_high_heels(&pos_bind, ankle_l, ankle_r, &raw_shoe_samples)
             {
-                if has_kept_vanilla_feet {
-                    high_heels_active = true;
+                let is_closed_heel = closed_footwear_opaque_tris >= 2500
+                    || crate::clothing_fit::detect_closed_flat_shoes(
+                        ankle_l,
+                        ankle_r,
+                        &opaque_shoe_pts,
+                    );
+                if has_kept_vanilla_feet || is_closed_heel {
+                    if has_kept_vanilla_feet {
+                        high_heels_active = true;
+                    }
                     let (hmask, hc) =
                         crate::clothing_fit::compute_heel_foot_cull_mask(&pos_bind, &work_indices, az);
                     for (k, &hk) in tri_keep.iter_mut().zip(hmask.iter()) {
@@ -8644,10 +8652,11 @@ fn install_pack_on_ped(
                     }
                     heel_culled = hc;
                     viper::log!(
-                        "body_packs: clothing_fit: high-heel Option A active (drop L={:.1}mm R={:.1}mm) -> culled {heel_culled} VaM foot tri(s), keeping dedicated vanilla feet {:?} + toenails",
+                        "body_packs: clothing_fit: high-heel foot cull active (vanilla_feet={}, closed_heel={}, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm) -> culled {heel_culled} VaM foot tri(s)",
+                        has_kept_vanilla_feet,
+                        is_closed_heel,
                         hdet.left_drop_mm,
                         hdet.right_drop_mm,
-                        vanilla_feet_comps,
                     );
                 } else {
                     let posed = crate::clothing_fit::pose_vam_feet_for_high_heels(
@@ -8658,7 +8667,7 @@ fn install_pack_on_ped(
                         hdet,
                     );
                     viper::log!(
-                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (no dedicated vanilla feet comp; drop L={:.1}mm R={:.1}mm) -> posed {posed} VaM foot vert(s), feet kept visible",
+                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (open strappy heels; drop L={:.1}mm R={:.1}mm) -> posed {posed} VaM foot vert(s), feet kept visible",
                         hdet.left_drop_mm,
                         hdet.right_drop_mm,
                     );
