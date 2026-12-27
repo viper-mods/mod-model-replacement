@@ -7867,6 +7867,19 @@ fn install_pack_on_ped(
             vam_skin_bones,
             vam_skin_weights,
         );
+        let volumetric_field = crate::clothing_fit::VolumetricClothingField::build(
+            &van_pos,
+            &van_nrm,
+            &vam_body_grid,
+            ankle_z,
+        );
+        if let Some(ref vf) = volumetric_field {
+            viper::log!(
+                "body_packs: clothing_fit: built Wendland C2 volumetric RBF field (M={} pts, max_ctrl_d={:.1}mm)",
+                vf.len(),
+                vf.max_ctrl_disp_mm,
+            );
+        }
 
         let mut dump_ctx: Option<(u32, String, Vec<crate::clothing_fit::ClothingDumpCompMeta>)> =
             if DUMP_CLOTHING_NEXT_INSTALL.swap(false, core::sync::atomic::Ordering::AcqRel) {
@@ -8304,15 +8317,27 @@ fn install_pack_on_ped(
                         comp_joint_tris.len(),
                     );
                 dump_tight_conform = tight_conform;
-                let (comp_refitted_pos, rstats) = crate::clothing_fit::refit_clothing_geometry_ex(
-                    &comp_orig_pos,
-                    &comp_orig_nrm,
-                    &comp_joint_tris,
-                    &vanilla_body_grid,
-                    &vam_body_grid,
-                    ankle_z,
-                    tight_conform,
-                );
+                let (comp_refitted_pos, rstats) = if let Some(ref vf) = volumetric_field {
+                    crate::clothing_fit::refit_clothing_geometry_volumetric(
+                        &comp_orig_pos,
+                        &comp_orig_nrm,
+                        &comp_joint_tris,
+                        &vanilla_body_grid,
+                        &vam_body_grid,
+                        vf,
+                        ankle_z,
+                    )
+                } else {
+                    crate::clothing_fit::refit_clothing_geometry_ex(
+                        &comp_orig_pos,
+                        &comp_orig_nrm,
+                        &comp_joint_tris,
+                        &vanilla_body_grid,
+                        &vam_body_grid,
+                        ankle_z,
+                        tight_conform,
+                    )
+                };
                 if dump_ctx.is_some() {
                     dump_refitted_pos = Some(comp_refitted_pos.clone());
                 }
