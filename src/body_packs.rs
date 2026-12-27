@@ -3480,10 +3480,13 @@ impl WatchdogState {
             self.pending_since_ms = 0;
             return WatchdogDecision::Healthy;
         }
-        // When an active swap sees an outfit signature change (e.g. `undress` / `vi_body` rebuild),
-        // debounce until `cur_sig` stays stable for `OUTFIT_SETTLE_MS` so multi-frame outfit
-        // rebuilds finish before we tear down & re-install.
-        if swap_present && swap_live && cur_sig != self.last_sig {
+        // When an active swap sees an outfit signature change (e.g. `undress` / `vi_body` /
+        // Appearance Menu rebuild), ALWAYS debounce until `cur_sig` stays stable for
+        // `OUTFIT_SETTLE_MS` — even if `CPedRenderData` already reallocated (`swap_live == false`)
+        // — so multi-frame outfit rebuilds finish cleanly with ONE rebind instead of 2–3 flashes!
+        // Same-outfit `CPedRenderData` reallocations (`cur_sig == self.last_sig && !swap_live`)
+        // bypass this debounce and rebind on Frame 0 (0 ms delay).
+        if swap_present && cur_sig != self.last_sig {
             if cur_sig == 0 {
                 self.pending_sig = 0;
                 self.pending_since_ms = 0;
@@ -6950,6 +6953,14 @@ fn install_pack_on_ped(
     let clothing_sig: u64 = if wear_vanilla_clothing {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for cc in &clothing_comps {
+            for b in (cc.idx as u32).to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            for b in (cc.drw as u64).to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
             for b in cc.vert_cap.to_le_bytes() {
                 h ^= b as u64;
                 h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -9797,10 +9808,12 @@ fn install_pack_on_ped(
     ];
 
     let cur_body_mesh_hash = hash_built_parts_mesh(&built_parts);
-    let can_reuse_sga = reusable_sga.as_ref().is_some_and(|pool| {
-        (pool.key == build_key || pool.body_mesh_hash == cur_body_mesh_hash)
-            && pool.bufs.len() == built_parts.len()
-    });
+    // Strict `pool.key == build_key` guard: NEVER reuse a previous outfit's VRAM `(vb_sga, md_sga)`
+    // across a different outfit's `build_key` (same VB byte length can still have different bone
+    // indices / skinning weights when changing bottoms!).
+    let can_reuse_sga = reusable_sga
+        .as_ref()
+        .is_some_and(|pool| pool.key == build_key && pool.bufs.len() == built_parts.len());
     let mut reused_sga_count = 0usize;
 
     for (bi, b) in built_parts.iter().enumerate() {
@@ -15037,6 +15050,18 @@ mod tests {
         wd.note_success(sig_a, false);
         assert_eq!(wd.reapply_count, 0);
         assert_eq!(wd.evaluate(true, true, sig_a, 1100), WatchdogDecision::Healthy);
+        // Same-outfit `CPedRenderData` reallocation (`swap_live == false`, `cur_sig == last_sig`)
+        // MUST rebind immediately on Frame 0 (0 ms delay, bypassing OUTFIT_SETTLE_MS)!
+        assert_eq!(wd.evaluate(true, false, sig_a, 1105), WatchdogDecision::RebindNow);
+        wd.note_success(sig_a, true);
+        // Outfit change (`cur_sig != last_sig`) MUST still debounce `OUTFIT_SETTLE_MS` even when
+        // `CPedRenderData` reallocated (`swap_live == false`) so multi-step outfit swaps don't flash!
+        assert_eq!(wd.evaluate(true, false, sig_b, 1200), WatchdogDecision::BackoffWait);
+        assert_eq!(wd.evaluate(true, false, sig_b, 1200 + OUTFIT_SETTLE_MS - 1), WatchdogDecision::BackoffWait);
+        assert_eq!(wd.evaluate(true, false, sig_b, 1200 + OUTFIT_SETTLE_MS), WatchdogDecision::RebindNow);
+        wd.note_success(sig_b, true);
+        wd.last_sig = sig_a;
+        wd.reapply_count = 0;
 
         // Outfit change updates drawable signature -> debounces until stable for OUTFIT_SETTLE_MS!
         assert_eq!(wd.evaluate(true, true, sig_b, 1200), WatchdogDecision::BackoffWait);
