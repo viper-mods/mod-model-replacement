@@ -85,13 +85,21 @@ pub fn cycle_skin_mode() -> SkinMode {
 /// RAGE9 `ch0` 64-bit packed position `axis_sel` (`header_u32[27]`) permutation table:
 /// maps quantized lanes `(a, b, c)` -> bind-space `[X, Y, Z]`, matching `mesh_verify.py` and the
 /// live GTA VI RAGE9 vertex shader across all 6 axis permutations.
+/// RAGE9 `axis_sel` (`header_u32[27]`) lane-to-bind-axis permutations (`c = axis_sel % 3` selects
+/// which bind axis `0=X, 1=Y, 2=Z` gets the 16-bit lane `c`, while `a` and `b` get 24-bit lanes):
+/// - `0`: `a->Z, b->Y, c->X` (shortest axis = X)
+/// - `1`: `a->Z, b->X, c->Y` (shortest axis = Y — most torso/leg meshes)
+/// - `2`: `a->X, b->Y, c->Z` (shortest axis = Z — Converse shoes, White tube skirt 9, thongs/g-strings, neck/pelvis!)
+/// - `3`: `a->Y, b->Z, c->X` (`a/b` swapped variant of `0`)
+/// - `4`: `a->X, b->Z, c->Y` (`a/b` swapped variant of `1`)
+/// - `5`: `a->Y, b->X, c->Z` (`a/b` swapped variant of `2`)
 pub const RAGE9_AXES: [[usize; 3]; 6] = [
     [2, 1, 0], // axis_sel = 0: a->Z, b->Y, c->X
     [2, 0, 1], // axis_sel = 1: a->Z, b->X, c->Y
-    [1, 2, 0], // axis_sel = 2: a->Y, b->Z, c->X
-    [1, 0, 2], // axis_sel = 3: a->Y, b->X, c->Z
+    [0, 1, 2], // axis_sel = 2: a->X, b->Y, c->Z
+    [1, 2, 0], // axis_sel = 3: a->Y, b->Z, c->X
     [0, 2, 1], // axis_sel = 4: a->X, b->Z, c->Y
-    [0, 1, 2], // axis_sel = 5: a->X, b->Y, c->Z
+    [1, 0, 2], // axis_sel = 5: a->Y, b->X, c->Z
 ];
 
 /// Decodes one RAGE9 `ch0` 64-bit quantized vertex directly into bind-space `[X, Y, Z]` using
@@ -3682,12 +3690,12 @@ mod tests {
         let v1 = lo[1] + b as f32 * sc[1]; // 0.6
         let v2 = lo[2] + c as f32 * sc[2]; // 1.2
         let expected = [
-            [v2, v1, v0], // 0: (2,1,0)
-            [v1, v2, v0], // 1: (2,0,1)
-            [v2, v0, v1], // 2: (1,2,0)
-            [v1, v0, v2], // 3: (1,0,2)
-            [v0, v2, v1], // 4: (0,2,1)
-            [v0, v1, v2], // 5: (0,1,2)
+            [v2, v1, v0], // 0: (2,1,0) — c=X
+            [v1, v2, v0], // 1: (2,0,1) — c=Y
+            [v0, v1, v2], // 2: (0,1,2) — c=Z (Converse shoes, White tube skirt 9, thongs)
+            [v2, v0, v1], // 3: (1,2,0) — c=X (a/b swapped)
+            [v0, v2, v1], // 4: (0,2,1) — c=Y (a/b swapped)
+            [v1, v0, v2], // 5: (1,0,2) — c=Z (a/b swapped)
         ];
         for (asel, exp) in expected.iter().enumerate() {
             let got = decode_rage9_position_bind(w0, w1, lo, sc, asel as u32);

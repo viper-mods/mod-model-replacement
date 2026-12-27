@@ -70,6 +70,39 @@ const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
 const MAX_PED_COMPS: usize = 64;
 
+static DUMP_CLOTHING_NEXT_INSTALL: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static DUMP_NOTIFY_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static LAST_DUMP_OUTFIT_ID: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+static LAST_DUMP_COMP_COUNT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+fn clothing_dump_root_dir(source_dir: &str) -> Option<String> {
+    let clean = source_dir.replace('/', "\\");
+    let lower = clean.to_ascii_lowercase();
+    if let Some(pos) = lower.find("\\body_packs") {
+        let base = clean[..pos].trim_end_matches('\\');
+        if !base.is_empty() {
+            return Some(format!("{base}\\model_replacement_dumps"));
+        }
+    }
+    if let Some(appdata) = win_fs::viper_appdata_dir() {
+        let base = appdata.trim_end_matches('\\');
+        if !base.is_empty() {
+            return Some(format!("{base}\\mods\\model_replacement_dumps"));
+        }
+    }
+    None
+}
+
+fn write_dump_file(dir: &str, filename: &str, bytes: &[u8]) -> bool {
+    let dir_u16 = dir_to_u16_with_slash(dir);
+    let wp = WidePath::join(&[&dir_u16], filename);
+    viper_rt::sys::write_file_atomic(&wp, bytes)
+}
+
 /// GTA VI 32-bit lowercase Jenkins one-at-a-time bone/asset hash (`joaat_lower`).
 pub const fn joaat_lower(s: &str) -> u32 {
     let b = s.as_bytes();
@@ -5739,6 +5772,7 @@ fn install_pack_on_ped(
         drw: usize,
         sg: usize,
         vert_cap: u32,
+        stock_pal: Vec<u32>,
         stock_pal_hash: u64,
         has_cloth: bool,
         is_toenail: bool,
@@ -6248,6 +6282,7 @@ fn install_pack_on_ped(
                 sg: sgs.first().copied().unwrap_or(0),
                 vert_cap,
                 stock_pal_hash: fnv1a_u32s(&stock_pal),
+                stock_pal: stock_pal.clone(),
                 has_cloth,
                 is_toenail,
                 is_rigid_accessory,
@@ -6565,6 +6600,8 @@ fn install_pack_on_ped(
         loaded.custom_mask_hash = live_custom_mask_hash;
     }
 
+    let dump_this_install =
+        DUMP_CLOTHING_NEXT_INSTALL.load(core::sync::atomic::Ordering::Acquire);
     let cached_hit: Option<(
         Vec<BuiltPart>,
         ([f32; 3], [f32; 3]),
@@ -6577,7 +6614,7 @@ fn install_pack_on_ped(
     )> = loaded
         .cached_build
         .as_ref()
-        .filter(|cb| cb.key == build_key)
+        .filter(|cb| !dump_this_install && cb.key == build_key)
         .map(|cb| {
             let parts: Vec<BuiltPart> = cb.built_parts.iter().map(BuiltPart::clone_part).collect();
             (
@@ -7830,6 +7867,65 @@ fn install_pack_on_ped(
             vam_skin_bones,
             vam_skin_weights,
         );
+        let volumetric_field = crate::clothing_fit::VolumetricClothingField::build(
+            &van_pos,
+            &van_nrm,
+            &vam_body_grid,
+            ankle_z,
+        );
+        if let Some(ref vf) = volumetric_field {
+            viper::log!(
+                "body_packs: clothing_fit: built Wendland C2 volumetric RBF field (M={} pts, max_ctrl_d={:.1}mm)",
+                vf.len(),
+                vf.max_ctrl_disp_mm,
+            );
+        }
+
+        let mut dump_ctx: Option<(u32, String, Vec<crate::clothing_fit::ClothingDumpCompMeta>)> =
+            if DUMP_CLOTHING_NEXT_INSTALL.swap(false, core::sync::atomic::Ordering::AcqRel) {
+                if let Some(root) = clothing_dump_root_dir(&loaded.source_dir) {
+                    win_fs::ensure_dir(&root);
+                    let existing_owned: Vec<String> = win_fs::list_dir_str(&root)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|e| e.is_dir)
+                        .map(|e| e.name)
+                        .collect();
+                    let existing_refs: Vec<&str> =
+                        existing_owned.iter().map(|s| s.as_str()).collect();
+                    let outfit_id = crate::clothing_fit::next_outfit_dump_index(&existing_refs);
+                    let out_dir = format!("{root}\\outfit_{outfit_id:03}");
+                    if win_fs::ensure_dir(&out_dir) {
+                        let van_obj = crate::clothing_fit::serialize_mesh_obj(
+                            "vanilla_body",
+                            &van_pos,
+                            &van_nrm,
+                            &van_tris,
+                        );
+                        let _ = write_dump_file(&out_dir, "vanilla_body.obj", &van_obj);
+                        let vam_tris: Vec<[u32; 3]> = vam_grid_indices
+                            .chunks_exact(3)
+                            .map(|c| [c[0], c[1], c[2]])
+                            .collect();
+                        let vam_obj = crate::clothing_fit::serialize_mesh_obj(
+                            "vam_body",
+                            &pos_bind,
+                            &nvs,
+                            &vam_tris,
+                        );
+                        let _ = write_dump_file(&out_dir, "vam_body.obj", &vam_obj);
+                        Some((outfit_id, out_dir, Vec::new()))
+                    } else {
+                        viper::log!("body_packs: clothing_dump: failed to create '{out_dir}'");
+                        None
+                    }
+                } else {
+                    viper::log!("body_packs: clothing_dump: could not resolve dump root directory");
+                    None
+                }
+            } else {
+                None
+            };
 
         // 2. Decode ALL geometries of each kept non-toenail clothing component, refit each
         //    component JOINTLY across all `(mi, gi)` sub-meshes (eliminating multi-geom &
@@ -7980,9 +8076,12 @@ fn install_pack_on_ped(
         };
 
         for cc in &clothing_comps {
-            if cc.is_toenail || cc.is_rigid_accessory {
+            let skip_refit_for_comp = cc.is_toenail || cc.is_rigid_accessory;
+            if skip_refit_for_comp && dump_ctx.is_none() {
                 continue;
             }
+            let mut dump_tight_conform = false;
+            let mut dump_refitted_pos: Option<Vec<[f32; 3]>> = None;
             let bmask0 = try_read::<u32>(cc.drw + nm::DRAWABLE_BUCKET_MASKS).unwrap_or(0);
             let mut opaque_geom_cnt = 0usize;
             let mut total_geom_cnt = 0usize;
@@ -8208,7 +8307,7 @@ fn install_pack_on_ped(
             // Refit ALL geometries of this component JOINTLY so every shared boundary vertex
             // across `grmGeometry` sub-meshes receives bit-identical displacement, 360-degree
             // Laplacian smoothing, and seamless lighting normals!
-            if !decoded_geoms.is_empty() {
+            if !decoded_geoms.is_empty() && !skip_refit_for_comp {
                 // Enable snug skin-hugging conform for sheer/fishnet tights (`opaque_geom_cnt == 0`)
                 // and small intimate underwear (g-strings, thongs, panties, bikini bottoms) so they
                 // never float 5–10 mm off the thighs/pelvis like a puffy cage!
@@ -8217,15 +8316,31 @@ fn install_pack_on_ped(
                         &comp_orig_pos,
                         comp_joint_tris.len(),
                     );
-                let (comp_refitted_pos, rstats) = crate::clothing_fit::refit_clothing_geometry_ex(
-                    &comp_orig_pos,
-                    &comp_orig_nrm,
-                    &comp_joint_tris,
-                    &vanilla_body_grid,
-                    &vam_body_grid,
-                    ankle_z,
-                    tight_conform,
-                );
+                dump_tight_conform = tight_conform;
+                let (comp_refitted_pos, rstats) = if let Some(ref vf) = volumetric_field {
+                    crate::clothing_fit::refit_clothing_geometry_volumetric(
+                        &comp_orig_pos,
+                        &comp_orig_nrm,
+                        &comp_joint_tris,
+                        &vanilla_body_grid,
+                        &vam_body_grid,
+                        vf,
+                        ankle_z,
+                    )
+                } else {
+                    crate::clothing_fit::refit_clothing_geometry_ex(
+                        &comp_orig_pos,
+                        &comp_orig_nrm,
+                        &comp_joint_tris,
+                        &vanilla_body_grid,
+                        &vam_body_grid,
+                        ankle_z,
+                        tight_conform,
+                    )
+                };
+                if dump_ctx.is_some() {
+                    dump_refitted_pos = Some(comp_refitted_pos.clone());
+                }
                 comp_attempted_moved = rstats.moved_verts;
                 let joint_nrm_field = if can_clone_drawable && rstats.moved_verts > 0 {
                     Some(crate::clothing_fit::JointNormalField::build(
@@ -8346,7 +8461,8 @@ fn install_pack_on_ped(
                 }
             }
 
-            if !comp_geoms_refit.is_empty() {
+            let comp_was_refitted = !comp_geoms_refit.is_empty();
+            if comp_was_refitted {
                 let covers_chest =
                     crate::clothing_fit::garment_covers_front_chest(&comp_orig_pos);
                 let pal_has_breast = decoded_geoms.iter().any(|dg| {
@@ -8378,12 +8494,12 @@ fn install_pack_on_ped(
                 } else {
                     0.0
                 };
-                let (st16_0, fmt16_0, st20_0) = decoded_geoms
+                let (st16_0, fmt16_0, st20_0, asel_0) = decoded_geoms
                     .first()
-                    .map(|g| (g.st16, g.fmt16, g.st20))
-                    .unwrap_or((0, 0, 0));
+                    .map(|g| (g.st16, g.fmt16, g.st20, g.axis_sel))
+                    .unwrap_or((0, 0, 0, 0));
                 viper::log!(
-                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), opaque_geoms={opaque_geom_cnt}/{total_geom_cnt}, has_cloth={}, bmask={bmask0:#x}, y={y_lo:.3}..{y_hi:.3}->{y_after_lo:.3}..{y_after_hi:.3}, vam_y={vam_chest_y:.3}, z={z_lo:.2}..{z_hi:.2}, breast_lock={lock_breast}, st16={st16_0}/f{fmt16_0}/st20={st20_0}, moved={}v, nrm_upd={}, w_copy={}/{}(skip={comp_w_skipped}), out_max={:.1}mm, in_max={:.1}mm)",
+                    "body_packs: clothing_fit: refit comp[{}] ({} geom(s), opaque_geoms={opaque_geom_cnt}/{total_geom_cnt}, has_cloth={}, bmask={bmask0:#x}, asel={asel_0}, y={y_lo:.3}..{y_hi:.3}->{y_after_lo:.3}..{y_after_hi:.3}, vam_y={vam_chest_y:.3}, z={z_lo:.2}..{z_hi:.2}, breast_lock={lock_breast}, st16={st16_0}/f{fmt16_0}/st20={st20_0}, moved={}v, nrm_upd={}, w_copy={}/{}(skip={comp_w_skipped}), out_max={:.1}mm, in_max={:.1}mm)",
                     cc.idx,
                     comp_geoms_refit.len(),
                     cc.has_cloth,
@@ -8431,6 +8547,76 @@ fn install_pack_on_ped(
                     comp_cull_tris.len(),
                 );
             }
+
+            if let Some((_, ref out_dir, ref mut dump_comps)) = dump_ctx {
+                if !comp_orig_pos.is_empty() {
+                    let orig_name = format!("comp_{:02}_orig.obj", cc.idx);
+                    let orig_obj = crate::clothing_fit::serialize_mesh_obj(
+                        &format!("comp_{:02}_orig", cc.idx),
+                        &comp_orig_pos,
+                        &comp_orig_nrm,
+                        &comp_joint_tris,
+                    );
+                    let _ = write_dump_file(out_dir, &orig_name, &orig_obj);
+                }
+                if let Some(ref refit_pos) = dump_refitted_pos {
+                    if comp_was_refitted {
+                        let refit_name = format!("comp_{:02}_refit.obj", cc.idx);
+                        let refit_obj = crate::clothing_fit::serialize_mesh_obj(
+                            &format!("comp_{:02}_refit", cc.idx),
+                            refit_pos,
+                            &comp_orig_nrm,
+                            &comp_joint_tris,
+                        );
+                        let _ = write_dump_file(out_dir, &refit_name, &refit_obj);
+                    }
+                }
+                dump_comps.push(crate::clothing_fit::ClothingDumpCompMeta {
+                    comp_idx: cc.idx,
+                    vert_count: comp_orig_pos.len(),
+                    tri_count: comp_joint_tris.len(),
+                    opaque_geoms: opaque_geom_cnt,
+                    total_geoms: total_geom_cnt,
+                    bmask: bmask0,
+                    is_toenail: cc.is_toenail,
+                    is_rigid_accessory: cc.is_rigid_accessory,
+                    is_footwear: cc.is_footwear,
+                    tight_conform: dump_tight_conform,
+                    refitted: comp_was_refitted,
+                    out_max_mm: comp_out_mm,
+                    in_max_mm: comp_in_mm,
+                    stock_pal: cc.stock_pal.clone(),
+                });
+            }
+        }
+
+        if let Some((outfit_id, out_dir, dump_comps)) = dump_ctx {
+            let meta_json = crate::clothing_fit::serialize_dump_meta_json(
+                outfit_id,
+                &loaded.folder_name,
+                &loaded.folder_name,
+                ankle_l,
+                ankle_r,
+                ankle_z,
+                van_pos.len(),
+                van_tris.len(),
+                pos_bind.len(),
+                vam_grid_indices.len() / 3,
+                &dump_comps,
+            );
+            let _ = write_dump_file(&out_dir, "meta.json", &meta_json);
+            LAST_DUMP_OUTFIT_ID.store(outfit_id, core::sync::atomic::Ordering::Release);
+            LAST_DUMP_COMP_COUNT
+                .store(dump_comps.len() as u32, core::sync::atomic::Ordering::Release);
+            DUMP_NOTIFY_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            viper::log!(
+                "body_packs: clothing_dump: saved outfit_{outfit_id:03} ({} garments, van={}v/{}t, vam={}v/{}t) -> {out_dir}",
+                dump_comps.len(),
+                van_pos.len(),
+                van_tris.len(),
+                pos_bind.len(),
+                vam_grid_indices.len() / 3,
+            );
         }
 
         // 3. High-Heel Handling:
@@ -8449,8 +8635,16 @@ fn install_pack_on_ped(
             if let Some(hdet) =
                 crate::clothing_fit::detect_high_heels(&pos_bind, ankle_l, ankle_r, &raw_shoe_samples)
             {
-                if has_kept_vanilla_feet {
-                    high_heels_active = true;
+                let is_closed_heel = closed_footwear_opaque_tris >= 2500
+                    || crate::clothing_fit::detect_closed_flat_shoes(
+                        ankle_l,
+                        ankle_r,
+                        &opaque_shoe_pts,
+                    );
+                if has_kept_vanilla_feet || is_closed_heel {
+                    if has_kept_vanilla_feet {
+                        high_heels_active = true;
+                    }
                     let (hmask, hc) =
                         crate::clothing_fit::compute_heel_foot_cull_mask(&pos_bind, &work_indices, az);
                     for (k, &hk) in tri_keep.iter_mut().zip(hmask.iter()) {
@@ -8458,10 +8652,11 @@ fn install_pack_on_ped(
                     }
                     heel_culled = hc;
                     viper::log!(
-                        "body_packs: clothing_fit: high-heel Option A active (drop L={:.1}mm R={:.1}mm) -> culled {heel_culled} VaM foot tri(s), keeping dedicated vanilla feet {:?} + toenails",
+                        "body_packs: clothing_fit: high-heel foot cull active (vanilla_feet={}, closed_heel={}, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm) -> culled {heel_culled} VaM foot tri(s)",
+                        has_kept_vanilla_feet,
+                        is_closed_heel,
                         hdet.left_drop_mm,
                         hdet.right_drop_mm,
-                        vanilla_feet_comps,
                     );
                 } else {
                     let posed = crate::clothing_fit::pose_vam_feet_for_high_heels(
@@ -8472,7 +8667,7 @@ fn install_pack_on_ped(
                         hdet,
                     );
                     viper::log!(
-                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (no dedicated vanilla feet comp; drop L={:.1}mm R={:.1}mm) -> posed {posed} VaM foot vert(s), feet kept visible",
+                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (open strappy heels; drop L={:.1}mm R={:.1}mm) -> posed {posed} VaM foot vert(s), feet kept visible",
                         hdet.left_drop_mm,
                         hdet.right_drop_mm,
                     );
@@ -12328,6 +12523,32 @@ impl BodyPackManager {
         next
     }
 
+    /// Triggers a 1-button offline clothing test-set snapshot (`mods\model_replacement_dumps\outfit_NNN\`)
+    /// on the next re-install tick, capturing `vanilla_body.obj`, `vam_body.obj`, `meta.json`,
+    /// and pre-/post-refit `.obj` meshes for every active clothing component.
+    pub fn request_clothing_test_dump(&mut self) -> Result<&'static str, &'static str> {
+        let has_active = self.slots.iter().flatten().any(|s| s.swap.is_some());
+        if !has_active {
+            return Err("Apply a Body Pack first!");
+        }
+        if !crate::clothing_fit::wear_vanilla_clothing() {
+            return Err("Enable 'Wear Vanilla Clothing' first!");
+        }
+        DUMP_CLOTHING_NEXT_INSTALL.store(true, core::sync::atomic::Ordering::Release);
+        for slot in self.slots.iter_mut().flatten() {
+            if let Some(mut swap) = slot.swap.take() {
+                let ped_addr = swap.ped_addr;
+                swap.restore_for_ped(None);
+                self.pending_bus_events.push((ped_addr, false));
+            }
+            slot.watchdog.last_sig = 0;
+            slot.watchdog.consecutive_failures = 0;
+            slot.watchdog.last_failed_sig = 0;
+        }
+        viper::log!("body_packs: clothing_dump: queued snapshot for next install");
+        Ok("Dumping clothing test set...")
+    }
+
     /// Switches `Skin Source Mode` (`VaM Skin` <-> `Vanilla Skin (Hybrid)`) and immediately
     /// restores any active swap so the next tick cleanly re-installs in the new mode.
     pub fn set_skin_mode_and_reapply(&mut self, mode: crate::vanilla_skin::SkinMode) {
@@ -13090,6 +13311,13 @@ impl BodyPackManager {
 
     /// Per-frame 100 ms throttled texture/watchdog + native crash-free debug HUD tick.
     pub fn tick(&mut self, g: &Game<'_>) {
+        if DUMP_NOTIFY_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
+            let id = LAST_DUMP_OUTFIT_ID.load(core::sync::atomic::Ordering::Acquire);
+            let cnt = LAST_DUMP_COMP_COUNT.load(core::sync::atomic::Ordering::Acquire);
+            g.notify(&format!(
+                "Dumped outfit_{id:03} ({cnt} garments) -> mods\\model_replacement_dumps\\outfit_{id:03}"
+            ));
+        }
         for (ped_addr, active) in self.pending_bus_events.drain(..) {
             let _ = g.emit(
                 "mr:body_pack_changed",
