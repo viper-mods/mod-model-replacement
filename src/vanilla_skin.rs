@@ -85,12 +85,20 @@ pub fn cycle_skin_mode() -> SkinMode {
 /// RAGE9 `ch0` 64-bit packed position `axis_sel` (`header_u32[27]`) permutation table:
 /// maps quantized lanes `(a, b, c)` -> bind-space `[X, Y, Z]`, matching `mesh_verify.py` and the
 /// live GTA VI RAGE9 vertex shader across all 6 axis permutations.
+/// RAGE9 `axis_sel` (`header_u32[27]`) lane-to-bind-axis permutations in standard lexicographic
+/// order of `(Z, Y, X) = perm(a, b, c)`:
+/// - `0: (a,b,c)` -> `a->Z, b->Y, c->X`
+/// - `1: (a,c,b)` -> `a->Z, b->X, c->Y`
+/// - `2: (b,a,c)` -> `a->Y, b->Z, c->X`
+/// - `3: (b,c,a)` -> `a->X, b->Z, c->Y` (used by Converse shoes, White tube skirt 9, thongs/g-strings!)
+/// - `4: (c,a,b)` -> `a->Y, b->X, c->Z`
+/// - `5: (c,b,a)` -> `a->X, b->Y, c->Z`
 pub const RAGE9_AXES: [[usize; 3]; 6] = [
     [2, 1, 0], // axis_sel = 0: a->Z, b->Y, c->X
     [2, 0, 1], // axis_sel = 1: a->Z, b->X, c->Y
     [1, 2, 0], // axis_sel = 2: a->Y, b->Z, c->X
-    [1, 0, 2], // axis_sel = 3: a->Y, b->X, c->Z
-    [0, 2, 1], // axis_sel = 4: a->X, b->Z, c->Y
+    [0, 2, 1], // axis_sel = 3: a->X, b->Z, c->Y
+    [1, 0, 2], // axis_sel = 4: a->Y, b->X, c->Z
     [0, 1, 2], // axis_sel = 5: a->X, b->Y, c->Z
 ];
 
@@ -3685,8 +3693,8 @@ mod tests {
             [v2, v1, v0], // 0: (2,1,0)
             [v1, v2, v0], // 1: (2,0,1)
             [v2, v0, v1], // 2: (1,2,0)
-            [v1, v0, v2], // 3: (1,0,2)
-            [v0, v2, v1], // 4: (0,2,1)
+            [v0, v2, v1], // 3: (0,2,1) — lexicographic (b,c,a)
+            [v1, v0, v2], // 4: (1,0,2) — lexicographic (c,a,b)
             [v0, v1, v2], // 5: (0,1,2)
         ];
         for (asel, exp) in expected.iter().enumerate() {

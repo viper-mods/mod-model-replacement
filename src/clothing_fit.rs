@@ -5859,6 +5859,15 @@ mod tests {
             assert!((mid - 0.5).abs() < 1e-4, "smoothstep midpoint must be 0.5, got {mid}");
             let ov = overhang_outward_normal([0.0, 0.707, -0.707]);
             assert!(ov[1] > 0.90 && ov[2] > -0.45, "lower-glute overhang must bias radially outward, got {ov:?}");
+            // Verify RAGE9_AXES[3] decodes (a=X, b=Z, c=Y) -> bind [X, Y, Z] (lexicographic (b,c,a)):
+            let dec3 = crate::vanilla_skin::decode_rage9_position_bind(
+                0,
+                0,
+                [-0.20, -0.95, -0.15],
+                [0.0, 0.0, 0.0],
+                3,
+            );
+            assert_eq!(dec3, [-0.20, -0.15, -0.95], "axis_sel=3 must map lane (a,b,c)->(X,Z,Y)");
         }
 
         // 2. Clothed breast-to-spine lock: remaps BM/SEC/MH breast bones onto SKEL_Spine3,
