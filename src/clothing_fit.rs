@@ -576,6 +576,178 @@ where
     !stock_pal.is_empty() && stock_pal.iter().all(|&bid| is_calf_or_foot_bone(bid))
 }
 
+/// Metadata for a single preserved clothing component captured by **"Dump Clothing Test Set"**.
+#[derive(Clone, Debug)]
+pub struct ClothingDumpCompMeta {
+    pub comp_idx: usize,
+    pub vert_count: usize,
+    pub tri_count: usize,
+    pub opaque_geoms: usize,
+    pub total_geoms: usize,
+    pub bmask: u32,
+    pub is_toenail: bool,
+    pub is_rigid_accessory: bool,
+    pub is_footwear: bool,
+    pub tight_conform: bool,
+    pub refitted: bool,
+    pub out_max_mm: f32,
+    pub in_max_mm: f32,
+    pub stock_pal: Vec<u32>,
+}
+
+/// Computes the next sequential `outfit_NNN` folder index (`1..`) from existing directory names.
+pub fn next_outfit_dump_index(existing_names: &[&str]) -> u32 {
+    let mut max_id = 0u32;
+    for name in existing_names {
+        let lower = name.trim();
+        if let Some(rest) = lower.strip_prefix("outfit_").or_else(|| lower.strip_prefix("OUTFIT_")) {
+            if let Ok(n) = rest.parse::<u32>() {
+                if n > max_id {
+                    max_id = n;
+                }
+            }
+        }
+    }
+    max_id.saturating_add(1)
+}
+
+/// Serializes a triangle mesh (`pos`, optional `nrm`, `tris`) into standard Wavefront `.obj` bytes
+/// (1-indexed `v`, `vn`, `f a//a b//b c//c`) for offline volumetric clothing verification and
+/// direct inspection in Blender. Guards against non-finite floats and out-of-range indices.
+pub fn serialize_mesh_obj(
+    header: &str,
+    pos: &[[f32; 3]],
+    nrm: &[[f32; 3]],
+    tris: &[[u32; 3]],
+) -> Vec<u8> {
+    use core::fmt::Write;
+    let has_nrm = nrm.len() == pos.len() && !pos.is_empty();
+    let est = 64 + pos.len() * if has_nrm { 58 } else { 30 } + tris.len() * 28;
+    let mut out = alloc::string::String::with_capacity(est);
+    let _ = writeln!(out, "# {header}");
+    for &p in pos {
+        let (x, y, z) = if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            (p[0], p[1], p[2])
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let _ = writeln!(out, "v {x:.5} {y:.5} {z:.5}");
+    }
+    if has_nrm {
+        for &n in nrm {
+            let (nx, ny, nz) = if n[0].is_finite() && n[1].is_finite() && n[2].is_finite() {
+                (n[0], n[1], n[2])
+            } else {
+                (0.0, 0.0, 1.0)
+            };
+            let _ = writeln!(out, "vn {nx:.4} {ny:.4} {nz:.4}");
+        }
+    }
+    let vn = pos.len();
+    for &[ia, ib, ic] in tris {
+        let (a, b, c) = (ia as usize, ib as usize, ic as usize);
+        if a >= vn || b >= vn || c >= vn {
+            continue;
+        }
+        let (a1, b1, c1) = (a + 1, b + 1, c + 1);
+        if has_nrm {
+            let _ = writeln!(out, "f {a1}//{a1} {b1}//{b1} {c1}//{c1}");
+        } else {
+            let _ = writeln!(out, "f {a1} {b1} {c1}");
+        }
+    }
+    out.into_bytes()
+}
+
+fn json_escape_str(s: &str) -> alloc::string::String {
+    let mut out = alloc::string::String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Serializes `meta.json` for a captured clothing test-set snapshot.
+pub fn serialize_dump_meta_json(
+    outfit_id: u32,
+    pack_folder: &str,
+    pack_name: &str,
+    ankle_l: Option<[f32; 3]>,
+    ankle_r: Option<[f32; 3]>,
+    ankle_z: Option<f32>,
+    vanilla_verts: usize,
+    vanilla_tris: usize,
+    vam_verts: usize,
+    vam_tris: usize,
+    comps: &[ClothingDumpCompMeta],
+) -> Vec<u8> {
+    use core::fmt::Write;
+    let mut out = alloc::string::String::with_capacity(1024 + comps.len() * 256);
+    let fmt_opt3 = |v: Option<[f32; 3]>| -> alloc::string::String {
+        match v {
+            Some([x, y, z]) if x.is_finite() && y.is_finite() && z.is_finite() => {
+                alloc::format!("[{x:.5}, {y:.5}, {z:.5}]")
+            }
+            _ => alloc::string::String::from("null"),
+        }
+    };
+    let fmt_opt1 = |v: Option<f32>| -> alloc::string::String {
+        match v {
+            Some(z) if z.is_finite() => alloc::format!("{z:.5}"),
+            _ => alloc::string::String::from("null"),
+        }
+    };
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"format\": \"viper_clothing_dump_v1\",");
+    let _ = writeln!(out, "  \"outfit_id\": {outfit_id},");
+    let _ = writeln!(out, "  \"pack_folder\": \"{}\",", json_escape_str(pack_folder));
+    let _ = writeln!(out, "  \"pack_name\": \"{}\",", json_escape_str(pack_name));
+    let _ = writeln!(out, "  \"ankle_l\": {},", fmt_opt3(ankle_l));
+    let _ = writeln!(out, "  \"ankle_r\": {},", fmt_opt3(ankle_r));
+    let _ = writeln!(out, "  \"ankle_z\": {},", fmt_opt1(ankle_z));
+    let _ = writeln!(out, "  \"vanilla_body\": {{ \"verts\": {vanilla_verts}, \"tris\": {vanilla_tris} }},");
+    let _ = writeln!(out, "  \"vam_body\": {{ \"verts\": {vam_verts}, \"tris\": {vam_tris} }},");
+    let _ = writeln!(out, "  \"components\": [");
+    for (ci, c) in comps.iter().enumerate() {
+        let comma = if ci + 1 < comps.len() { "," } else { "" };
+        let mut pal_str = alloc::string::String::new();
+        for (pi, &bid) in c.stock_pal.iter().enumerate() {
+            if pi > 0 {
+                pal_str.push_str(", ");
+            }
+            let _ = write!(pal_str, "\"0x{bid:08x}\"");
+        }
+        let _ = writeln!(
+            out,
+            "    {{ \"comp_idx\": {}, \"verts\": {}, \"tris\": {}, \"opaque_geoms\": {}, \"total_geoms\": {}, \"bmask\": \"0x{:x}\", \"is_toenail\": {}, \"is_rigid_accessory\": {}, \"is_footwear\": {}, \"tight_conform\": {}, \"refitted\": {}, \"out_max_mm\": {:.2}, \"in_max_mm\": {:.2}, \"stock_pal\": [{pal_str}] }}{comma}",
+            c.comp_idx,
+            c.vert_count,
+            c.tri_count,
+            c.opaque_geoms,
+            c.total_geoms,
+            c.bmask,
+            c.is_toenail,
+            c.is_rigid_accessory,
+            c.is_footwear,
+            c.tight_conform,
+            c.refitted,
+            c.out_max_mm,
+            c.in_max_mm,
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    out.into_bytes()
+}
+
 /// Palette-aware vanilla toenail detector (static-hash wrapper around
 /// [`is_vanilla_toenail_component_with_skel`]).
 #[inline]
@@ -4943,6 +5115,53 @@ mod tests {
         }
         assert!(detect_closed_flat_shoes(al, ar, &sneakers), "enclosed sneakers must trigger foot cull");
         assert!(!detect_closed_flat_shoes(al, ar, &sandals), "flat open-toe sandals must preserve feet");
+
+        // 1g. Clothing Test-Set Dump serializers (`next_outfit_dump_index`, `.obj`, `meta.json`).
+        assert_eq!(next_outfit_dump_index(&[]), 1);
+        assert_eq!(next_outfit_dump_index(&["outfit_001", "outfit_003", "notes.txt"]), 4);
+        let obj = serialize_mesh_obj(
+            "test_mesh",
+            &[[0.1, -0.2, 0.3], [0.2, -0.2, 0.3], [0.15, -0.2, 0.4]],
+            &[[0.0, -1.0, 0.0]; 3],
+            &[[0, 1, 2], [0, 1, 99]], // out-of-bounds tri safely skipped
+        );
+        let obj_s = core::str::from_utf8(&obj).unwrap();
+        assert!(obj_s.contains("v 0.10000 -0.20000 0.30000"));
+        assert!(obj_s.contains("f 1//1 2//2 3//3"));
+        assert!(!obj_s.contains("100//100"));
+        let meta = serialize_dump_meta_json(
+            2,
+            "Female/luciaJK",
+            "Lucia \"Slender\"",
+            al,
+            ar,
+            Some(-0.92),
+            1000,
+            1800,
+            15000,
+            27000,
+            &[ClothingDumpCompMeta {
+                comp_idx: 0,
+                vert_count: 1045,
+                tri_count: 926,
+                opaque_geoms: 1,
+                total_geoms: 1,
+                bmask: 0x7f01,
+                is_toenail: false,
+                is_rigid_accessory: false,
+                is_footwear: false,
+                tight_conform: true,
+                refitted: true,
+                out_max_mm: 35.0,
+                in_max_mm: 20.8,
+                stock_pal: vec![0x1111_2222],
+            }],
+        );
+        let meta_s = core::str::from_utf8(&meta).unwrap();
+        assert!(meta_s.contains("\"format\": \"viper_clothing_dump_v1\""));
+        assert!(meta_s.contains("\"outfit_id\": 2"));
+        assert!(meta_s.contains("\"pack_name\": \"Lucia \\\"Slender\\\"\""));
+        assert!(meta_s.contains("\"0x11112222\""));
 
         // 2. Clothed breast-to-spine lock: remaps BM/SEC/MH breast bones onto SKEL_Spine3,
         //    merges duplicate spine weights cleanly, and leaves non-breast vertices untouched!

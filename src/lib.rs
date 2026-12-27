@@ -107,7 +107,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.5.2";
+pub const MOD_VERSION: &str = "0.5.3-beta.1";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -7467,6 +7467,9 @@ impl ReplaceMenu {
                 body_packs::DEBUG_NO_PACK_SPEC.load(core::sync::atomic::Ordering::Relaxed),
             )
             .description("Debug A/B (off by default): the pack's specular map is replaced by a neutral one."),
+            Row::action("Dump Clothing Test Set")
+                .detail("mods\\model_replacement_dumps\\")
+                .description("Saves vanilla body + VaM body + every worn garment (pre-refit & post-refit .obj + meta.json) to outfit_001, outfit_002, ... for offline volumetric clothing verification."),
         ];
         Page::new(PAGE_BODY_PACK_DEBUG, "Diagnostics & Debug", rows)
     }
@@ -8557,6 +8560,14 @@ impl ReplaceMenu {
                     1 => {
                         let pd = self.shared.borrow().body_packs.diagnostics();
                         let _ = g.notify(&format!("{}: {}", pd.primary_summary, pd.primary_detail));
+                    }
+                    4 => {
+                        let res = self.shared.borrow_mut().body_packs.request_clothing_test_dump();
+                        match res {
+                            Ok(msg) | Err(msg) => {
+                                let _ = g.notify(msg);
+                            }
+                        }
                     }
                     _ => {}
                 }
