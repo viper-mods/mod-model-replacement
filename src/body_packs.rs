@@ -8471,6 +8471,21 @@ fn install_pack_on_ped(
                     "body_packs: clothing_fit: closed opaque flat shoes detected ({} shoe vert(s)) -> culled {heel_culled} VaM foot tri(s) below ankle_z={az:.3}",
                     opaque_shoe_pts.len(),
                 );
+            } else if opaque_shoe_pts.len() >= 100 {
+                let mut z_lo = f32::MAX;
+                let mut z_hi = f32::MIN;
+                let mut y_lo = f32::MAX;
+                let mut y_hi = f32::MIN;
+                for &p in &opaque_shoe_pts {
+                    z_lo = z_lo.min(p[2]);
+                    z_hi = z_hi.max(p[2]);
+                    y_lo = y_lo.min(p[1]);
+                    y_hi = y_hi.max(p[1]);
+                }
+                viper::log!(
+                    "body_packs: clothing_fit: flat shoe check negative ({} opaque pts, y={y_lo:.3}..{y_hi:.3}, z={z_lo:.3}..{z_hi:.3}, ankle_l={ankle_l:?}, ankle_r={ankle_r:?})",
+                    opaque_shoe_pts.len(),
+                );
             }
         }
 

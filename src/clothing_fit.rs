@@ -714,14 +714,14 @@ pub fn detect_closed_flat_shoes(
                 continue;
             }
             count += 1;
-            // Forward forefoot / toe-box region (`5..24 cm` in front of ankle along `-Y`).
-            if dy < -0.05 && dy > -0.24 {
+            // Midfoot + forefoot vamp/toe-box region (`2..24 cm` in front of ankle along `-Y`).
+            if dy < -0.02 && dy > -0.24 {
                 toe_z_min = toe_z_min.min(p[2]);
                 toe_z_max = toe_z_max.max(p[2]);
                 toe_cnt += 1;
             }
         }
-        count >= 80 && toe_cnt >= 24 && (toe_z_max - toe_z_min) >= 0.032
+        count >= 80 && toe_cnt >= 16 && (toe_z_max - toe_z_min) >= 0.024
     };
     check_side(al) && check_side(ar)
 }
@@ -1646,7 +1646,10 @@ pub fn refit_clothing_geometry_ex(
             }
         }
 
-        let max_out_here = if tight_conform && p[2] < 0.14 && p[1] <= 0.02 {
+        // Cap ALL `tight_conform` lower/pelvis vertices (`z < 0.14`, both front pubis AND rear
+        // gluteal-cleft thong strap!) at `35 mm` so a double-sided g-string can NEVER blast 101 mm
+        // out of the gluteal cleft (while `tight_conform == false` tube skirts still keep 105 mm!).
+        let max_out_here = if tight_conform && p[2] < 0.14 {
             MAX_TIGHT_PELVIS_REFIT
         } else {
             MAX_REFIT_OUT
@@ -1675,7 +1678,11 @@ pub fn refit_clothing_geometry_ex(
                         // long `offset_van` vector (e.g. on a tube skirt or loose sleeve) never
                         // swings into a sharp V-fold!
                         let offset_van = sub3(p, p_van);
-                        let rot_w = 1.0 - smoothstep(0.025, 0.045, dist_van);
+                        let rot_w = if tight_conform && p[2] < 0.14 {
+                            0.0
+                        } else {
+                            1.0 - smoothstep(0.025, 0.045, dist_van)
+                        };
                         let offset_vam = if rot_w > 1e-4 {
                             let rotated =
                                 rotate_vec_from_to_clamped(offset_van, n_van, n_vam, 0.70710678);
@@ -1885,7 +1892,7 @@ pub fn refit_clothing_geometry_ex(
                 break;
             }
             let mut nd = add3(cur[c], penetration_push_vec(n_vam, canon_nrm[c], push));
-            let max_out_p4 = if tight_conform && canon_pos[c][2] < 0.14 && canon_pos[c][1] <= 0.02 {
+            let max_out_p4 = if tight_conform && canon_pos[c][2] < 0.14 {
                 MAX_TIGHT_PELVIS_REFIT
             } else {
                 MAX_REFIT_OUT
