@@ -511,9 +511,6 @@ where
         if !solved[j_hand] {
             return;
         }
-        let Some(dst_hand) = gta_bind_for_bone_id(hand_id) else {
-            return;
-        };
         // Collect all present phalanges in proximal -> distal order (supports 2, 3, or 4 bones!).
         let mut chain: [(usize, [f32; 3], [f32; 3]); 4] = [(0, [0.0; 3], [0.0; 3]); 4];
         let mut clen = 0usize;
@@ -528,57 +525,28 @@ where
         }
         let hand_xf = xforms[j_hand];
         let mut q_prev = hand_xf.rot;
-        let rot_hand = hand_xf.dst_origin;
-        // Shift target knuckles by `(rot_hand - dst_hand)` (0 when `match_pivots == true`).
-        let hand_shift = v_sub(rot_hand, dst_hand);
 
-        // Keep the thumb base (`Finger00`) rigidly anchored at `hand_src0` (`0 mm` step-off from
-        // `SKEL_*_Hand`) so the fleshy thumb-index web NEVER pinches into a V-cut! For fingers
-        // (`Index..Pinky`), clamp the proximal knuckle shift to `<= 1.0 cm` so fingers & rings
-        // align cleanly with GTA VI knuckles without creasing the palm web.
-        let (_, src0, dst0) = chain[0];
-        let tgt0 = v_add(dst0, hand_shift);
-        let hand_src0 = hand_xf.apply_point(src0);
-        let mut cur_anchor = if match_pivots && !is_thumb {
-            let diff = v_sub(tgt0, hand_src0);
-            let d = v_len(diff);
-            if d > 0.010 && d > 1e-6 {
-                v_add(hand_src0, v_scale(diff, 0.010 / d))
-            } else {
-                tgt0
-            }
-        } else {
-            hand_src0
-        };
+        // Anchor EVERY finger's proximal knuckle rigidly at `hand_src0` (`0.000 mm` step-off from
+        // `SKEL_*_Hand`) and match GTA VI's exact phalanx directions (`dst_next - dstk`, rigid
+        // `scale = 1.0`). Translating knuckles relative to the palm (even by 10 mm) pinches the
+        // narrow 5 mm finger webs (thumb-index and ring-pinky) into V-notches!
+        let (_, src0, _) = chain[0];
+        let mut cur_anchor = hand_xf.apply_point(src0);
 
         let max_angle = if is_thumb {
             35.0 * (core::f32::consts::PI / 180.0)
         } else {
-            55.0 * (core::f32::consts::PI / 180.0)
+            50.0 * (core::f32::consts::PI / 180.0)
         };
         for k in 0..(clen - 1) {
             let (jk, srck, dstk) = chain[k];
             let (_, src_next, dst_next) = chain[k + 1];
-            let tgt_next = v_add(dst_next, hand_shift);
             let uk = v_sub(src_next, srck);
             let uk_rot = q_prev.rotate(uk);
-            // For the thumb (`is_thumb == true`), ALL phalanges match GTA VI's bone directions
-            // rigidly (`dst_next - dstk`, scale = 1.0) from `hand_src0` — aiming `k >= 1` back at
-            // absolute `tgt_next` when `k == 0` stayed at `hand_src0` caused a sharp S-kink at
-            // `Finger01` when flexing the hand!
-            let vk = if match_pivots && !is_thumb {
-                v_sub(tgt_next, cur_anchor)
-            } else {
-                v_sub(dst_next, dstk)
-            };
+            let vk = v_sub(dst_next, dstk);
             let (qk_rel, _) = quat_from_two_vectors_clamped(uk_rot, vk, max_angle);
             let qk = qk_rel.mul(q_prev);
-            xforms[jk] = if match_pivots && !is_thumb {
-                let (axis, s) = pivot_stretch(qk.rotate(uk), v_len(vk), v_len(uk));
-                BoneAffine::stretched(srck, cur_anchor, qk, axis, s, v_len(uk))
-            } else {
-                BoneAffine::rigid(srck, cur_anchor, qk)
-            };
+            xforms[jk] = BoneAffine::rigid(srck, cur_anchor, qk);
             cur_anchor = xforms[jk].apply_point(src_next);
             q_prev = qk;
             solved[jk] = true;
@@ -1103,16 +1071,22 @@ mod tests {
             gta,
         );
         assert!(stats.rotated_joints >= 6);
+        // Proximal knuckle stays anchored at `hand_src0` (0.000 mm palm-web seam!), and phalanx
+        // directions match GTA VI's exact curled finger bone directions!
         assert!(
-            v_len(v_sub(pos[0], gta(f10).unwrap())) < 0.015,
-            "proximal knuckle f10 should align within <=10mm clamp of GTA VI pivot, got {:?}",
+            v_len(v_sub(pos[0], glb_joints[3])) < 1e-4,
+            "proximal knuckle f10 must keep 0.000mm palm-web seam, got {:?}",
             pos[0]
         );
-        assert!(
-            v_len(v_sub(pos[1], gta(f11).unwrap())) < 1e-3,
-            "middle knuckle f11 should land on GTA VI pivot, got {:?}",
-            pos[1]
-        );
+        let d_cur0 = v_norm(v_sub(pos[1], pos[0])).unwrap();
+        let d_gta0 = v_norm(v_sub(gta(f11).unwrap(), gta(f10).unwrap())).unwrap();
+        let cos0 = d_cur0[0] * d_gta0[0] + d_cur0[1] * d_gta0[1] + d_cur0[2] * d_gta0[2];
+        assert!(cos0 > 0.999, "phalanx 0 direction must match GTA VI, cos={cos0}");
+        let d_cur1 = v_norm(v_sub(pos[2], pos[1])).unwrap();
+        let d_gta1 = v_norm(v_sub(gta(f12).unwrap(), gta(f11).unwrap())).unwrap();
+        let cos1 = d_cur1[0] * d_gta1[0] + d_cur1[1] * d_gta1[1] + d_cur1[2] * d_gta1[2];
+        assert!(cos1 > 0.999, "phalanx 1 direction must match GTA VI, cos={cos1}");
+
         // Also verify GTA VI VaM 3-phalanx Index (`Finger11 -> 12 -> 13`, no `Finger10` metacarpal)!
         let f11 = 0x19E2_2EABu32;
         let f12 = 0x0528_0537u32;
@@ -1151,8 +1125,11 @@ mod tests {
             gta2,
         );
         assert!(stats2.rotated_joints >= 6, "Finger11..13 chain must retarget all 3 phalanges");
-        assert!(v_len(v_sub(pos2[0], gta2(f11).unwrap())) < 0.015);
-        assert!(v_len(v_sub(pos2[2], gta2(f13).unwrap())) < 1e-3);
+        assert!(v_len(v_sub(pos2[0], glb_joints[3])) < 1e-4);
+        let d2_cur = v_norm(v_sub(pos2[2], pos2[1])).unwrap();
+        let d2_gta = v_norm(v_sub(gta2(f13).unwrap(), gta2(f12).unwrap())).unwrap();
+        let cos2 = d2_cur[0] * d2_gta[0] + d2_cur[1] * d2_gta[1] + d2_cur[2] * d2_gta[2];
+        assert!(cos2 > 0.999, "Finger11..13 distal direction must match GTA VI, cos={cos2}");
 
         // Verify Thumb (`Finger00..02`) preserves straight colinear direction with ZERO S-kink
         // even when G2F's thumb base is offset 2 cm from GTA VI's `SKEL_L_Finger00`!
