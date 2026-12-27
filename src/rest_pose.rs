@@ -562,14 +562,18 @@ where
             let tgt_next = v_add(dst_next, hand_shift);
             let uk = v_sub(src_next, srck);
             let uk_rot = q_prev.rotate(uk);
-            let vk = if match_pivots && !(is_thumb && k == 0) {
+            // For the thumb (`is_thumb == true`), ALL phalanges match GTA VI's bone directions
+            // rigidly (`dst_next - dstk`, scale = 1.0) from `hand_src0` — aiming `k >= 1` back at
+            // absolute `tgt_next` when `k == 0` stayed at `hand_src0` caused a sharp S-kink at
+            // `Finger01` when flexing the hand!
+            let vk = if match_pivots && !is_thumb {
                 v_sub(tgt_next, cur_anchor)
             } else {
                 v_sub(dst_next, dstk)
             };
             let (qk_rel, _) = quat_from_two_vectors_clamped(uk_rot, vk, max_angle);
             let qk = qk_rel.mul(q_prev);
-            xforms[jk] = if match_pivots && !(is_thumb && k == 0) {
+            xforms[jk] = if match_pivots && !is_thumb {
                 let (axis, s) = pivot_stretch(qk.rotate(uk), v_len(vk), v_len(uk));
                 BoneAffine::stretched(srck, cur_anchor, qk, axis, s, v_len(uk))
             } else {
@@ -1149,5 +1153,60 @@ mod tests {
         assert!(stats2.rotated_joints >= 6, "Finger11..13 chain must retarget all 3 phalanges");
         assert!(v_len(v_sub(pos2[0], gta2(f11).unwrap())) < 0.015);
         assert!(v_len(v_sub(pos2[2], gta2(f13).unwrap())) < 1e-3);
+
+        // Verify Thumb (`Finger00..02`) preserves straight colinear direction with ZERO S-kink
+        // even when G2F's thumb base is offset 2 cm from GTA VI's `SKEL_L_Finger00`!
+        let t0 = 0xDCDE_B1D9u32;
+        let t1 = 0xCB05_8E27u32;
+        let t2 = 0x369B_6551u32;
+        let t_glb = [
+            [0.15, 0.0, 0.35],
+            [0.41, 0.0, 0.35],
+            [0.65, 0.0, 0.35],
+            [0.68, -0.03, 0.34], // G2F thumb base offset 2 cm from GTA VI
+            [0.71, -0.05, 0.34],
+            [0.74, -0.07, 0.34],
+        ];
+        let t_ids = [
+            Some(nm::BONE_L_UPPER_ARM),
+            Some(nm::BONE_L_FOREARM),
+            Some(nm::BONE_L_HAND),
+            Some(t0),
+            Some(t1),
+            Some(t2),
+        ];
+        let gta_thumb = |id: u32| -> Option<[f32; 3]> {
+            match id {
+                nm::BONE_L_UPPER_ARM => Some([0.15, 0.0, 0.35]),
+                nm::BONE_L_FOREARM => Some([0.41, 0.0, 0.35]),
+                nm::BONE_L_HAND => Some([0.65, 0.0, 0.35]),
+                0xDCDE_B1D9 => Some([0.67, -0.01, 0.34]), // 2 cm offset, straight along (1,-1,0)
+                0xCB05_8E27 => Some([0.70, -0.04, 0.34]),
+                0x369B_6551 => Some([0.73, -0.07, 0.34]),
+                _ => None,
+            }
+        };
+        let mut tpos = vec![t_glb[3], t_glb[4], t_glb[5]];
+        let mut tnrm = vec![[0.0, 0.0, 1.0]; 3];
+        retarget_limbs_to_gta_bind(
+            &mut tpos,
+            &mut tnrm,
+            &weights,
+            &joints,
+            &t_glb,
+            &t_ids,
+            &recognised,
+            &parents,
+            true,
+            gta_thumb,
+        );
+        // Segment 0 (`tpos[1]-tpos[0]`) and Segment 1 (`tpos[2]-tpos[1]`) must stay colinear!
+        let s0 = v_norm(v_sub(tpos[1], tpos[0])).unwrap();
+        let s1 = v_norm(v_sub(tpos[2], tpos[1])).unwrap();
+        let cos_angle = s0[0] * s1[0] + s0[1] * s1[1] + s0[2] * s1[2];
+        assert!(
+            cos_angle > 0.999,
+            "thumb segments must remain colinear (zero S-kink at Finger01), cos={cos_angle}"
+        );
     }
 }
