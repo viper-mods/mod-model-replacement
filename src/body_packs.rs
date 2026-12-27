@@ -4423,8 +4423,42 @@ struct CachedClothingRefit {
 
 /// Cached GPU-ready geometry/UV/meshlet build artifacts for instant (<5 ms) reapply when hair,
 /// tattoos, mirror, shower, bed, sleep, or Appearance Menu rebuilds `CPedStreamRenderGfx`.
+const MAX_CACHED_BODY_BUILDS: usize = 8;
+
+/// Computes a fast structural hash of `built_parts` so `ReusableSgaPool` can reuse live VRAM
+/// `(vb_sga, md_sga)` buffers across clothing toggles whenever the VaM body mesh is identical
+/// (e.g. toggling tops, skirts, underwear, or fishnets with zero `sga::CreateBuffer` calls!).
+fn hash_built_parts_mesh(parts: &[BuiltPart]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, parts.len() as u64);
+    for p in parts {
+        mix(&mut h, p.ci as u64);
+        mix(&mut h, p.vb.bytes.len() as u64);
+        mix(&mut h, p.md_words.len() as u64);
+        mix(&mut h, p.order_len as u64);
+        mix(&mut h, p.tris as u64);
+        mix(&mut h, p.is_vanilla_skin as u64);
+    }
+    h
+}
+
+/// Inserts `entry` into an LRU cache of capacity `MAX_CACHED_BODY_BUILDS` (back = MRU).
+fn lru_insert_cached_build(cache: &mut Vec<CachedBodyPackBuild>, entry: CachedBodyPackBuild) {
+    if let Some(pos) = cache.iter().position(|cb| cb.key == entry.key) {
+        cache.remove(pos);
+    } else if cache.len() >= MAX_CACHED_BODY_BUILDS {
+        cache.remove(0);
+    }
+    cache.push(entry);
+}
+
 struct CachedBodyPackBuild {
     key: BodyPackBuildKey,
+    body_mesh_hash: u64,
     built_parts: Vec<BuiltPart>,
     debug_bounds: ([f32; 3], [f32; 3]),
     vs_lo: [f32; 3],
@@ -4474,15 +4508,19 @@ struct LoadedPackAssets {
     held_dicts: bool,
     /// Cached `md_per_tri(raw_asset)` so reapplies don't rebuild a 28k-tri meshlet pack just to estimate budget.
     cached_mpt0: Option<f32>,
-    /// Cached GPU-ready `BuiltPart`s for zero-freeze reapply on ped render-data rebuilds.
-    cached_build: Option<CachedBodyPackBuild>,
+    /// Cached GPU-ready `BuiltPart`s (8-slot LRU across outfits) for instant reapply on clothing toggles.
+    cached_builds: Vec<CachedBodyPackBuild>,
+    /// Cached Wendland C2 volumetric RBF field keyed by `(model_key, mode, van_v, van_t, vam_v, vam_t)`
+    /// so brand-new outfits skip the `M~600` Cholesky solve completely!
+    cached_volumetric_field: Option<((u64, PackMode, usize, usize, usize, usize), crate::clothing_fit::VolumetricClothingField)>,
 }
 
 /// RAII pool of live VRAM `(vb_sga, md_sga)` buffers extracted from a previous `PedPackSwap` so a
-/// fast-cache reapply can reuse them with ZERO `sga::CreateBuffer` calls; any unconsumed buffers
-/// are automatically freed via `deferred_delete_sga_buffer` on drop!
+/// reapply with the same VaM body mesh can reuse them with ZERO `sga::CreateBuffer` calls; any
+/// unconsumed buffers are automatically freed via `deferred_delete_sga_buffer` on drop!
 struct ReusableSgaPool {
     key: BodyPackBuildKey,
+    body_mesh_hash: u64,
     bufs: Vec<Option<(usize, usize)>>,
 }
 
@@ -5128,6 +5166,7 @@ struct PedPackSwap {
     swapped_verts: usize,
     swapped_tris: usize,
     build_key: Option<BodyPackBuildKey>,
+    body_mesh_hash: u64,
     was_fast_cache_hit: bool,
     in_place_meta: Option<InPlaceRebindMeta>,
 }
@@ -5147,7 +5186,7 @@ impl PedPackSwap {
             c.new_md_sga = 0;
             bufs.push(Some(pair));
         }
-        Some(ReusableSgaPool { key, bufs })
+        Some(ReusableSgaPool { key, body_mesh_hash: self.body_mesh_hash, bufs })
     }
     fn is_live(&self) -> bool {
         (!self.parts.is_empty() || !self.cloned_drws.is_empty())
@@ -6954,7 +6993,7 @@ fn install_pack_on_ped(
     };
 
     let live_custom_mask_bytes = if skin_mode == crate::vanilla_skin::SkinMode::VanillaHybrid
-        && !(is_watchdog_rebind && loaded.cached_build.is_some())
+        && !(is_watchdog_rebind && !loaded.cached_builds.is_empty())
     {
         let dir_u16 = dir_to_u16_with_slash(&loaded.source_dir);
         let p = WidePath::join(&[&dir_u16], "vam_detail_mask.json");
@@ -6962,11 +7001,12 @@ fn install_pack_on_ped(
     } else {
         None
     };
-    if !(is_watchdog_rebind && loaded.cached_build.is_some()) {
+    if !(is_watchdog_rebind && !loaded.cached_builds.is_empty()) {
         let live_custom_mask_hash =
             crate::vanilla_skin::hash_mask_bytes(live_custom_mask_bytes.as_deref());
         if live_custom_mask_hash != loaded.custom_mask_hash {
-            loaded.cached_build = None;
+            loaded.cached_builds.clear();
+            loaded.cached_volumetric_field = None;
             loaded.custom_mask_hash = live_custom_mask_hash;
         }
     }
@@ -6982,23 +7022,30 @@ fn install_pack_on_ped(
         crate::soft_surface::GenitalRigBuildResult,
         bool,
         Vec<CachedClothingRefit>,
-    )> = loaded
-        .cached_build
-        .as_ref()
-        .filter(|cb| !dump_this_install && cb.key == build_key)
-        .map(|cb| {
-            let parts: Vec<BuiltPart> = cb.built_parts.iter().map(BuiltPart::clone_part).collect();
-            (
-                parts,
-                cb.debug_bounds,
-                cb.vs_lo,
-                cb.vs_hi,
-                cb.was_simplified,
-                cb.genital_rig.clone(),
-                cb.high_heels_active,
-                cb.clothing_refits.clone(),
-            )
-        });
+    )> = if !dump_this_install {
+        loaded
+            .cached_builds
+            .iter()
+            .position(|cb| cb.key == build_key)
+            .map(|pos| {
+                // Promote hit to MRU (back of Vec).
+                let cb = loaded.cached_builds.remove(pos);
+                let out = (
+                    cb.built_parts.iter().map(BuiltPart::clone_part).collect(),
+                    cb.debug_bounds,
+                    cb.vs_lo,
+                    cb.vs_hi,
+                    cb.was_simplified,
+                    cb.genital_rig.clone(),
+                    cb.high_heels_active,
+                    cb.clothing_refits.clone(),
+                );
+                loaded.cached_builds.push(cb);
+                out
+            })
+    } else {
+        None
+    };
 
     let was_fast_cache_hit = cached_hit.is_some();
     let (
@@ -8150,20 +8197,15 @@ fn install_pack_on_ped(
                 f32::from_bits(tpl.header_u32[30]),
             ];
             let base = van_pos.len();
+            let pos_base = cand.gd.vb_gpu_addr + off0;
+            let nrm_base = cand.gd.vb_gpu_addr + off4;
             for vi in 0..vn {
-                let bp = match (
-                    try_read::<u32>(cand.gd.vb_gpu_addr + off0 + vi * 8),
-                    try_read::<u32>(cand.gd.vb_gpu_addr + off0 + vi * 8 + 4),
-                ) {
-                    (Some(w0), Some(w1)) => {
-                        crate::vanilla_skin::decode_rage9_position_bind(w0, w1, lo, sc, axis_sel)
-                    }
-                    _ => [f32::NAN; 3],
-                };
+                let w0 = unsafe { core::ptr::read_unaligned((pos_base + vi * 8) as *const u32) };
+                let w1 = unsafe { core::ptr::read_unaligned((pos_base + vi * 8 + 4) as *const u32) };
+                let bp = crate::vanilla_skin::decode_rage9_position_bind(w0, w1, lo, sc, axis_sel);
                 let nrm = if can_nrm {
-                    try_read::<u32>(cand.gd.vb_gpu_addr + off4 + vi * 4)
-                        .and_then(|w| decode_packed_normal_frame(w, fmt4))
-                        .unwrap_or([0.0; 3])
+                    let nw = unsafe { core::ptr::read_unaligned((nrm_base + vi * 4) as *const u32) };
+                    decode_packed_normal_frame(nw, fmt4).unwrap_or([0.0; 3])
                 } else {
                     [0.0; 3]
                 };
@@ -8238,19 +8280,43 @@ fn install_pack_on_ped(
             vam_skin_bones,
             vam_skin_weights,
         );
-        let volumetric_field = crate::clothing_fit::VolumetricClothingField::build(
-            &van_pos,
-            &van_nrm,
-            &vam_body_grid,
-            ankle_z,
+        let vf_key = (
+            model_key,
+            mode,
+            van_pos.len(),
+            van_tris.len(),
+            pos_bind.len(),
+            vam_grid_indices.len(),
         );
-        if let Some(ref vf) = volumetric_field {
-            viper::log!(
-                "body_packs: clothing_fit: built Wendland C2 volumetric RBF field (M={} pts, max_ctrl_d={:.1}mm)",
-                vf.len(),
-                vf.max_ctrl_disp_mm,
-            );
-        }
+        let volumetric_field_ref: Option<&crate::clothing_fit::VolumetricClothingField> = {
+            let need_build = loaded
+                .cached_volumetric_field
+                .as_ref()
+                .map_or(true, |(k, _)| *k != vf_key);
+            if need_build {
+                if let Some(vf) = crate::clothing_fit::VolumetricClothingField::build(
+                    &van_pos,
+                    &van_nrm,
+                    &vam_body_grid,
+                    ankle_z,
+                ) {
+                    viper::log!(
+                        "body_packs: clothing_fit: built Wendland C2 volumetric RBF field (M={} pts, max_ctrl_d={:.1}mm)",
+                        vf.len(),
+                        vf.max_ctrl_disp_mm,
+                    );
+                    loaded.cached_volumetric_field = Some((vf_key, vf));
+                } else {
+                    loaded.cached_volumetric_field = None;
+                }
+            } else if let Some((_, ref vf)) = loaded.cached_volumetric_field {
+                viper::log!(
+                    "body_packs: clothing_fit: reused cached Wendland C2 volumetric RBF field (M={} pts)",
+                    vf.len(),
+                );
+            }
+            loaded.cached_volumetric_field.as_ref().map(|(_, vf)| vf)
+        };
 
         let mut dump_ctx: Option<(u32, String, Vec<crate::clothing_fit::ClothingDumpCompMeta>)> =
             if DUMP_CLOTHING_NEXT_INSTALL.swap(false, core::sync::atomic::Ordering::AcqRel) {
@@ -8554,20 +8620,15 @@ fn install_pack_on_ped(
                         ];
                         let vert_start = comp_orig_pos.len();
                         let mut local_nrm_ok = false;
+                        let pos_base = ggd.vb_gpu_addr + off0;
+                        let nrm_base = ggd.vb_gpu_addr + off4;
                         for vi in 0..vn {
-                            let bp = match (
-                                try_read::<u32>(ggd.vb_gpu_addr + off0 + vi * 8),
-                                try_read::<u32>(ggd.vb_gpu_addr + off0 + vi * 8 + 4),
-                            ) {
-                                (Some(w0), Some(w1)) => {
-                                    crate::vanilla_skin::decode_rage9_position_bind(w0, w1, lo, sc, axis_sel)
-                                }
-                                _ => [f32::NAN; 3],
-                            };
+                            let w0 = unsafe { core::ptr::read_unaligned((pos_base + vi * 8) as *const u32) };
+                            let w1 = unsafe { core::ptr::read_unaligned((pos_base + vi * 8 + 4) as *const u32) };
+                            let bp = crate::vanilla_skin::decode_rage9_position_bind(w0, w1, lo, sc, axis_sel);
                             let nrm = if can_read_nrm {
-                                try_read::<u32>(ggd.vb_gpu_addr + off4 + vi * 4)
-                                    .and_then(|w| decode_packed_normal_frame(w, fmt4))
-                                    .unwrap_or([0.0; 3])
+                                let nw = unsafe { core::ptr::read_unaligned((nrm_base + vi * 4) as *const u32) };
+                                decode_packed_normal_frame(nw, fmt4).unwrap_or([0.0; 3])
                             } else {
                                 [0.0; 3]
                             };
@@ -8688,7 +8749,7 @@ fn install_pack_on_ped(
                         comp_joint_tris.len(),
                     );
                 dump_tight_conform = tight_conform;
-                let (comp_refitted_pos, rstats) = if let Some(ref vf) = volumetric_field {
+                let (comp_refitted_pos, rstats) = if let Some(vf) = volumetric_field_ref {
                     crate::clothing_fit::refit_clothing_geometry_volumetric(
                         &comp_orig_pos,
                         &comp_orig_nrm,
@@ -9674,17 +9735,22 @@ fn install_pack_on_ped(
     } else {
         ([-0.4, -0.3, -1.0], [0.4, 0.3, 1.0])
     };
-    loaded.cached_build = Some(CachedBodyPackBuild {
-        key: build_key.clone(),
-        built_parts: built_parts.iter().map(BuiltPart::clone_part).collect(),
-        debug_bounds,
-        vs_lo,
-        vs_hi,
-        was_simplified,
-        genital_rig: genital_rig_res.clone(),
-        high_heels_active,
-        clothing_refits: clothing_refits.clone(),
-    });
+    let body_mesh_hash = hash_built_parts_mesh(&built_parts);
+    lru_insert_cached_build(
+        &mut loaded.cached_builds,
+        CachedBodyPackBuild {
+            key: build_key.clone(),
+            body_mesh_hash,
+            built_parts: built_parts.iter().map(BuiltPart::clone_part).collect(),
+            debug_bounds,
+            vs_lo,
+            vs_hi,
+            was_simplified,
+            genital_rig: genital_rig_res.clone(),
+            high_heels_active,
+            clothing_refits: clothing_refits.clone(),
+        },
+    );
     (
         built_parts,
         debug_bounds,
@@ -9730,9 +9796,11 @@ fn install_pack_on_ped(
         vs_hi[0].max(vs_hi[2]).max(1.6) + 0.75,
     ];
 
-    let can_reuse_sga = reusable_sga
-        .as_ref()
-        .is_some_and(|pool| pool.key == build_key && pool.bufs.len() == built_parts.len());
+    let cur_body_mesh_hash = hash_built_parts_mesh(&built_parts);
+    let can_reuse_sga = reusable_sga.as_ref().is_some_and(|pool| {
+        (pool.key == build_key || pool.body_mesh_hash == cur_body_mesh_hash)
+            && pool.bufs.len() == built_parts.len()
+    });
     let mut reused_sga_count = 0usize;
 
     for (bi, b) in built_parts.iter().enumerate() {
@@ -10981,6 +11049,7 @@ fn install_pack_on_ped(
         swapped_verts,
         swapped_tris,
         build_key: Some(build_key),
+        body_mesh_hash: cur_body_mesh_hash,
         was_fast_cache_hit,
         in_place_meta,
     })
@@ -13516,7 +13585,8 @@ impl BodyPackManager {
             pbr_count,
             held_dicts: false,
             cached_mpt0: None,
-            cached_build: None,
+            cached_builds: Vec::new(),
+            cached_volumetric_field: None,
         });
         Ok(self.cache.len() - 1)
     }
