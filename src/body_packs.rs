@@ -4452,9 +4452,33 @@ fn rebind_cached_clothing_refits(
     Some(out)
 }
 
-/// Cached GPU-ready geometry/UV/meshlet build artifacts for instant (<5 ms) reapply when hair,
-/// tattoos, mirror, shower, bed, sleep, or Appearance Menu rebuilds `CPedStreamRenderGfx`.
-const MAX_CACHED_BODY_BUILDS: usize = 8;
+/// Cached GPU-ready geometry/UV/meshlet build artifacts for instant reapplies when hair,
+/// tattoos, mirror, shower, bed, sleep, or Appearance Menu / UNDRESS rebuilds `CPedStreamRenderGfx`.
+/// Each slot holds ~2.5–3 MB of system RAM (0 VRAM, 0 FPS impact), so 64 slots (~160–190 MB max)
+/// comfortably covers dozens of outfits and undress combinations without LRU thrashing.
+const MAX_CACHED_BODY_BUILDS: usize = 64;
+
+/// Order-independent FNV-1a signature of the kept clothing components' `(vert_cap, stock_pal_hash,
+/// has_cloth)` tuples so putting garments back on in a different order than originally worn still
+/// produces the exact same `clothing_sig` and hits `cached_builds`.
+fn compute_clothing_sig(items: &[(u32, u64, bool)]) -> u64 {
+    let mut sorted: Vec<(u32, u64, bool)> = items.to_vec();
+    sorted.sort_unstable();
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for (vc, sph, hc) in sorted {
+        for b in vc.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for b in sph.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= hc as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
 
 /// Computes a fast structural hash of `built_parts` so `ReusableSgaPool` can reuse live VRAM
 /// `(vb_sga, md_sga)` buffers across clothing toggles whenever the VaM body mesh is identical
@@ -6979,20 +7003,11 @@ fn install_pack_on_ped(
 
     let skin_mode = crate::vanilla_skin::current_skin_mode();
     let clothing_sig: u64 = if wear_vanilla_clothing {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for cc in &clothing_comps {
-            for b in cc.vert_cap.to_le_bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            for b in cc.stock_pal_hash.to_le_bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            h ^= cc.has_cloth as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h
+        let items: Vec<(u32, u64, bool)> = clothing_comps
+            .iter()
+            .map(|cc| (cc.vert_cap, cc.stock_pal_hash, cc.has_cloth))
+            .collect();
+        compute_clothing_sig(&items)
     } else {
         0
     };
@@ -15986,5 +16001,19 @@ mod tests {
 
         // If a cached garment is missing from the live ped, reject the cache hit cleanly.
         assert!(rebind_cached_clothing_refits(&cached, &live[..1]).is_none());
+
+        // `compute_clothing_sig` must be order-independent across component array permutations.
+        let order_a = vec![
+            (350u32, 0xaaaa_u64, false),
+            (5452u32, 0x5555_6666_7777_8888u64, true),
+            (8126u32, 0x1111_2222_3333_4444u64, true),
+        ];
+        let order_b = vec![
+            (8126u32, 0x1111_2222_3333_4444u64, true),
+            (350u32, 0xaaaa_u64, false),
+            (5452u32, 0x5555_6666_7777_8888u64, true),
+        ];
+        assert_eq!(compute_clothing_sig(&order_a), compute_clothing_sig(&order_b));
+        assert_ne!(compute_clothing_sig(&order_a), compute_clothing_sig(&order_a[..2]));
     }
 }
