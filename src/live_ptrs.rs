@@ -152,6 +152,20 @@ pub(crate) fn is_readable(addr: usize, len: usize) -> bool {
     viper::native_vehicle::is_readable(addr, len)
 }
 
+/// Real `VirtualQuery` readability check that **always** bypasses `TRUST_LIVE` (so freed/recycled
+/// shaders can never be trusted blindly), while still using `ScopedRegionCacheGuard`'s
+/// single-operation region cache when active!
+#[inline]
+pub(crate) fn is_readable_real(addr: usize, len: usize) -> bool {
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    if RC_ACTIVE.load(Relaxed) {
+        return rc_query_flags(addr, len).is_some_and(|f| (f & 1) != 0);
+    }
+    viper::native_vehicle::is_readable(addr, len)
+}
+
 /// Checked writable-memory test (`r.writable()` + `[addr, addr + len)` inside committed region),
 /// accelerated by `ScopedRegionCacheGuard` when active!
 #[inline]

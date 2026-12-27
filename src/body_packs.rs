@@ -4419,9 +4419,37 @@ impl BuiltPart {
 struct CachedClothingRefit {
     comp_idx: usize,
     orig_drw: usize,
+    vert_cap: u32,
+    stock_pal_hash: u64,
     has_cloth: bool,
     /// `(model_idx, geom_idx, new_vb_bytes, bind_lo, bind_hi)`
     geoms: Vec<(usize, usize, Vec<u8>, [f32; 3], [f32; 3])>,
+}
+
+/// Re-binds cached clothing refit entries to the live clothing components
+/// `(comp_idx, orig_drw, vert_cap, stock_pal_hash, has_cloth)` by `(vert_cap, stock_pal_hash)` so
+/// putting a garment back on after RAGE9 re-streamed it to a new `orig_drw` address (or shifted
+/// `comp_idx`) still hits the fast-cache safely with zero stale `orig_drw` pointers. Returns
+/// `None` if any cached refit cannot be matched live.
+fn rebind_cached_clothing_refits(
+    cached: &[CachedClothingRefit],
+    live_comps: &[(usize, usize, u32, u64, bool)],
+) -> Option<Vec<CachedClothingRefit>> {
+    let mut used = vec![false; live_comps.len()];
+    let mut out = Vec::with_capacity(cached.len());
+    for refit in cached {
+        let pos = live_comps.iter().enumerate().position(|(i, &(_, drw, vc, sph, _))| {
+            !used[i] && vc == refit.vert_cap && sph == refit.stock_pal_hash && plausible(drw)
+        })?;
+        used[pos] = true;
+        let (idx, drw, _, _, has_cloth) = live_comps[pos];
+        let mut r = refit.clone();
+        r.comp_idx = idx;
+        r.orig_drw = drw;
+        r.has_cloth = has_cloth;
+        out.push(r);
+    }
+    Some(out)
 }
 
 /// Cached GPU-ready geometry/UV/meshlet build artifacts for instant (<5 ms) reapply when hair,
@@ -6953,14 +6981,6 @@ fn install_pack_on_ped(
     let clothing_sig: u64 = if wear_vanilla_clothing {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for cc in &clothing_comps {
-            for b in (cc.idx as u32).to_le_bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            for b in (cc.drw as u64).to_le_bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
             for b in cc.vert_cap.to_le_bytes() {
                 h ^= b as u64;
                 h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -6969,6 +6989,8 @@ fn install_pack_on_ped(
                 h ^= b as u64;
                 h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }
+            h ^= cc.has_cloth as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
         h
     } else {
@@ -7038,7 +7060,15 @@ fn install_pack_on_ped(
             .cached_builds
             .iter()
             .position(|cb| cb.key == build_key)
-            .map(|pos| {
+            .and_then(|pos| {
+                let live_refit_keys: Vec<(usize, usize, u32, u64, bool)> = clothing_comps
+                    .iter()
+                    .map(|cc| (cc.idx, cc.drw, cc.vert_cap, cc.stock_pal_hash, cc.has_cloth))
+                    .collect();
+                let rebound_refits = rebind_cached_clothing_refits(
+                    &loaded.cached_builds[pos].clothing_refits,
+                    &live_refit_keys,
+                )?;
                 // Promote hit to MRU (back of Vec).
                 let cb = loaded.cached_builds.remove(pos);
                 let out = (
@@ -7049,10 +7079,10 @@ fn install_pack_on_ped(
                     cb.was_simplified,
                     cb.genital_rig.clone(),
                     cb.high_heels_active,
-                    cb.clothing_refits.clone(),
+                    rebound_refits,
                 );
                 loaded.cached_builds.push(cb);
-                out
+                Some(out)
             })
     } else {
         None
@@ -8956,6 +8986,8 @@ fn install_pack_on_ped(
                 clothing_refits.push(CachedClothingRefit {
                     comp_idx: cc.idx,
                     orig_drw: cc.drw,
+                    vert_cap: cc.vert_cap,
+                    stock_pal_hash: cc.stock_pal_hash,
                     has_cloth: cc.has_cloth,
                     geoms: comp_geoms_refit,
                 });
@@ -12610,7 +12642,7 @@ fn tick_swap_textures(
     crate::avatar_swap::SKIN_TRUST.store(false, core::sync::atomic::Ordering::Relaxed);
     let live_readable = |addr: usize, len: usize| -> bool {
         crate::avatar_swap::is_canonical_user_ptr(addr)
-            && viper::native_vehicle::is_readable(addr, len)
+            && crate::live_ptrs::is_readable_real(addr, len)
     };
     if any_skin_rebuilt {
         // RAGE9 just rebuilt skin/component tables in-place: drop cached `(shader, slot)` entries,
@@ -15917,5 +15949,42 @@ mod tests {
         assert_eq!(mgr.find_pack_index_by_folder("Female/Lucia"), Some(0));
         assert_eq!(mgr.find_pack_index_by_folder("Lucia"), Some(0));
         assert_eq!(mgr.find_pack_index_by_folder("Matthew"), None);
+    }
+
+    #[test]
+    fn rebind_cached_clothing_refits_tracks_restreamed_drawables_and_rejects_missing() {
+        let cached = vec![
+            CachedClothingRefit {
+                comp_idx: 20,
+                orig_drw: 0x2087_e3a3_d0,
+                vert_cap: 8126,
+                stock_pal_hash: 0x1111_2222_3333_4444,
+                has_cloth: true,
+                geoms: Vec::new(),
+            },
+            CachedClothingRefit {
+                comp_idx: 19,
+                orig_drw: 0x207b_d1e9_50,
+                vert_cap: 5452,
+                stock_pal_hash: 0x5555_6666_7777_8888,
+                has_cloth: false,
+                geoms: Vec::new(),
+            },
+        ];
+        // Both garments re-streamed to brand-new heap pointers and shifted component indices.
+        let live = vec![
+            (18usize, 0x2099_0000_10usize, 5452u32, 0x5555_6666_7777_8888u64, true),
+            (19usize, 0x2099_0000_20usize, 8126u32, 0x1111_2222_3333_4444u64, true),
+        ];
+        let rebound = rebind_cached_clothing_refits(&cached, &live).expect("should match live");
+        assert_eq!(rebound.len(), 2);
+        assert_eq!(rebound[0].comp_idx, 19);
+        assert_eq!(rebound[0].orig_drw, 0x2099_0000_20);
+        assert_eq!(rebound[1].comp_idx, 18);
+        assert_eq!(rebound[1].orig_drw, 0x2099_0000_10);
+        assert!(rebound[1].has_cloth);
+
+        // If a cached garment is missing from the live ped, reject the cache hit cleanly.
+        assert!(rebind_cached_clothing_refits(&cached, &live[..1]).is_none());
     }
 }

@@ -98,15 +98,7 @@ pub(crate) const fn valid_user_addr(p: usize) -> bool {
 }
 
 fn pal_mem_writable(addr: usize, len: usize) -> bool {
-    if !plausible(addr) || len == 0 {
-        return false;
-    }
-    viper_rt::sys::query(addr).is_some_and(|r| {
-        r.writable()
-            && r.base
-                .checked_add(r.size)
-                .is_some_and(|rend| addr >= r.base && addr.checked_add(len).is_some_and(|e| e <= rend))
-    })
+    plausible(addr) && crate::live_ptrs::is_writable(addr, len)
 }
 
 /// Unaligned writable-memory check for 2-byte aligned GPU `pmap` arrays (`y + 2`).
@@ -210,15 +202,7 @@ pub(crate) fn sga_u16_writable(addr: usize, len: usize) -> bool {
         if skin_trusted() {
             return true;
         }
-        if let Some(r) = viper_rt::sys::query(addr) {
-            r.committed
-                && (r.writable() || r.protect == 0x02)
-                && r.base.checked_add(r.size).is_some_and(|rend| {
-                    addr >= r.base && addr.checked_add(len).is_some_and(|e| e <= rend)
-                })
-        } else {
-            crate::live_ptrs::is_readable(addr, len)
-        }
+        crate::live_ptrs::is_readable_real(addr, len)
     }
 }
 
@@ -1154,11 +1138,12 @@ pub(crate) fn validate_live_shader_with(
     read_bytes(locals, &mut first) && read_bytes(last_addr, &mut last)
 }
 
-/// Validates a live RAGE9 `grmShader*` using real `VirtualQuery` (`viper::native_vehicle::is_readable`,
-/// bypassing `TRUST_LIVE` so freed/rebuilt shader pointers can NEVER slip past during texture bind).
+/// Validates a live RAGE9 `grmShader*` using real `VirtualQuery` (`live_ptrs::is_readable_real`,
+/// bypassing `TRUST_LIVE` so freed/rebuilt shader pointers can NEVER slip past during texture bind,
+/// while still using `ScopedRegionCacheGuard`'s single-operation cache when active).
 pub(crate) fn validate_live_shader(sh: usize) -> bool {
     validate_live_shader_with(sh, &|addr, dst| {
-        if !is_canonical_user_ptr(addr) || !viper::native_vehicle::is_readable(addr, dst.len()) {
+        if !is_canonical_user_ptr(addr) || !crate::live_ptrs::is_readable_real(addr, dst.len()) {
             return false;
         }
         unsafe {
@@ -1277,11 +1262,11 @@ pub(crate) fn read_live_shader_data_entries_with(
 }
 
 /// Live wrapper for [`read_live_shader_data_entries_with`] using `is_canonical_user_ptr` +
-/// `viper::native_vehicle::is_readable` (bypasses `TRUST_LIVE` so freed/recycled shaders during
-/// character switch can NEVER fault on `[sh + 0x10]`).
+/// `live_ptrs::is_readable_real` (bypasses `TRUST_LIVE` so freed/recycled shaders during
+/// character switch can NEVER fault on `[sh + 0x10]`, while using `ScopedRegionCacheGuard`).
 pub(crate) fn read_live_shader_data_entries(sg: usize) -> Vec<(usize, usize)> {
     read_live_shader_data_entries_with(sg, &|addr, dst| {
-        if !is_canonical_user_ptr(addr) || !viper::native_vehicle::is_readable(addr, dst.len()) {
+        if !is_canonical_user_ptr(addr) || !crate::live_ptrs::is_readable_real(addr, dst.len()) {
             return false;
         }
         unsafe {
@@ -1291,10 +1276,11 @@ pub(crate) fn read_live_shader_data_entries(sg: usize) -> Vec<(usize, usize)> {
     })
 }
 
-/// Validates a live RAGE9 `grmShaderGroup*` using real `VirtualQuery` (bypasses `TRUST_LIVE`).
+/// Validates a live RAGE9 `grmShaderGroup*` using real `VirtualQuery` (bypasses `TRUST_LIVE`,
+/// accelerated by `ScopedRegionCacheGuard` when active).
 pub(crate) fn validate_live_shader_group(sg: usize) -> bool {
     validate_live_shader_group_with(sg, &|addr, dst| {
-        if !is_canonical_user_ptr(addr) || !viper::native_vehicle::is_readable(addr, dst.len()) {
+        if !is_canonical_user_ptr(addr) || !crate::live_ptrs::is_readable_real(addr, dst.len()) {
             return false;
         }
         unsafe {
