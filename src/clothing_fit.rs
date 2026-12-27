@@ -526,6 +526,56 @@ pub fn is_vanilla_toenail_component_with_skel(
     false
 }
 
+/// Returns `true` when a preserved vanilla clothing component's bone palette belongs exclusively
+/// to rigid wrist/hand/finger jewelry (bracelets, watches, bangles, rings) or head/neck jewelry
+/// (earrings, glasses, hats, chokers).
+///
+/// Per GTA V / FiveM / Outfit Studio practice, rigid extremity jewelry is rigidly skinned to its
+/// skeleton bone (`SKEL_L_Forearm`/`SKEL_R_Forearm`/`SKEL_L_Hand`/`SKEL_R_Hand`/`SKEL_Head`) and
+/// MUST NOT be per-vertex surface-deformed or have VaM finger/wrist weights copied onto it (which
+/// crushes circular bangles/bracelets into jagged shards). Shirts, jackets, and sleeves always
+/// include `SKEL_Spine*`/`SKEL_Clavicle`/`SKEL_UpperArm` so they return `false`.
+pub fn is_rigid_extremity_accessory_palette<F1, F2>(
+    stock_pal: &[u32],
+    mut is_forearm_or_hand_bone: F1,
+    mut is_head_or_neck_bone: F2,
+) -> bool
+where
+    F1: FnMut(u32) -> bool,
+    F2: FnMut(u32) -> bool,
+{
+    if stock_pal.is_empty() {
+        return false;
+    }
+    let mut all_forearm_hand = true;
+    let mut all_head_neck = true;
+    for &bid in stock_pal {
+        if all_forearm_hand && !is_forearm_or_hand_bone(bid) {
+            all_forearm_hand = false;
+        }
+        if all_head_neck && !is_head_or_neck_bone(bid) {
+            all_head_neck = false;
+        }
+        if !all_forearm_hand && !all_head_neck {
+            return false;
+        }
+    }
+    all_forearm_hand || all_head_neck
+}
+
+/// Returns `true` when a preserved vanilla clothing component's bone palette belongs exclusively
+/// to lower-leg / foot / toe bones (`SKEL_L_Calf`, `SKEL_R_Calf`, `SKEL_L_Foot`, `SKEL_R_Foot`,
+/// and their descendants — zero thigh/pelvis/spine/arm/head bones).
+///
+/// Matches GTA V/VI footwear components (`feet` slot: sneakers, boots, loafers, sandals) even
+/// when the drawable's quantized vertex buffer stores ankle-local Z coordinates (`z ≈ -0.15..0.0`).
+pub fn is_footwear_only_palette<F>(stock_pal: &[u32], mut is_calf_or_foot_bone: F) -> bool
+where
+    F: FnMut(u32) -> bool,
+{
+    !stock_pal.is_empty() && stock_pal.iter().all(|&bid| is_calf_or_foot_bone(bid))
+}
+
 /// Palette-aware vanilla toenail detector (static-hash wrapper around
 /// [`is_vanilla_toenail_component_with_skel`]).
 #[inline]
@@ -643,6 +693,50 @@ pub fn detect_high_heels(
         left_drop_mm: l.or(r).unwrap_or(0.0) * 1000.0,
         right_drop_mm: r.or(l).unwrap_or(0.0) * 1000.0,
     })
+}
+
+/// Detects enclosed opaque flat footwear (sneakers, boots, loafers) below the ankle so VaM foot
+/// triangles inside the shoe can be culled (matching GTA V's native footwear behavior) without
+/// ever touching bare feet or open-toe sandals/flip-flops.
+///
+/// Requires substantial opaque geometry on both sides (`>= 80` vertices per foot below
+/// `ankle_z + 3 cm`) AND enclosed forefoot/midfoot upper coverage (vertical span `>= 3.2 cm` in
+/// the forward toe-box `y < ankle_y - 0.05`, which flat sandal soles lack).
+pub fn detect_closed_flat_shoes(
+    ankle_l: Option<[f32; 3]>,
+    ankle_r: Option<[f32; 3]>,
+    opaque_shoe_pts: &[[f32; 3]],
+) -> bool {
+    let (Some(al), Some(ar)) = (ankle_l, ankle_r) else {
+        return false;
+    };
+    if opaque_shoe_pts.len() < 160 {
+        return false;
+    }
+    let check_side = |ank: [f32; 3]| -> bool {
+        let mut count = 0usize;
+        let mut toe_z_min = f32::MAX;
+        let mut toe_z_max = f32::MIN;
+        let mut toe_cnt = 0usize;
+        for &p in opaque_shoe_pts {
+            if (p[0] - ank[0]).abs() > 0.14 || p[2] > ank[2] + 0.03 {
+                continue;
+            }
+            let dy = p[1] - ank[1];
+            if dy < -0.30 || dy > 0.14 {
+                continue;
+            }
+            count += 1;
+            // Midfoot + forefoot vamp/toe-box region (`2..24 cm` in front of ankle along `-Y`).
+            if dy < -0.02 && dy > -0.24 {
+                toe_z_min = toe_z_min.min(p[2]);
+                toe_z_max = toe_z_max.max(p[2]);
+                toe_cnt += 1;
+            }
+        }
+        count >= 80 && toe_cnt >= 16 && (toe_z_max - toe_z_min) >= 0.024
+    };
+    check_side(al) && check_side(ar)
 }
 
 /// Computes a per-triangle keep mask (`true` = keep, `false` = drop) for High-Heel Option A:
@@ -1082,7 +1176,12 @@ impl BodySurfaceGrid {
         let max_lat2 = max_lat * max_lat;
         let c = cell_of_5cm(p);
         let mut best_score = f32::MAX;
-        let mut best: Option<([f32; 3], [f32; 3], f32)> = None;
+        let mut best: Option<([f32; 3], [f32; 3], f32, f32)> = None;
+        // Closest front-facing outer body surface where `p` is ALREADY cleanly outside
+        // (`signed_d >= clearance`). A distant triangle behind the outer skin (e.g. an internal
+        // vaginal/anal canal wall, opposite inner thigh, or far side of a wrist 60–105 mm away)
+        // MUST NEVER override an outer skin triangle right in front of `p`!
+        let mut closest_clear_d2 = f32::MAX;
 
         for gx in (c[0] - 2)..=(c[0] + 2) {
             for gy in (c[1] - 2)..=(c[1] + 2) {
@@ -1106,12 +1205,40 @@ impl BodySurfaceGrid {
                         let q = closest_point_on_triangle(p, t.a, t.b, t.c);
                         let d = sub3(p, q);
                         let signed_d = dot3(d, t.nrm);
-                        if signed_d >= clearance || signed_d < -MAX_REFIT_OUT {
-                            continue;
-                        }
                         let d2 = dot3(d, d);
                         let lat2 = (d2 - signed_d * signed_d).max(0.0);
                         if lat2 > max_lat2 {
+                            continue;
+                        }
+                        // Record closer front-facing outer skin where `p` is already clear.
+                        if signed_d >= clearance {
+                            if (!has_nrm || ndot >= 0.25) && d2 < closest_clear_d2 {
+                                closest_clear_d2 = d2;
+                            }
+                            continue;
+                        }
+                        let in_breast_dome = t.nrm[1] < -0.10
+                            && p[2] >= 0.14
+                            && p[2] <= 0.44
+                            && p[0].abs() <= 0.22;
+                        // Strictly rear half (`p[1] > 0.02`) so front-pelvis double-sided
+                        // g-string inner-lining vertices (`p[1] < 0`, `n = +Y`) can NEVER match
+                        // rear glute triangles 100mm away and pull the front of the g-string!
+                        let in_glute_dome = t.nrm[1] > 0.10
+                            && p[1] > 0.02
+                            && p[2] >= -0.28
+                            && p[2] <= 0.10
+                            && p[0].abs() <= 0.22;
+                        // Allow full `MAX_REFIT_OUT` penetration depth on convex breast and glute
+                        // domes (e.g. flat tube skirts buried inside full VaM glutes), while
+                        // capping narrow limbs/pubis/wrists at 4.5 cm so opposite-side limb or
+                        // internal-cavity walls never launch 90-105 mm spikes.
+                        let max_pen_depth = if in_breast_dome || in_glute_dome {
+                            MAX_REFIT_OUT
+                        } else {
+                            0.045
+                        };
+                        if signed_d < -max_pen_depth {
                             continue;
                         }
                         // Allow steeper normal angles on:
@@ -1119,10 +1246,6 @@ impl BodySurfaceGrid {
                         // 2) steep front-chest breast/nipple domes (`t.nrm[1] < -0.10`,
                         //    `z in [0.14..0.44]`, `|x| < 0.22`) where bikini cup normals face
                         //    straight forward while the nipple cone & curved breast slope tilt!
-                        let in_breast_dome = t.nrm[1] < -0.10
-                            && p[2] >= 0.14
-                            && p[2] <= 0.44
-                            && p[0].abs() <= 0.22;
                         if has_nrm
                             && ndot < 0.25
                             && !(t.nrm[2] < -0.35 && signed_d < 0.0 && lat2 <= 0.025 * 0.025 && ndot >= 0.05)
@@ -1137,13 +1260,21 @@ impl BodySurfaceGrid {
                         let score = signed_d + sqrt_f32(lat2) * 0.45;
                         if score < best_score {
                             best_score = score;
-                            best = Some((q, t.nrm, signed_d));
+                            best = Some((q, t.nrm, signed_d, d2));
                         }
                     }
                 }
             }
         }
-        best
+        best.and_then(|(q, nrm, sd, d2)| {
+            // If `p` is already cleanly outside a CLOSER front-facing outer skin triangle, do NOT
+            // let a farther triangle behind the skin launch `p` outward!
+            if closest_clear_d2 < f32::MAX && d2 > closest_clear_d2 {
+                None
+            } else {
+                Some((q, nrm, sd))
+            }
+        })
     }
 
     /// Exact forward `-Y` projection query in the front chest / breast zone: returns the
@@ -1289,9 +1420,13 @@ const MIN_BREAST_CLEARANCE: f32 = 0.0180;
 const MIN_NIPPLE_APEX_CLEARANCE: f32 = 0.0220;
 /// Maximum outward garment inflation (`10.5 cm`) for general body refit.
 const MAX_REFIT_OUT: f32 = 0.105;
-/// Maximum outward garment inflation (`15.5 cm`) for the front-chest / breast dome envelope guard
-/// (`Pass 4b`), so flat vanilla bikini tops over large VaM busts are never clamped short of the nipple!
-const MAX_CHEST_REFIT_OUT: f32 = 0.155;
+/// Maximum refit displacement (`3.5 cm`) on front/side pelvis for skin-tight underwear/g-strings
+/// (`tight_conform && z < 0.14 && y <= 0.02`) so front g-string inner linings can never jump 10 cm.
+const MAX_TIGHT_PELVIS_REFIT: f32 = 0.035;
+/// Maximum outward garment inflation (`12.0 cm`) for the front-chest / breast dome envelope guard
+/// (`Pass 4b`), so flat vanilla bikini tops over large VaM busts clear the nipple without allowing
+/// runaway 15.5 cm spikes on opaque tops/jackets.
+const MAX_CHEST_REFIT_OUT: f32 = 0.120;
 /// Maximum inward garment conformance (`2.8 cm`, pulling loose waistbands gently onto a slimmer
 /// waist without creating a sharp V-fold pinch above full glutes).
 const MAX_REFIT_IN: f32 = 0.028;
@@ -1524,6 +1659,14 @@ pub fn refit_clothing_geometry_ex(
             }
         }
 
+        // Cap ALL `tight_conform` lower/pelvis vertices (`z < 0.14`, both front pubis AND rear
+        // gluteal-cleft thong strap!) at `35 mm` so a double-sided g-string can NEVER blast 101 mm
+        // out of the gluteal cleft (while `tight_conform == false` tube skirts still keep 105 mm!).
+        let max_out_here = if tight_conform && p[2] < 0.14 {
+            MAX_TIGHT_PELVIS_REFIT
+        } else {
+            MAX_REFIT_OUT
+        };
         let mut d = [0.0f32; 3];
         if !vanilla_body.is_empty() {
             if let Some((p_van, n_van, dist_van)) = vanilla_body.closest_surface(p, n, 0.085, -0.25) {
@@ -1548,7 +1691,11 @@ pub fn refit_clothing_geometry_ex(
                         // long `offset_van` vector (e.g. on a tube skirt or loose sleeve) never
                         // swings into a sharp V-fold!
                         let offset_van = sub3(p, p_van);
-                        let rot_w = 1.0 - smoothstep(0.025, 0.045, dist_van);
+                        let rot_w = if tight_conform && p[2] < 0.14 {
+                            0.0
+                        } else {
+                            1.0 - smoothstep(0.025, 0.045, dist_van)
+                        };
                         let offset_vam = if rot_w > 1e-4 {
                             let rotated =
                                 rotate_vec_from_to_clamped(offset_van, n_van, n_vam, 0.70710678);
@@ -1563,12 +1710,12 @@ pub fn refit_clothing_geometry_ex(
                         let p_target = add3(p_vam, offset_vam);
                         let raw_d = sub3(p_target, p);
                         let mut scaled_d = [raw_d[0] * w, raw_d[1] * w, raw_d[2] * w];
-                        // Clamp normal component to `[-MAX_REFIT_IN, MAX_REFIT_OUT]` AND clamp
+                        // Clamp normal component to `[-MAX_REFIT_IN, max_out_here]` AND clamp
                         // tangential shear (`<= 2.5 cm` outward, `<= 1.5 cm` inward) so slimmer
                         // lower-back arches right above full glutes NEVER yank a tube skirt
                         // waistband sideways into a sharp top-back V-fold!
                         let dn = dot3(scaled_d, n_van);
-                        let dn_clamped = dn.clamp(-MAX_REFIT_IN, MAX_REFIT_OUT);
+                        let dn_clamped = dn.clamp(-MAX_REFIT_IN, max_out_here);
                         let mut dt = [
                             scaled_d[0] - n_van[0] * dn,
                             scaled_d[1] - n_van[1] * dn,
@@ -1586,8 +1733,8 @@ pub fn refit_clothing_geometry_ex(
                             n_van[2] * dn_clamped + dt[2],
                         ];
                         let dm2 = dot3(scaled_d, scaled_d);
-                        if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
-                            let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+                        if dm2 > max_out_here * max_out_here {
+                            let inv = max_out_here / sqrt_f32(dm2);
                             scaled_d = [scaled_d[0] * inv, scaled_d[1] * inv, scaled_d[2] * inv];
                         }
                         d = scaled_d;
@@ -1613,8 +1760,8 @@ pub fn refit_clothing_geometry_ex(
             }
             d = add3(d, penetration_push_vec(n_vam, n, push));
             let dm2 = dot3(d, d);
-            if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
-                let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+            if dm2 > max_out_here * max_out_here {
+                let inv = max_out_here / sqrt_f32(dm2);
                 d = [d[0] * inv, d[1] * inv, d[2] * inv];
                 break;
             }
@@ -1758,9 +1905,14 @@ pub fn refit_clothing_geometry_ex(
                 break;
             }
             let mut nd = add3(cur[c], penetration_push_vec(n_vam, canon_nrm[c], push));
+            let max_out_p4 = if tight_conform && canon_pos[c][2] < 0.14 {
+                MAX_TIGHT_PELVIS_REFIT
+            } else {
+                MAX_REFIT_OUT
+            };
             let dm2 = dot3(nd, nd);
-            if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
-                let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+            if dm2 > max_out_p4 * max_out_p4 {
+                let inv = max_out_p4 / sqrt_f32(dm2);
                 nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
                 cur[c] = nd;
                 floor_pushed = true;
@@ -1818,9 +1970,14 @@ pub fn refit_clothing_geometry_ex(
                     break;
                 }
                 let mut nd = add3(cur[c], penetration_push_vec(n_vam, canon_nrm[c], push));
+                let max_out_p4b = if tight_conform && canon_pos[c][2] < 0.14 {
+                    MAX_TIGHT_PELVIS_REFIT
+                } else {
+                    MAX_REFIT_OUT
+                };
                 let dm2 = dot3(nd, nd);
-                if dm2 > MAX_REFIT_OUT * MAX_REFIT_OUT {
-                    let inv = MAX_REFIT_OUT / sqrt_f32(dm2);
+                if dm2 > max_out_p4b * max_out_p4b {
+                    let inv = max_out_p4b / sqrt_f32(dm2);
                     nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
                     cur[c] = nd;
                     break;
@@ -1832,25 +1989,30 @@ pub fn refit_clothing_geometry_ex(
     } // end if any_moved
 
     // 4b. Forward `-Y` (plus subtle outward `±X` breast-contour wrap) breast & nipple dome
-    //     envelope guard (vertices + triangle centroids/edges):
-    //     strictly restricted to front-half chest vertices (`p[1] < -0.02`) so back straps at
-    //     `y >= -0.02` are NEVER yanked forward! Uses `MAX_CHEST_REFIT_OUT` (`15.5 cm`) so large
-    //     VaM busts over flat vanilla bikini tops are never clamped short of the nipple apex.
+    //     envelope guard (vertices + front-only triangle chords):
+    //     - Strictly restricted to the front breast zone (`z ∈ [0.14..0.44]`, `y < -0.02`,
+    //       `|x| <= 0.22`) so shorts/pants waistbands (`z <= 0.11`) and back straps (`y >= -0.02`)
+    //       are NEVER touched!
+    //     - Chord guard requires ALL 3 vertices of a triangle to lie on the front chest AND uses a
+    //       per-vertex `target_y` floor (never blindly adding `chord_dy` to already-clear front
+    //       vertices or yanking side/armpit/lining vertices forward — which previously blasted
+    //       opaque tops/jackets out to `y = -0.270` / `155 mm` spikes!).
+    //     - Followed by 1-ring spike clamping + 2 gentle Laplacian passes + a final per-vertex
+    //       clearance floor so opaque tops, dresses, and bikini cups stay 100% smooth and clip-free.
+    let mut pass4b_moved = false;
     for c in 0..cn {
         if ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
             continue;
         }
         let p = add3(canon_pos[c], cur[c]);
-        if p[2] < 0.10 || p[2] > 0.46 || p[1] >= -0.02 || p[0].abs() > 0.22 {
+        if p[2] < 0.14 || p[2] > 0.44 || p[1] >= -0.02 || p[0].abs() > 0.22 {
             continue;
         }
-        if let Some(y_front) = vam_body.front_chest_min_y(p[0], p[2], 0.032) {
+        if let Some(y_front) = vam_body.front_chest_min_y(p[0], p[2], 0.028) {
             let clearance = region_fabric_clearance(p, [0.0, -1.0, 0.0]);
             let target_y = y_front - clearance;
             if p[1] > target_y {
                 let dy = (target_y - p[1]).clamp(-MAX_CHEST_REFIT_OUT, 0.0);
-                // Add gentle lateral breast-side wrap (`0.20 * |dy|` outward in `±X` when `|x| > 0.04`)
-                // so nipples pointing slightly outward in `±X` never poke through the outer cup rim.
                 let dx = if p[0].abs() > 0.04 {
                     p[0].signum() * (-dy) * 0.20
                 } else {
@@ -1863,11 +2025,15 @@ pub fn refit_clothing_geometry_ex(
                     nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
                 }
                 cur[c] = nd;
+                pass4b_moved = true;
             }
         }
     }
+    let is_front_chest = |pt: [f32; 3]| -> bool {
+        pt[2] >= 0.14 && pt[2] <= 0.44 && pt[1] < -0.02 && pt[0].abs() <= 0.22
+    };
     for _ in 0..2 {
-        let mut chord_dy: Vec<f32> = vec![0.0; cn];
+        let mut chord_target_y: Vec<f32> = vec![f32::MAX; cn];
         let mut any_chord = false;
         for &[ia, ib, ic] in cloth_tris {
             let (a_i, b_i, c_i) = (ia as usize, ib as usize, ic as usize);
@@ -1878,54 +2044,164 @@ pub fn refit_clothing_geometry_ex(
             let pa = add3(canon_pos[ca], cur[ca]);
             let pb = add3(canon_pos[cb], cur[cb]);
             let pc = add3(canon_pos[cc], cur[cc]);
+            // All 3 corners must lie on the front chest — side walls, sleeves, armholes, and
+            // back-to-front thickness triangles MUST NOT trigger chord pushes!
+            if !is_front_chest(pa) || !is_front_chest(pb) || !is_front_chest(pc) {
+                continue;
+            }
             let cent = [
                 (pa[0] + pb[0] + pc[0]) / 3.0,
                 (pa[1] + pb[1] + pc[1]) / 3.0,
                 (pa[2] + pb[2] + pc[2]) / 3.0,
             ];
-            if cent[2] < 0.10 || cent[2] > 0.46 || cent[1] >= -0.02 || cent[0].abs() > 0.22 {
-                continue;
-            }
             let samples = [
                 cent,
                 [(pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5, (pa[2] + pb[2]) * 0.5],
                 [(pb[0] + pc[0]) * 0.5, (pb[1] + pc[1]) * 0.5, (pb[2] + pc[2]) * 0.5],
                 [(pc[0] + pa[0]) * 0.5, (pc[1] + pa[1]) * 0.5, (pc[2] + pa[2]) * 0.5],
             ];
-            let mut min_dy = 0.0f32;
+            let mut min_target_y = f32::MAX;
             for sp in samples {
-                if let Some(y_front) = vam_body.front_chest_min_y(sp[0], sp[2], 0.032) {
+                if let Some(y_front) = vam_body.front_chest_min_y(sp[0], sp[2], 0.028) {
                     let clearance = region_fabric_clearance(sp, [0.0, -1.0, 0.0]);
                     let target_y = y_front - clearance;
-                    if sp[1] > target_y {
-                        let dy = (target_y - sp[1]).clamp(-0.065, 0.0);
-                        if dy < min_dy {
-                            min_dy = dy;
-                        }
+                    if sp[1] > target_y && target_y < min_target_y {
+                        min_target_y = target_y;
                     }
                 }
             }
-            if min_dy < -1e-4 {
-                any_chord = true;
+            if min_target_y < f32::MAX {
                 for &cid in &[ca, cb, cc] {
-                    if min_dy < chord_dy[cid] {
-                        chord_dy[cid] = min_dy;
+                    if min_target_y < chord_target_y[cid] {
+                        chord_target_y[cid] = min_target_y;
                     }
+                }
+            }
+        }
+        for c in 0..cn {
+            if chord_target_y[c] < f32::MAX {
+                let p = add3(canon_pos[c], cur[c]);
+                // Only move vertices that are actually behind `chord_target_y[c]` (never blast
+                // vertices already in front of the breast out into spikes!).
+                if p[1] > chord_target_y[c] + 1e-4 {
+                    let dy = (chord_target_y[c] - p[1]).clamp(-0.035, 0.0);
+                    let mut nd = [cur[c][0], cur[c][1] + dy, cur[c][2]];
+                    let dm2 = dot3(nd, nd);
+                    if dm2 > MAX_CHEST_REFIT_OUT * MAX_CHEST_REFIT_OUT {
+                        let inv = MAX_CHEST_REFIT_OUT / sqrt_f32(dm2);
+                        nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
+                    }
+                    cur[c] = nd;
+                    any_chord = true;
+                    pass4b_moved = true;
                 }
             }
         }
         if !any_chord {
             break;
         }
-        for c in 0..cn {
-            if chord_dy[c] < -1e-4 {
-                let mut nd = [cur[c][0], cur[c][1] + chord_dy[c], cur[c][2]];
-                let dm2 = dot3(nd, nd);
-                if dm2 > MAX_CHEST_REFIT_OUT * MAX_CHEST_REFIT_OUT {
-                    let inv = MAX_CHEST_REFIT_OUT / sqrt_f32(dm2);
-                    nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
+    }
+    if pass4b_moved && !cloth_tris.is_empty() {
+        let mut adj4b: Vec<Vec<u32>> = vec![Vec::new(); cn];
+        for &[ia, ib, ic] in cloth_tris {
+            let (a_i, b_i, c_i) = (ia as usize, ib as usize, ic as usize);
+            if a_i >= vn || b_i >= vn || c_i >= vn {
+                continue;
+            }
+            let (a, b, c) = (canon_of[a_i], canon_of[b_i], canon_of[c_i]);
+            for &(u, v) in &[(a, b), (b, c), (c, a)] {
+                if u != v && !adj4b[u].contains(&(v as u32)) {
+                    adj4b[u].push(v as u32);
                 }
-                cur[c] = nd;
+                if u != v && !adj4b[v].contains(&(u as u32)) {
+                    adj4b[v].push(u as u32);
+                }
+            }
+        }
+        let mut next4b = cur.clone();
+        // 1-ring spike clamp (1.5 cm max deviation from 1-ring average) + 2 gentle Laplacian passes
+        // across front-chest neighborhood so opaque garments never show sharp creases or spikes!
+        for c in 0..cn {
+            let nbrs = &adj4b[c];
+            if nbrs.is_empty() || ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
+                next4b[c] = cur[c];
+                continue;
+            }
+            let p = add3(canon_pos[c], cur[c]);
+            if p[2] < 0.08 || p[2] > 0.50 {
+                next4b[c] = cur[c];
+                continue;
+            }
+            let (mut sx, mut sy, mut sz) = (0.0f32, 0.0f32, 0.0f32);
+            for &nb in nbrs {
+                let v = cur[nb as usize];
+                sx += v[0];
+                sy += v[1];
+                sz += v[2];
+            }
+            let inv = 1.0 / nbrs.len() as f32;
+            let avg = [sx * inv, sy * inv, sz * inv];
+            let diff = sub3(cur[c], avg);
+            let d2 = dot3(diff, diff);
+            if d2 > 0.015 * 0.015 {
+                let scale = 0.015 / sqrt_f32(d2);
+                next4b[c] = [avg[0] + diff[0] * scale, avg[1] + diff[1] * scale, avg[2] + diff[2] * scale];
+            } else {
+                next4b[c] = cur[c];
+            }
+        }
+        core::mem::swap(&mut cur, &mut next4b);
+        for _ in 0..2 {
+            for c in 0..cn {
+                let nbrs = &adj4b[c];
+                if nbrs.is_empty() || ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
+                    next4b[c] = cur[c];
+                    continue;
+                }
+                let p = add3(canon_pos[c], cur[c]);
+                if p[2] < 0.08 || p[2] > 0.50 {
+                    next4b[c] = cur[c];
+                    continue;
+                }
+                let (mut sx, mut sy, mut sz) = (0.0f32, 0.0f32, 0.0f32);
+                for &nb in nbrs {
+                    let v = cur[nb as usize];
+                    sx += v[0];
+                    sy += v[1];
+                    sz += v[2];
+                }
+                let inv = 1.0 / nbrs.len() as f32;
+                next4b[c] = [
+                    0.70 * cur[c][0] + 0.30 * (sx * inv),
+                    0.70 * cur[c][1] + 0.30 * (sy * inv),
+                    0.70 * cur[c][2] + 0.30 * (sz * inv),
+                ];
+            }
+            core::mem::swap(&mut cur, &mut next4b);
+        }
+        // Final per-vertex front-chest clearance floor so smoothing never pulls a bikini cup back
+        // inside the nipple apex!
+        for c in 0..cn {
+            if ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
+                continue;
+            }
+            let p = add3(canon_pos[c], cur[c]);
+            if !is_front_chest(p) {
+                continue;
+            }
+            if let Some(y_front) = vam_body.front_chest_min_y(p[0], p[2], 0.028) {
+                let clearance = region_fabric_clearance(p, [0.0, -1.0, 0.0]);
+                let target_y = y_front - clearance;
+                if p[1] > target_y {
+                    let dy = (target_y - p[1]).clamp(-MAX_CHEST_REFIT_OUT, 0.0);
+                    let mut nd = [cur[c][0], cur[c][1] + dy, cur[c][2]];
+                    let dm2 = dot3(nd, nd);
+                    if dm2 > MAX_CHEST_REFIT_OUT * MAX_CHEST_REFIT_OUT {
+                        let inv = MAX_CHEST_REFIT_OUT / sqrt_f32(dm2);
+                        nd = [nd[0] * inv, nd[1] * inv, nd[2] * inv];
+                    }
+                    cur[c] = nd;
+                }
             }
         }
     }
@@ -1935,6 +2211,7 @@ pub fn refit_clothing_geometry_ex(
     //     `region_fabric_clearance` (`1.2 mm` legs/pelvis/g-string, `2.2 mm` glutes) so fishnet
     //     stockings and g-strings hug the VaM skin instead of floating in a puffy bubble!
     if tight_conform {
+        let mut pass4c_moved = false;
         for c in 0..cn {
             if ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az) {
                 continue;
@@ -1948,18 +2225,83 @@ pub fn refit_clothing_geometry_ex(
             if let Some((q, n_vam, _dist)) = vam_body.closest_surface(p_cand, n, 0.026, 0.25) {
                 let signed_d = dot3(sub3(p_cand, q), n_vam);
                 let target = region_fabric_clearance(p_cand, n);
-                if signed_d > target && signed_d < 0.026 {
+                if signed_d > target + 0.0012 && signed_d < 0.026 {
                     let w = 1.0 - smoothstep(0.015, 0.026, signed_d);
-                    let pull = (signed_d - target) * w;
+                    let pull = ((signed_d - target) * w).min(0.012);
                     if pull > 1e-4 {
                         cur[c] = [
                             cur[c][0] - n_vam[0] * pull,
                             cur[c][1] - n_vam[1] * pull,
                             cur[c][2] - n_vam[2] * pull,
                         ];
+                        pass4c_moved = true;
                     }
                 }
             }
+        }
+        // Smooth Pass 4c pulls gently so g-strings and tights sit crease-free without sharp folds.
+        if pass4c_moved && !cloth_tris.is_empty() {
+            let mut adj4c: Vec<Vec<u32>> = vec![Vec::new(); cn];
+            for &[ia, ib, ic] in cloth_tris {
+                let (a_i, b_i, c_i) = (ia as usize, ib as usize, ic as usize);
+                if a_i >= vn || b_i >= vn || c_i >= vn {
+                    continue;
+                }
+                let (a, b, c) = (canon_of[a_i], canon_of[b_i], canon_of[c_i]);
+                let mut add = |u: usize, v: usize| {
+                    if u == v {
+                        return;
+                    }
+                    let list = &mut adj4c[u];
+                    let v32 = v as u32;
+                    if list.len() < 16 && !list.contains(&v32) {
+                        list.push(v32);
+                    }
+                };
+                add(a, b);
+                add(a, c);
+                add(b, a);
+                add(b, c);
+                add(c, a);
+                add(c, b);
+            }
+            let mut next4c = vec![[0.0f32; 3]; cn];
+            for c in 0..cn {
+                let nbrs = &adj4c[c];
+                if nbrs.len() < 2
+                    || ankle_guard_z.is_some_and(|az| canon_pos[c][2] < az)
+                    || add3(canon_pos[c], cur[c])[2] >= 0.14
+                {
+                    next4c[c] = cur[c];
+                    continue;
+                }
+                let (mut sx, mut sy, mut sz) = (0.0f32, 0.0f32, 0.0f32);
+                for &nb in nbrs {
+                    let v = cur[nb as usize];
+                    sx += v[0];
+                    sy += v[1];
+                    sz += v[2];
+                }
+                let inv = 1.0 / nbrs.len() as f32;
+                let avg = [sx * inv, sy * inv, sz * inv];
+                let diff = sub3(cur[c], avg);
+                let d2 = dot3(diff, diff);
+                if d2 > 0.012 * 0.012 {
+                    let scale = 0.012 / sqrt_f32(d2);
+                    next4c[c] = [
+                        avg[0] + diff[0] * scale,
+                        avg[1] + diff[1] * scale,
+                        avg[2] + diff[2] * scale,
+                    ];
+                } else {
+                    next4c[c] = [
+                        0.75 * cur[c][0] + 0.25 * avg[0],
+                        0.75 * cur[c][1] + 0.25 * avg[1],
+                        0.75 * cur[c][2] + 0.25 * avg[2],
+                    ];
+                }
+            }
+            core::mem::swap(&mut cur, &mut next4c);
         }
     }
 
@@ -4424,8 +4766,8 @@ mod tests {
 
     #[test]
     fn pass4b_chest_envelope_clears_large_bust_beyond_105mm_and_breast_spine_lock_merges() {
-        // 1. Flat vanilla bikini cup at y = -0.055 over a large VaM nipple at y = -0.175:
-        //    requires 142 mm forward displacement (beyond general MAX_REFIT_OUT = 105 mm!).
+        // 1. Flat vanilla bikini cup at y = -0.080 over a large VaM nipple at y = -0.175:
+        //    requires ~117 mm forward displacement (beyond general MAX_REFIT_OUT = 105 mm, within 120 mm!).
         let big_bust_pos = [
             [0.06, -0.175, 0.25],
             [0.12, -0.175, 0.25],
@@ -4439,9 +4781,9 @@ mod tests {
         );
         let empty_van = BodySurfaceGrid::build(&[], &[], &[]);
         let cup_pos = [
-            [0.06, -0.055, 0.25],
-            [0.12, -0.055, 0.25],
-            [0.09, -0.055, 0.31],
+            [0.06, -0.080, 0.25],
+            [0.12, -0.080, 0.25],
+            [0.09, -0.080, 0.31],
         ];
         let cup_nrm = [[0.0, -1.0, 0.0]; 3];
         let (refit_cup, _) =
@@ -4453,6 +4795,154 @@ mod tests {
                 p[1]
             );
         }
+
+        // 1b. Anti-spike regression (bobinson v0.5.1 opaque top & shorts spiking):
+        //     A side-wall triangle connecting an already-clear front top vertex (y=-0.180) to a
+        //     side/armpit vertex (y=+0.020) over a VaM breast at y=-0.143 MUST NOT blast the front
+        //     vertex to y=-0.270 and MUST NOT yank the side vertex forward!
+        let bust_143 = BodySurfaceGrid::build(
+            &[[0.06, -0.143, 0.24], [0.12, -0.143, 0.24], [0.09, -0.143, 0.30]],
+            &[[0.0, -1.0, 0.0]; 3],
+            &[[0, 1, 2]],
+        );
+        let sidewall_pos = [
+            [0.09, -0.180, 0.26], // front vertex already 37mm in front of breast!
+            [0.12, -0.180, 0.26], // front vertex already 37mm in front of breast!
+            [0.14, 0.020, 0.26],  // side/armpit vertex behind front!
+        ];
+        let sidewall_nrm = [[0.0, -1.0, 0.0], [0.5, -0.866, 0.0], [1.0, 0.0, 0.0]];
+        let (refit_sw, _) = refit_clothing_geometry(
+            &sidewall_pos,
+            &sidewall_nrm,
+            &[[0, 1, 2]],
+            &empty_van,
+            &bust_143,
+            Some(-0.88),
+        );
+        assert!(
+            (refit_sw[0][1] - (-0.180)).abs() < 1e-3,
+            "already-clear front top vertex must NOT spike forward past -0.180, got y={:.4}",
+            refit_sw[0][1]
+        );
+        assert!(
+            (refit_sw[2][1] - 0.020).abs() < 1e-3,
+            "side/armpit vertex at y=+0.020 must NOT be yanked forward by Pass 4b chord loop, got y={:.4}",
+            refit_sw[2][1]
+        );
+
+        // 1c. Closest-surface-first penetration guard (bobinson v0.5.2-beta.1 g-string bug):
+        //     A g-string vertex sitting 2mm outside the outer pubic skin (y=-0.100, skin at
+        //     y=-0.098) with a deep internal vaginal-canal triangle 85mm behind it (y=-0.015,
+        //     same -Y normal) MUST NOT skip the outer skin and blast outward by 85mm!
+        let pubis_plus_canal = BodySurfaceGrid::build(
+            &[
+                // Outer pubic skin at y = -0.098
+                [-0.04, -0.098, -0.14],
+                [0.04, -0.098, -0.14],
+                [0.00, -0.098, -0.06],
+                // Deep internal vaginal canal wall at y = -0.015 (85 mm behind g-string)
+                [-0.03, -0.015, -0.14],
+                [0.03, -0.015, -0.14],
+                [0.00, -0.015, -0.06],
+            ],
+            &[[0.0, -1.0, 0.0]; 6],
+            &[[0, 1, 2], [3, 4, 5]],
+        );
+        let gstring_pos = [
+            [-0.02, -0.100, -0.11],
+            [0.02, -0.100, -0.11],
+            [0.00, -0.100, -0.08],
+        ];
+        let gstring_nrm = [[0.0, -1.0, 0.0]; 3];
+        let (refit_gs, gs_stats) = refit_clothing_geometry_ex(
+            &gstring_pos,
+            &gstring_nrm,
+            &[[0, 1, 2]],
+            &empty_van,
+            &pubis_plus_canal,
+            Some(-0.92),
+            true,
+        );
+        assert!(
+            gs_stats.max_out_mm < 5.0 && (refit_gs[0][1] - (-0.100)).abs() < 0.005,
+            "g-string outside pubic skin must NOT latch onto deep canal wall: out_max={:.1}mm y={:.4}",
+            gs_stats.max_out_mm,
+            refit_gs[0][1],
+        );
+
+        // 1d. Rigid extremity accessory palette guard (bobinson v0.5.2-beta.1 bracelet bug):
+        let l_forearm = crate::body_packs::joaat_lower("skel_l_forearm");
+        let l_hand = crate::body_packs::joaat_lower("skel_l_hand");
+        let head = crate::body_packs::joaat_lower("skel_head");
+        let pelvis = crate::body_packs::joaat_lower("skel_pelvis");
+        assert!(
+            is_rigid_extremity_accessory_palette(
+                &[l_forearm, l_hand],
+                |b| b == l_forearm || b == l_hand,
+                |b| b == head,
+            ),
+            "wrist/hand bracelet palette must be kept stock"
+        );
+        assert!(
+            is_rigid_extremity_accessory_palette(
+                &[head],
+                |b| b == l_forearm || b == l_hand,
+                |b| b == head,
+            ),
+            "head/earring accessory palette must be kept stock"
+        );
+        assert!(
+            !is_rigid_extremity_accessory_palette(
+                &[pelvis, l_forearm, l_hand],
+                |b| b == l_forearm || b == l_hand,
+                |b| b == head,
+            ),
+            "full torso/sleeve garment with pelvis/spine must still be refitted"
+        );
+
+        // 1e. Front g-string inner-lining (+Y normal at y=-0.11) MUST NOT match rear glutes
+        //     (y=+0.00..+0.12) via `in_glute_dome` and jump 100mm backward!
+        let rear_glute = BodySurfaceGrid::build(
+            &[[-0.04, 0.00, -0.10], [0.04, 0.00, -0.10], [0.00, 0.00, 0.02]],
+            &[[0.0, 1.0, 0.0]; 3],
+            &[[0, 1, 2]],
+        );
+        let front_lining = [[-0.02, -0.10, -0.06], [0.02, -0.10, -0.06], [0.00, -0.10, -0.02]];
+        let front_lining_nrm = [[0.0, 1.0, 0.0]; 3];
+        let (refit_fl, fl_stats) = refit_clothing_geometry_ex(
+            &front_lining,
+            &front_lining_nrm,
+            &[[0, 1, 2]],
+            &empty_van,
+            &rear_glute,
+            Some(-0.92),
+            true,
+        );
+        assert!(
+            fl_stats.max_out_mm < 5.0 && (refit_fl[0][1] - (-0.10)).abs() < 0.005,
+            "front g-string inner lining must NOT latch onto rear glute: out_max={:.1}mm y={:.4}",
+            fl_stats.max_out_mm,
+            refit_fl[0][1],
+        );
+
+        // 1f. Closed flat shoe detector: true for enclosed sneakers, false for bare feet & sandals.
+        let al = Some([0.09, 0.02, -0.92]);
+        let ar = Some([-0.09, 0.02, -0.92]);
+        assert!(!detect_closed_flat_shoes(al, ar, &[]), "bare feet must not cull");
+        let mut sneakers = Vec::new();
+        let mut sandals = Vec::new();
+        for side in [0.09f32, -0.09] {
+            for i in 0..90 {
+                let t = i as f32 / 90.0;
+                let y = 0.04 - t * 0.22;
+                let z_sole = -1.00;
+                let z_upper = if i % 2 == 0 { -0.93 } else { -1.00 };
+                sneakers.push([side, y, z_upper]);
+                sandals.push([side, y, z_sole + (i % 2) as f32 * 0.010]);
+            }
+        }
+        assert!(detect_closed_flat_shoes(al, ar, &sneakers), "enclosed sneakers must trigger foot cull");
+        assert!(!detect_closed_flat_shoes(al, ar, &sandals), "flat open-toe sandals must preserve feet");
 
         // 2. Clothed breast-to-spine lock: remaps BM/SEC/MH breast bones onto SKEL_Spine3,
         //    merges duplicate spine weights cleanly, and leaves non-breast vertices untouched!

@@ -5742,6 +5742,8 @@ fn install_pack_on_ped(
         stock_pal_hash: u64,
         has_cloth: bool,
         is_toenail: bool,
+        is_rigid_accessory: bool,
+        is_footwear: bool,
     }
     let wear_vanilla_clothing = crate::clothing_fit::wear_vanilla_clothing();
     let ankle_l: Option<[f32; 3]> = skeleton_bone_index(skel, joaat_lower("skel_l_foot"))
@@ -5785,11 +5787,16 @@ fn install_pack_on_ped(
     let mut kept_head_geoms: Vec<KeptHeadGeom> = Vec::new();
 
     let head_bi = skeleton_bone_index(skel, nm::BONE_HEAD).map(|i| i as usize);
+    let neck0_bi = skeleton_bone_index(skel, nm::BONE_NECK0).map(|i| i as usize);
+    let forearm_l_bi = skeleton_bone_index(skel, nm::BONE_L_FOREARM).map(|i| i as usize);
+    let forearm_r_bi = skeleton_bone_index(skel, nm::BONE_R_FOREARM).map(|i| i as usize);
     let head_bind_z = head_bi
         .and_then(|bi| binds.get(bi).copied().flatten())
         .map(|p| p[2]);
     let foot_l_bi = skeleton_bone_index(skel, nm::BONE_L_FOOT).map(|i| i as usize);
     let foot_r_bi = skeleton_bone_index(skel, nm::BONE_R_FOOT).map(|i| i as usize);
+    let calf_l_bi = skeleton_bone_index(skel, nm::BONE_L_CALF).map(|i| i as usize);
+    let calf_r_bi = skeleton_bone_index(skel, nm::BONE_R_CALF).map(|i| i as usize);
     let toe_l_bi = skeleton_bone_index(skel, nm::BONE_L_TOE0).map(|i| i as usize);
     let toe_r_bi = skeleton_bone_index(skel, nm::BONE_R_TOE0).map(|i| i as usize);
 
@@ -6194,6 +6201,47 @@ fn install_pack_on_ped(
                     );
                 }
             }
+            let is_rigid_accessory = !is_toenail
+                && crate::clothing_fit::is_rigid_extremity_accessory_palette(
+                    &stock_pal,
+                    |bid| {
+                        skeleton_bone_index(skel, bid)
+                            .map(|bi| {
+                                let bi = bi as usize;
+                                is_skel_bone_descendant(bi, &parents, forearm_l_bi)
+                                    || is_skel_bone_descendant(bi, &parents, forearm_r_bi)
+                            })
+                            .unwrap_or(false)
+                    },
+                    |bid| {
+                        skeleton_bone_index(skel, bid)
+                            .map(|bi| {
+                                let bi = bi as usize;
+                                is_skel_bone_descendant(bi, &parents, head_bi)
+                                    || is_skel_bone_descendant(bi, &parents, neck0_bi)
+                            })
+                            .unwrap_or(false)
+                    },
+                );
+            if is_rigid_accessory {
+                viper::log!(
+                    "body_packs: clothing_fit: kept rigid extremity accessory comp[{i}] stock (v={vert_cap}, pal={})",
+                    stock_pal.len(),
+                );
+            }
+            let is_footwear = !is_toenail
+                && !is_rigid_accessory
+                && crate::clothing_fit::is_footwear_only_palette(&stock_pal, |bid| {
+                    skeleton_bone_index(skel, bid)
+                        .map(|bi| {
+                            let bi = bi as usize;
+                            is_skel_bone_descendant(bi, &parents, calf_l_bi)
+                                || is_skel_bone_descendant(bi, &parents, calf_r_bi)
+                                || is_skel_bone_descendant(bi, &parents, foot_l_bi)
+                                || is_skel_bone_descendant(bi, &parents, foot_r_bi)
+                        })
+                        .unwrap_or(false)
+                });
             clothing_comps.push(ClothingCompInfo {
                 idx: i,
                 drw,
@@ -6202,6 +6250,8 @@ fn install_pack_on_ped(
                 stock_pal_hash: fnv1a_u32s(&stock_pal),
                 has_cloth,
                 is_toenail,
+                is_rigid_accessory,
+                is_footwear,
             });
         }
         // Detect dedicated vanilla `has_skin` feet component for High-Heel Option A (keep vanilla
@@ -7743,10 +7793,40 @@ fn install_pack_on_ped(
             })
             .collect();
         let vam_skin_weights: Vec<[f32; 4]> = wsorted.iter().map(|&(ws, _)| ws).collect();
+        // Exclude female internal genital cavity / geograft triangles (`detail_tri_flags` or
+        // `vmsk_genitalia`) from the clothing collision cage so g-strings/panties/tights conform
+        // strictly to the outer mons pubis, hips, thighs, and glutes instead of latching onto the
+        // internal vaginal/anal canal!
+        let vmsk_for_grid = (!is_male_target && !was_simplified)
+            .then(|| loaded.vmsk_genitalia.as_deref())
+            .flatten();
+        let vam_grid_indices: Vec<u32> = if !is_male_target
+            && (!detail_tri_flags.is_empty() || vmsk_for_grid.is_some())
+        {
+            let mut filtered = Vec::with_capacity(work_indices.len());
+            for (ti, tri) in work_indices.chunks_exact(3).enumerate() {
+                if detail_tri_flags.get(ti).copied().unwrap_or(false) {
+                    continue;
+                }
+                if let Some(vm) = vmsk_for_grid {
+                    let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                    if vm.get(a).copied().unwrap_or(false)
+                        && vm.get(b).copied().unwrap_or(false)
+                        && vm.get(c).copied().unwrap_or(false)
+                    {
+                        continue;
+                    }
+                }
+                filtered.extend_from_slice(tri);
+            }
+            filtered
+        } else {
+            work_indices.clone()
+        };
         let vam_body_grid = crate::clothing_fit::BodySurfaceGrid::build_from_flat_indices_with_skinning(
             &pos_bind,
             &nvs,
-            &work_indices,
+            &vam_grid_indices,
             vam_skin_bones,
             vam_skin_weights,
         );
@@ -7755,6 +7835,8 @@ fn install_pack_on_ped(
         //    component JOINTLY across all `(mi, gi)` sub-meshes (eliminating multi-geom &
         //    high-flow seam cracks!), detect high heels, and upload refitted VBs!
         let mut raw_shoe_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
+        let mut opaque_shoe_pts: Vec<[f32; 3]> = Vec::new();
+        let mut closed_footwear_opaque_tris: usize = 0;
         let mut refitted_cloth_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
         let mut refitted_cloth_tris: Vec<[u32; 3]> = Vec::new();
 
@@ -7898,7 +7980,7 @@ fn install_pack_on_ped(
         };
 
         for cc in &clothing_comps {
-            if cc.is_toenail {
+            if cc.is_toenail || cc.is_rigid_accessory {
                 continue;
             }
             let bmask0 = try_read::<u32>(cc.drw + nm::DRAWABLE_BUCKET_MASKS).unwrap_or(0);
@@ -8085,6 +8167,16 @@ fn install_pack_on_ped(
                         total_geom_cnt += 1;
                         if geom_opaque {
                             opaque_geom_cnt += 1;
+                            if cc.is_footwear {
+                                closed_footwear_opaque_tris += local_tris.len();
+                            }
+                            if let Some(az) = ankle_z {
+                                for &bp in &comp_orig_pos[vert_start..vert_start + vn] {
+                                    if bp[2].is_finite() && bp[2] <= az + 0.03 {
+                                        opaque_shoe_pts.push(bp);
+                                    }
+                                }
+                            }
                         }
                         decoded_geoms.push(DecodedClothingGeom {
                             mi,
@@ -8385,6 +8477,37 @@ fn install_pack_on_ped(
                         hdet.right_drop_mm,
                     );
                 }
+            } else if crate::clothing_fit::detect_closed_flat_shoes(
+                ankle_l,
+                ankle_r,
+                &opaque_shoe_pts,
+            ) || closed_footwear_opaque_tris >= 2500
+            {
+                let (fmask, fc) =
+                    crate::clothing_fit::compute_heel_foot_cull_mask(&pos_bind, &work_indices, az);
+                for (k, &fk) in tri_keep.iter_mut().zip(fmask.iter()) {
+                    *k &= fk;
+                }
+                heel_culled = fc;
+                viper::log!(
+                    "body_packs: clothing_fit: closed opaque flat shoes detected (pts={}, fw_tris={closed_footwear_opaque_tris}) -> culled {heel_culled} VaM foot tri(s) below ankle_z={az:.3}",
+                    opaque_shoe_pts.len(),
+                );
+            } else if opaque_shoe_pts.len() >= 100 {
+                let mut z_lo = f32::MAX;
+                let mut z_hi = f32::MIN;
+                let mut y_lo = f32::MAX;
+                let mut y_hi = f32::MIN;
+                for &p in &opaque_shoe_pts {
+                    z_lo = z_lo.min(p[2]);
+                    z_hi = z_hi.max(p[2]);
+                    y_lo = y_lo.min(p[1]);
+                    y_hi = y_hi.max(p[1]);
+                }
+                viper::log!(
+                    "body_packs: clothing_fit: flat shoe check negative ({} opaque pts, y={y_lo:.3}..{y_hi:.3}, z={z_lo:.3}..{z_hi:.3}, ankle_l={ankle_l:?}, ankle_r={ankle_r:?})",
+                    opaque_shoe_pts.len(),
+                );
             }
         }
 

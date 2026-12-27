@@ -3505,7 +3505,6 @@ impl EnhancedAvatarSwap {
             ));
         }
         let mut install_note = String::new();
-        let simplified_holder;
         let emissive_iso_target: Option<usize> = if baked_emissive.is_some() {
             let raw_em_flags = crate::emissive::classify_emissive_triangles(
                 &atlas_asset.indices,
@@ -3531,11 +3530,22 @@ impl EnhancedAvatarSwap {
         } else {
             None
         };
-        let work_asset: &GlbAsset = if (total_tris > room_tris && room_tris > 0) || emissive_iso_target.is_some() {
+        let mut retry_target: Option<usize> = None;
+        let mut simplify_pass: usize = 0;
+        let (vs_lo, vs_hi, mut built_parts, em_tris_total, non_em_tris_total, palette) = loop {
+        let simplified_holder;
+        let work_asset: &GlbAsset = if retry_target.is_some()
+            || (total_tris > room_tris && room_tris > 0)
+            || emissive_iso_target.is_some()
+        {
             let default_target = if room_tris > 0 { (room_tris * 9) / 10 } else { total_tris };
-            let target = match emissive_iso_target {
+            let base_target = match emissive_iso_target {
                 Some(t) => t.min(default_target),
                 None => default_target,
+            };
+            let target = match retry_target {
+                Some(rt) => rt.min(base_target),
+                None => base_target,
             };
             let follow: Vec<u32> = targets.iter().map(|t| t.map_or(u32::MAX, |t| t as u32)).collect();
             simplified_holder = atlas_asset.simplified(target, &follow);
@@ -4133,11 +4143,31 @@ impl EnhancedAvatarSwap {
                 break;
             }
         }
-        if !fitted || built_parts.is_empty() {
-            return Err(format!(
-                "the model ({tri_count} triangles, {n} vertices) does not fit the character's outfit buffers"
-            ));
+        if fitted && !built_parts.is_empty() {
+            break (vs_lo, vs_hi, built_parts, em_tris_total, non_em_tris_total, palette);
         }
+        // Adaptive re-simplify retry: if `vpt0` underestimated actual vertex/emissive/bone-group
+        // pressure (e.g. dense 43k-tri Rexouium VRM overshooting Jason's outfit buffers by ~2-3k
+        // tris), step the target down by 22% and retry up to 2 times before giving up to overlay!
+        if simplify_pass < 2 && tri_count > 1500 {
+            let next_t = ((tri_count * 78) / 100).max(1200);
+            if retry_target.is_none_or(|prev| next_t < prev) {
+                viper::log!(
+                    "model-replacement: {}t ({}v) overflowed outfit buffers; re-simplifying to target {}t (retry {}/2)",
+                    tri_count,
+                    n,
+                    next_t,
+                    simplify_pass + 1,
+                );
+                retry_target = Some(next_t);
+                simplify_pass += 1;
+                continue;
+            }
+        }
+        return Err(format!(
+            "the model ({tri_count} triangles, {n} vertices) does not fit the character's outfit buffers"
+        ));
+        };
 
         // 7. Install `ped_tex` render-thread hooks early so `can_clone_drawable` is known BEFORE
         //    touching any host drawable: when `get_comp_hook` + `alt_drw_hook` are active, build

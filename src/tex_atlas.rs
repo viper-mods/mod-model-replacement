@@ -241,14 +241,16 @@ fn is_mostly_transparent_texture(tex: &DecodedTexture) -> bool {
 
 /// Classifies whether `mat` is a pure transparent overlay shell that should be skipped when baking
 /// into GTA VI's opaque ped shader so it never turns matte grey and covers opaque eyes/body beneath.
+///
+/// NOTE: VRChat/MToon/Poiyomi clothing materials (e.g. `CT-01 CROP1 Material`) often set
+/// `alphaMode = "BLEND"` even when their diffuse texture is mostly opaque! When `is_blend_hint` is
+/// set AND we have a decoded texture that is NOT mostly transparent (`<= 85%` clear pixels) and NOT
+/// named like an eye/cornea/glass shell, keep it so the avatar's clothes don't vanish!
 pub fn is_transparent_overlay_material(
     mat: &GlbMaterial,
     is_blend_hint: bool,
     decoded_opt: Option<&DecodedTexture>,
 ) -> bool {
-    if is_blend_hint {
-        return true;
-    }
     if mat.base_color_factor[3].is_finite() && mat.base_color_factor[3] < 0.25 {
         return true;
     }
@@ -262,8 +264,11 @@ pub fn is_transparent_overlay_material(
         if is_mostly_transparent_texture(dec) {
             return true;
         }
+        // Decoded texture is mostly opaque (>15% opaque pixels) and not an overlay keyword:
+        // keep clothing/hair/body materials even if Unity/VRM exported them with alphaMode=BLEND!
+        return false;
     }
-    false
+    is_blend_hint
 }
 
 #[inline]
