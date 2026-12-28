@@ -4547,16 +4547,12 @@ fn lru_insert_cached_build(cache: &mut Vec<CachedBodyPackBuild>, entry: CachedBo
 /// Decides whether high-heel foot culling should drop VaM foot triangles below the ankle.
 /// - If `has_kept_vanilla_feet` is true (Option A: dedicated vanilla feet component present),
 ///   always cull VaM feet so vanilla high-heel feet + toes render cleanly inside the heel.
-/// - Otherwise (feet are part of the VaM body): NEVER cull VaM feet on open-toe strappy heels
-///   (identified by `has_vanilla_toenails == true` or open forefoot), even when intricate straps
-///   push triangle count above 2,500! Only cull when toenails are absent AND the shoe encloses
-///   the forefoot/toebox.
-fn should_cull_high_heel_feet(
-    has_kept_vanilla_feet: bool,
-    has_vanilla_toenails: bool,
-    closed_toebox: bool,
-) -> bool {
-    has_kept_vanilla_feet || (!has_vanilla_toenails && closed_toebox)
+/// - Otherwise (feet are part of the VaM body): rely purely on slope-compensated 3D closed-toebox
+///   geometry (`closed_toebox` from `detect_closed_flat_shoes` on `cc.is_footwear` opaque meshes),
+///   NEVER on `has_vanilla_toenails` (GTA VI keeps painted toenails equipped even under closed
+///   knee-high boots!) and NEVER on raw triangle count (strappy open-toe heels have 6k+ tris!).
+fn should_cull_high_heel_feet(has_kept_vanilla_feet: bool, closed_toebox: bool) -> bool {
+    has_kept_vanilla_feet || closed_toebox
 }
 
 struct CachedBodyPackBuild {
@@ -6336,6 +6332,8 @@ fn install_pack_on_ped(
     let head_bind_z = head_bi
         .and_then(|bi| binds.get(bi).copied().flatten())
         .map(|p| p[2]);
+    let thigh_l_bi = skeleton_bone_index(skel, nm::BONE_L_THIGH).map(|i| i as usize);
+    let thigh_r_bi = skeleton_bone_index(skel, nm::BONE_R_THIGH).map(|i| i as usize);
     let foot_l_bi = skeleton_bone_index(skel, nm::BONE_L_FOOT).map(|i| i as usize);
     let foot_r_bi = skeleton_bone_index(skel, nm::BONE_R_FOOT).map(|i| i as usize);
     let calf_l_bi = skeleton_bone_index(skel, nm::BONE_L_CALF).map(|i| i as usize);
@@ -6773,17 +6771,33 @@ fn install_pack_on_ped(
             }
             let is_footwear = !is_toenail
                 && !is_rigid_accessory
-                && crate::clothing_fit::is_footwear_only_palette(&stock_pal, |bid| {
-                    skeleton_bone_index(skel, bid)
-                        .map(|bi| {
-                            let bi = bi as usize;
-                            is_skel_bone_descendant(bi, &parents, calf_l_bi)
-                                || is_skel_bone_descendant(bi, &parents, calf_r_bi)
-                                || is_skel_bone_descendant(bi, &parents, foot_l_bi)
-                                || is_skel_bone_descendant(bi, &parents, foot_r_bi)
-                        })
-                        .unwrap_or(false)
-                });
+                && crate::clothing_fit::is_footwear_only_palette(
+                    &stock_pal,
+                    |bid| {
+                        skeleton_bone_index(skel, bid)
+                            .map(|bi| {
+                                let bi = bi as usize;
+                                is_skel_bone_descendant(bi, &parents, thigh_l_bi)
+                                    || is_skel_bone_descendant(bi, &parents, thigh_r_bi)
+                                    || is_skel_bone_descendant(bi, &parents, calf_l_bi)
+                                    || is_skel_bone_descendant(bi, &parents, calf_r_bi)
+                                    || is_skel_bone_descendant(bi, &parents, foot_l_bi)
+                                    || is_skel_bone_descendant(bi, &parents, foot_r_bi)
+                            })
+                            .unwrap_or(false)
+                    },
+                    |bid| {
+                        skeleton_bone_index(skel, bid)
+                            .map(|bi| {
+                                let bi = bi as usize;
+                                is_skel_bone_descendant(bi, &parents, calf_l_bi)
+                                    || is_skel_bone_descendant(bi, &parents, calf_r_bi)
+                                    || is_skel_bone_descendant(bi, &parents, foot_l_bi)
+                                    || is_skel_bone_descendant(bi, &parents, foot_r_bi)
+                            })
+                            .unwrap_or(false)
+                    },
+                );
             clothing_comps.push(ClothingCompInfo {
                 idx: i,
                 drw,
@@ -8739,7 +8753,9 @@ fn install_pack_on_ped(
                             if nrm[0] != 0.0 || nrm[1] != 0.0 || nrm[2] != 0.0 {
                                 local_nrm_ok = true;
                             }
-                            if ankle_z.is_some_and(|az| bp[2].is_finite() && bp[2] <= az + 0.03) {
+                            if cc.is_footwear
+                                && ankle_z.is_some_and(|az| bp[2].is_finite() && bp[2] <= az + 0.03)
+                            {
                                 raw_shoe_samples.push(crate::clothing_fit::ClothingSample { pos: bp, nrm });
                             }
                             comp_orig_pos.push(bp);
@@ -8804,11 +8820,11 @@ fn install_pack_on_ped(
                             opaque_geom_cnt += 1;
                             if cc.is_footwear {
                                 closed_footwear_opaque_tris += local_tris.len();
-                            }
-                            if let Some(az) = ankle_z {
-                                for &bp in &comp_orig_pos[vert_start..vert_start + vn] {
-                                    if bp[2].is_finite() && bp[2] <= az + 0.03 {
-                                        opaque_shoe_pts.push(bp);
+                                if let Some(az) = ankle_z {
+                                    for &bp in &comp_orig_pos[vert_start..vert_start + vn] {
+                                        if bp[2].is_finite() && bp[2] <= az + 0.03 {
+                                            opaque_shoe_pts.push(bp);
+                                        }
                                     }
                                 }
                             }
@@ -9173,18 +9189,12 @@ fn install_pack_on_ped(
             if let Some(hdet) =
                 crate::clothing_fit::detect_high_heels(&pos_bind, ankle_l, ankle_r, &raw_shoe_samples)
             {
-                let has_vanilla_toenails = clothing_comps.iter().any(|cc| cc.is_toenail);
                 let closed_toebox = crate::clothing_fit::detect_closed_flat_shoes(
                     ankle_l,
                     ankle_r,
                     &opaque_shoe_pts,
                 );
-                let is_closed_heel = !has_vanilla_toenails && closed_toebox;
-                if should_cull_high_heel_feet(
-                    has_kept_vanilla_feet,
-                    has_vanilla_toenails,
-                    closed_toebox,
-                ) {
+                if should_cull_high_heel_feet(has_kept_vanilla_feet, closed_toebox) {
                     if has_kept_vanilla_feet {
                         high_heels_active = true;
                     }
@@ -9195,10 +9205,9 @@ fn install_pack_on_ped(
                     }
                     heel_culled = hc;
                     viper::log!(
-                        "body_packs: clothing_fit: high-heel foot cull active (vanilla_feet={}, closed_heel={}, toenails={}, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm) -> culled {heel_culled} VaM foot tri(s)",
+                        "body_packs: clothing_fit: high-heel foot cull active (vanilla_feet={}, closed_toebox={}, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm) -> culled {heel_culled} VaM foot tri(s)",
                         has_kept_vanilla_feet,
-                        is_closed_heel,
-                        has_vanilla_toenails,
+                        closed_toebox,
                         hdet.left_drop_mm,
                         hdet.right_drop_mm,
                     );
@@ -9212,8 +9221,7 @@ fn install_pack_on_ped(
                         &opaque_shoe_pts,
                     );
                     viper::log!(
-                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (open strappy heels; toenails={}, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm, yaw L={yaw_l:+.1}deg R={yaw_r:+.1}deg) -> posed {posed} VaM foot vert(s), feet kept visible",
-                        has_vanilla_toenails,
+                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (open strappy heels; fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm, yaw L={yaw_l:+.1}deg R={yaw_r:+.1}deg) -> posed {posed} VaM foot vert(s), feet kept visible",
                         hdet.left_drop_mm,
                         hdet.right_drop_mm,
                     );
@@ -9222,8 +9230,7 @@ fn install_pack_on_ped(
                 ankle_l,
                 ankle_r,
                 &opaque_shoe_pts,
-            ) || closed_footwear_opaque_tris >= 2500
-            {
+            ) {
                 let (fmask, fc) =
                     crate::clothing_fit::compute_heel_foot_cull_mask(&pos_bind, &work_indices, az);
                 for (k, &fk) in tri_keep.iter_mut().zip(fmask.iter()) {
@@ -16080,16 +16087,12 @@ mod tests {
 
     #[test]
     fn high_heel_foot_cull_keeps_vam_feet_visible_in_open_toe_strappy_heels() {
-        // Open-toe strappy heels (even with 6,328 opaque tris) have vanilla toenails equipped and
-        // no separate vanilla feet component -> MUST keep VaM feet visible and pose them!
-        assert!(!should_cull_high_heel_feet(false, true, true));
-        assert!(!should_cull_high_heel_feet(false, true, false));
-        // Open-toe without toenails and open forefoot -> keep VaM feet visible.
-        assert!(!should_cull_high_heel_feet(false, false, false));
-        // Closed-toe pumps/boots (no toenails + enclosed toebox) -> cull VaM feet.
-        assert!(should_cull_high_heel_feet(false, false, true));
+        // Open-toe strappy heels (open forefoot/toe-cap) -> keep VaM feet visible and pose them!
+        assert!(!should_cull_high_heel_feet(false, false));
+        // Closed-toe high-heel knee-high boots & pumps (enclosed toebox) -> cull VaM feet!
+        assert!(should_cull_high_heel_feet(false, true));
         // Option A (dedicated vanilla feet component present) -> always cull VaM feet.
-        assert!(should_cull_high_heel_feet(true, true, false));
+        assert!(should_cull_high_heel_feet(true, false));
     }
 
     #[test]

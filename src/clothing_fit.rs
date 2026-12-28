@@ -567,14 +567,22 @@ where
 /// Returns `true` when a preserved vanilla clothing component's bone palette belongs exclusively
 /// to lower-leg / foot / toe bones (`SKEL_L_Calf`, `SKEL_R_Calf`, `SKEL_L_Foot`, `SKEL_R_Foot`,
 /// and their descendants — zero thigh/pelvis/spine/arm/head bones).
-///
-/// Matches GTA V/VI footwear components (`feet` slot: sneakers, boots, loafers, sandals) even
-/// when the drawable's quantized vertex buffer stores ankle-local Z coordinates (`z ≈ -0.15..0.0`).
-pub fn is_footwear_only_palette<F>(stock_pal: &[u32], mut is_calf_or_foot_bone: F) -> bool
+/// Returns `true` when `stock_pal` belongs to a footwear component (sneakers, sandals, heels,
+/// ankle boots, knee-high boots, or thigh-high boots): every bone in the palette is a leg/foot
+/// bone (strictly excluding `SKEL_Pelvis`, `SKEL_Spine*`, arms, and head — so tights, leggings,
+/// and pants are NEVER classified as footwear!), AND at least one bone is a calf/foot/toe bone.
+pub fn is_footwear_only_palette<F, G>(
+    stock_pal: &[u32],
+    mut is_leg_or_foot_bone: F,
+    mut is_calf_or_foot_bone: G,
+) -> bool
 where
     F: FnMut(u32) -> bool,
+    G: FnMut(u32) -> bool,
 {
-    !stock_pal.is_empty() && stock_pal.iter().all(|&bid| is_calf_or_foot_bone(bid))
+    !stock_pal.is_empty()
+        && stock_pal.iter().all(|&bid| is_leg_or_foot_bone(bid))
+        && stock_pal.iter().any(|&bid| is_calf_or_foot_bone(bid))
 }
 
 /// Metadata for a single preserved clothing component captured by **"Dump Clothing Test Set"**.
@@ -868,13 +876,17 @@ pub fn detect_high_heels(
     })
 }
 
-/// Detects enclosed opaque flat footwear (sneakers, boots, loafers) below the ankle so VaM foot
-/// triangles inside the shoe can be culled (matching GTA V's native footwear behavior) without
-/// ever touching bare feet or open-toe sandals/flip-flops.
+/// Detects enclosed opaque footwear (sneakers, Converse, loafers, closed-toe pumps, ankle/knee/
+/// thigh-high boots — both flat AND high-heeled!) below the ankle so VaM foot triangles inside the
+/// closed shoe/boot can be culled cleanly without ever touching bare feet, mesh tights/hosiery,
+/// or open-toe sandals/strappy high heels.
 ///
-/// Requires substantial opaque geometry on both sides (`>= 80` vertices per foot below
-/// `ankle_z + 3 cm`) AND enclosed forefoot/midfoot upper coverage (vertical span `>= 3.2 cm` in
-/// the forward toe-box `y < ankle_y - 0.05`, which flat sandal soles lack).
+/// Uses slope-compensated perpendicular height above the local sole across 4 longitudinal forefoot
+/// slices (`instep`, `midfoot`, `ball`, `toe-cap`), so:
+/// - Sloped high-heel soles (30–40°) NEVER fake a closed upper on open-toe strappy heels!
+/// - Closed-toe boots & pumps (even when GTA VI keeps painted toenails equipped!) have a solid
+///   upper (`>= 1.8 cm` perpendicular to the sole) across the ball + toe-cap (`>= 1.6 cm` at the
+///   toe-cap), returning `true` reliably.
 pub fn detect_closed_flat_shoes(
     ankle_l: Option<[f32; 3]>,
     ankle_r: Option<[f32; 3]>,
@@ -887,27 +899,89 @@ pub fn detect_closed_flat_shoes(
         return false;
     }
     let check_side = |ank: [f32; 3]| -> bool {
-        let mut count = 0usize;
-        let mut toe_z_min = f32::MAX;
-        let mut toe_z_max = f32::MIN;
-        let mut toe_cnt = 0usize;
+        let mut pts: Vec<(f32, f32)> = Vec::new();
+        let mut fwd_max = f32::MIN;
         for &p in opaque_shoe_pts {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                continue;
+            }
             if (p[0] - ank[0]).abs() > 0.14 || p[2] > ank[2] + 0.03 {
                 continue;
             }
-            let dy = p[1] - ank[1];
-            if dy < -0.30 || dy > 0.14 {
+            let fwd = ank[1] - p[1];
+            if fwd < -0.14 || fwd > 0.30 {
                 continue;
             }
-            count += 1;
-            // Midfoot + forefoot vamp/toe-box region (`2..24 cm` in front of ankle along `-Y`).
-            if dy < -0.02 && dy > -0.24 {
-                toe_z_min = toe_z_min.min(p[2]);
-                toe_z_max = toe_z_max.max(p[2]);
-                toe_cnt += 1;
+            pts.push((fwd, p[2]));
+            if fwd > fwd_max {
+                fwd_max = fwd;
             }
         }
-        count >= 80 && toe_cnt >= 16 && (toe_z_max - toe_z_min) >= 0.024
+        if pts.len() < 80 || fwd_max < 0.09 {
+            return false;
+        }
+        let fwd_lo = 0.02f32;
+        let span = fwd_max - fwd_lo;
+        if span < 0.06 {
+            return false;
+        }
+        // Pass 1: find lowest sole Z in each of 4 longitudinal forefoot bins to fit the local sole slope.
+        let mut z_min = [f32::MAX; 4];
+        let mut f_sum = [0.0f32; 4];
+        let mut cnt = [0usize; 4];
+        for &(fwd, z) in &pts {
+            if fwd < fwd_lo {
+                continue;
+            }
+            let b = (((fwd - fwd_lo) / span) * 4.0) as usize;
+            let b = b.min(3);
+            if z < z_min[b] {
+                z_min[b] = z;
+            }
+            f_sum[b] += fwd;
+            cnt[b] += 1;
+        }
+        let Some(first_b) = (0..4).find(|&b| cnt[b] >= 2) else {
+            return false;
+        };
+        let Some(last_b) = (0..4).rev().find(|&b| cnt[b] >= 2) else {
+            return false;
+        };
+        let f0 = f_sum[first_b] / cnt[first_b] as f32;
+        let z0 = z_min[first_b];
+        let slope = if last_b > first_b {
+            let f1 = f_sum[last_b] / cnt[last_b] as f32;
+            (z_min[last_b] - z0) / (f1 - f0).max(0.03)
+        } else {
+            0.0
+        };
+        // Pass 2: measure perpendicular height above the sloped sole line in each forefoot bin.
+        let mut h_min = [f32::MAX; 4];
+        let mut h_max = [f32::MIN; 4];
+        for &(fwd, z) in &pts {
+            if fwd < fwd_lo {
+                continue;
+            }
+            let b = ((((fwd - fwd_lo) / span) * 4.0) as usize).min(3);
+            let h = z - (z0 + slope * (fwd - f0));
+            if h < h_min[b] {
+                h_min[b] = h;
+            }
+            if h > h_max[b] {
+                h_max[b] = h;
+            }
+        }
+        let mut thick_bins = 0usize;
+        let mut bin_thick = [false; 4];
+        for b in 0..4 {
+            if cnt[b] >= 4 && (h_max[b] - h_min[b]) >= 0.018 {
+                thick_bins += 1;
+                bin_thick[b] = true;
+            }
+        }
+        let toe_cap_closed = cnt[3] >= 4 && (h_max[3] - h_min[3]) >= 0.016;
+        // Closed shoe/boot/pump: enclosed toe-cap + either >=3 thick forefoot slices or both ball+toe-cap.
+        toe_cap_closed && (thick_bins >= 3 || (bin_thick[2] && bin_thick[3]))
     };
     check_side(al) && check_side(ar)
 }
@@ -5858,6 +5932,48 @@ mod tests {
         }
         assert!(detect_closed_flat_shoes(al, ar, &sneakers), "enclosed sneakers must trigger foot cull");
         assert!(!detect_closed_flat_shoes(al, ar, &sandals), "flat open-toe sandals must preserve feet");
+
+        // Sloped open-toe strappy high heels (35° sloped sole + ankle wrap straps + single front
+        // strap + open instep & open toes) MUST return false so feet stay visible!
+        let mut strappy_heels = Vec::new();
+        // Sloped closed-toe high-heel knee-high boots (35° sloped sole + full upper & toe-cap)
+        // MUST return true so feet are cleanly culled inside the closed boot!
+        let mut knee_high_heel_boots = Vec::new();
+        for side in [0.09f32, -0.09] {
+            for i in 0..100 {
+                let t = i as f32 / 99.0;
+                let fwd = -0.02 + t * 0.20; // -2cm (heel) to +18cm (toes)
+                let y = 0.02 - fwd;
+                let z_sole = -0.94 - fwd.max(0.0) * 0.55; // steep high-heel sole slope (~29°)
+                // Open-toe strappy heel: thin 7mm sole everywhere, single thin strap at fwd 10..12cm
+                let strap_h = if fwd >= 0.10 && fwd <= 0.12 && (i % 2 == 0) { 0.028 } else { (i % 2) as f32 * 0.007 };
+                strappy_heels.push([side, y, z_sole + strap_h]);
+                // Closed-toe high-heel boot: enclosed leather upper 3.5cm above sole all the way to toe-cap
+                let upper_h = if i % 2 == 0 { 0.036 } else { 0.0 };
+                knee_high_heel_boots.push([side, y, z_sole + upper_h]);
+            }
+        }
+        assert!(
+            !detect_closed_flat_shoes(al, ar, &strappy_heels),
+            "sloped open-toe strappy high heels must preserve VaM feet"
+        );
+        assert!(
+            detect_closed_flat_shoes(al, ar, &knee_high_heel_boots),
+            "closed-toe high-heel knee-high boots must cull VaM feet"
+        );
+
+        // Footwear palette classifier: knee-high boots (thigh+calf+foot) = true; mesh tights
+        // (pelvis+thigh+calf+foot) = false; thigh-only garter = false; sneakers = true.
+        const PELVIS: u32 = 1;
+        const THIGH: u32 = 2;
+        const CALF: u32 = 3;
+        const FOOT: u32 = 4;
+        let is_leg = |b: u32| matches!(b, THIGH | CALF | FOOT);
+        let is_cf = |b: u32| matches!(b, CALF | FOOT);
+        assert!(is_footwear_only_palette(&[THIGH, CALF, FOOT], is_leg, is_cf), "knee-high boots");
+        assert!(is_footwear_only_palette(&[CALF, FOOT], is_leg, is_cf), "sneakers/sandals");
+        assert!(!is_footwear_only_palette(&[PELVIS, THIGH, CALF, FOOT], is_leg, is_cf), "mesh tights must NOT be footwear");
+        assert!(!is_footwear_only_palette(&[THIGH], is_leg, is_cf), "thigh-only accessory must NOT be footwear");
 
         // 1g. Clothing Test-Set Dump serializers (`next_outfit_dump_index`, `.obj`, `meta.json`).
         assert_eq!(next_outfit_dump_index(&[]), 1);
