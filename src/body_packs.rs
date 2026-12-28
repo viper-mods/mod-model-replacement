@@ -9203,15 +9203,16 @@ fn install_pack_on_ped(
                         hdet.right_drop_mm,
                     );
                 } else {
-                    let posed = crate::clothing_fit::pose_vam_feet_for_high_heels(
+                    let (posed, yaw_l, yaw_r) = crate::clothing_fit::pose_vam_feet_for_high_heels(
                         &mut pos_bind,
                         &mut nvs,
                         ankle_l,
                         ankle_r,
                         hdet,
+                        &opaque_shoe_pts,
                     );
                     viper::log!(
-                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (open strappy heels; toenails={}, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm) -> posed {posed} VaM foot vert(s), feet kept visible",
+                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (open strappy heels; toenails={}, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm, yaw L={yaw_l:+.1}deg R={yaw_r:+.1}deg) -> posed {posed} VaM foot vert(s), feet kept visible",
                         has_vanilla_toenails,
                         hdet.left_drop_mm,
                         hdet.right_drop_mm,

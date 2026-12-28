@@ -89,10 +89,11 @@ fn sin_cos_small(a: f32) -> (f32, f32) {
     (s, c)
 }
 
-/// `#![no_std]` `asin(x)` for `x in [0, 0.8]` via 4-step Newton-Raphson on `sin(y) = x`.
+/// `#![no_std]` `asin(x)` for `x in [-0.8, 0.8]` via 4-step Newton-Raphson on `sin(y) = |x|`.
 #[inline]
 fn asin_small(x: f32) -> f32 {
-    let x = x.clamp(0.0, 0.8);
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs().clamp(0.0, 0.8);
     let mut y = x + x * x * x * (1.0 / 6.0);
     for _ in 0..4 {
         let (sy, cy) = sin_cos_small(y);
@@ -100,7 +101,7 @@ fn asin_small(x: f32) -> f32 {
             y -= (sy - x) / cy;
         }
     }
-    y
+    sign * y
 }
 
 #[inline]
@@ -959,21 +960,27 @@ pub fn cull_vam_foot_triangles_for_heels(
 
 /// High-Heel fallback when NO separate dedicated vanilla `has_skin` feet drawable is kept &
 /// rendered (e.g. Lucia's vanilla feet are baked into a replaced full-legs/pants body component):
-/// keeps ALL VaM foot triangles intact (so feet are NEVER invisible!) and applies a clean, rigid
-/// ankle-pivot plantar-flexion rotation around the X-axis through each ankle (`ankle_l`, `ankle_r`)
-/// with a smooth C1 blend across `[ankle_z - 1.5 cm .. ankle_z + 2.5 cm]`.
+/// keeps ALL VaM foot triangles intact (so feet are NEVER invisible!) and applies:
+///   1. Clean rigid ankle-pivot plantar-flexion rotation around X through each ankle (`ankle_l`,
+///      `ankle_r`) matching the detected heel drop.
+///   2. Footbed yaw (toe-out) + lateral centering alignment to `shoe_samples` around Z through
+///      each ankle so the VaM forefoot & big toe sit dead-center inside open-toe strappy sandal
+///      footbeds instead of poking out the medial side.
 ///
-/// Zero toe spikes, zero strap tuck, zero invisible feet! Returns the number of posed vertices.
+/// Both rotations share a smooth C1 blend across `[ankle_z - 1.5 cm .. ankle_z + 2.5 cm]` so the
+/// ankle/calf transition stays 100% seamless. Returns `(posed_verts, yaw_l_deg, yaw_r_deg)`.
 pub fn pose_vam_feet_for_high_heels(
     pos_bind: &mut [[f32; 3]],
     norm_bind: &mut [[f32; 3]],
     ankle_l: Option<[f32; 3]>,
     ankle_r: Option<[f32; 3]>,
     hdet: HeelDetect,
-) -> usize {
+    shoe_samples: &[[f32; 3]],
+) -> (usize, f32, f32) {
     let mut posed = 0usize;
+    let mut yaw_deg = [0.0f32; 2];
     let sides = [(ankle_l, hdet.left_drop_mm), (ankle_r, hdet.right_drop_mm)];
-    for (ankle_opt, drop_mm) in sides {
+    for (si, (ankle_opt, drop_mm)) in sides.into_iter().enumerate() {
         let Some(ankle) = ankle_opt else {
             continue;
         };
@@ -987,6 +994,80 @@ pub fn pose_vam_feet_for_high_heels(
             continue;
         }
         let side_is_pos_x = ankle[0] >= 0.0;
+
+        // Measure VaM vs sandal footbed forefoot yaw and heel lateral center on this side.
+        let mut vam_ff_x = 0.0f32;
+        let mut vam_ff_fwd = 0.0f32;
+        let mut vam_ff_n = 0usize;
+        let mut vam_hl_x = 0.0f32;
+        let mut vam_hl_n = 0usize;
+        for &p in pos_bind.iter() {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                continue;
+            }
+            let side_ok = if side_is_pos_x { p[0] >= -0.01 } else { p[0] <= 0.01 };
+            if !side_ok || (p[0] - ankle[0]).abs() > 0.18 || p[2] >= ankle[2] - 0.015 {
+                continue;
+            }
+            let dx = p[0] - ankle[0];
+            let fwd = ankle[1] - p[1];
+            if fwd > 0.05 && fwd < 0.26 {
+                vam_ff_x += dx;
+                vam_ff_fwd += fwd;
+                vam_ff_n += 1;
+            } else if fwd >= -0.10 && fwd <= 0.05 {
+                vam_hl_x += dx;
+                vam_hl_n += 1;
+            }
+        }
+
+        let mut shoe_ff_x = 0.0f32;
+        let mut shoe_ff_fwd = 0.0f32;
+        let mut shoe_ff_n = 0usize;
+        let mut shoe_hl_x = 0.0f32;
+        let mut shoe_hl_n = 0usize;
+        for &s in shoe_samples {
+            if !s[0].is_finite() || !s[1].is_finite() || !s[2].is_finite() {
+                continue;
+            }
+            let side_ok = if side_is_pos_x { s[0] >= -0.01 } else { s[0] <= 0.01 };
+            if !side_ok || (s[0] - ankle[0]).abs() > 0.18 || s[2] >= ankle[2] - 0.015 {
+                continue;
+            }
+            let dx = s[0] - ankle[0];
+            let fwd = ankle[1] - s[1];
+            if fwd > 0.05 && fwd < 0.26 {
+                shoe_ff_x += dx;
+                shoe_ff_fwd += fwd;
+                shoe_ff_n += 1;
+            } else if fwd >= -0.10 && fwd <= 0.05 {
+                shoe_hl_x += dx;
+                shoe_hl_n += 1;
+            }
+        }
+
+        let shift_x = if vam_hl_n >= 8 && shoe_hl_n >= 8 {
+            let vhx = vam_hl_x / vam_hl_n as f32;
+            let shx = shoe_hl_x / shoe_hl_n as f32;
+            (shx - vhx).clamp(-0.025, 0.025)
+        } else {
+            0.0
+        };
+        let dyaw = if vam_ff_n >= 8 && shoe_ff_n >= 8 {
+            let vx = (vam_ff_x / vam_ff_n as f32) + shift_x;
+            let vf = vam_ff_fwd / vam_ff_n as f32;
+            let sx = shoe_ff_x / shoe_ff_n as f32;
+            let sf = shoe_ff_fwd / shoe_ff_n as f32;
+            let vlen = sqrt_f32(vx * vx + vf * vf).max(1e-4);
+            let slen = sqrt_f32(sx * sx + sf * sf).max(1e-4);
+            let vyaw = asin_small((vx / vlen).clamp(-0.68, 0.68));
+            let syaw = asin_small((sx / slen).clamp(-0.68, 0.68));
+            (syaw - vyaw).clamp(-0.35, 0.35)
+        } else {
+            0.0
+        };
+        yaw_deg[si] = dyaw * (180.0 / core::f32::consts::PI);
+
         for i in 0..pos_bind.len() {
             let p = pos_bind[i];
             if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
@@ -1004,24 +1085,34 @@ pub fn pose_vam_feet_for_high_heels(
             if w <= 1e-4 {
                 continue;
             }
-            let (s, c) = sin_cos_small(theta * w);
-            let dy = p[1] - ankle[1];
-            let dz = p[2] - ankle[2];
-            // In GTA VI bind space, `-Y` is forward (toes) and `+Z` is up:
-            // rotating `(dy, dz)` by `+theta` pitches toes (`dy < 0`) downward (`dz' = dy*s + dz*c`)
-            // and heel (`dy > 0`) slightly upward rigidly around the ankle pivot!
-            pos_bind[i][1] = ankle[1] + dy * c - dz * s;
-            pos_bind[i][2] = ankle[2] + dy * s + dz * c;
+            // 1. Rigid plantar-flexion pitch around X through `ankle`.
+            let (sp, cp) = sin_cos_small(theta * w);
+            let dx0 = p[0] - ankle[0] + shift_x * w;
+            let dy0 = p[1] - ankle[1];
+            let dz0 = p[2] - ankle[2];
+            let dy1 = dy0 * cp - dz0 * sp;
+            let dz1 = dy0 * sp + dz0 * cp;
+            // 2. Rigid yaw (toe-out) alignment around Z through `ankle` to match sandal footbed.
+            let (sy, cy) = sin_cos_small(dyaw * w);
+            let dx2 = dx0 * cy - dy1 * sy;
+            let dy2 = dx0 * sy + dy1 * cy;
+            pos_bind[i][0] = ankle[0] + dx2;
+            pos_bind[i][1] = ankle[1] + dy2;
+            pos_bind[i][2] = ankle[2] + dz1;
             if let Some(n) = norm_bind.get_mut(i) {
-                let ny = n[1];
-                let nz = n[2];
-                n[1] = ny * c - nz * s;
-                n[2] = ny * s + nz * c;
+                let nx0 = n[0];
+                let ny0 = n[1];
+                let nz0 = n[2];
+                let ny1 = ny0 * cp - nz0 * sp;
+                let nz1 = ny0 * sp + nz0 * cp;
+                n[0] = nx0 * cy - ny1 * sy;
+                n[1] = nx0 * sy + ny1 * cy;
+                n[2] = nz1;
             }
             posed += 1;
         }
     }
-    posed
+    (posed, yaw_deg[0], yaw_deg[1])
 }
 
 // ---------------------------------------------------------------------------
@@ -4985,7 +5076,45 @@ mod tests {
             [0.0, -1.0, 0.0],
         ];
         let hdet = HeelDetect { left_drop_mm: 75.0, right_drop_mm: 75.0 };
-        let posed = pose_vam_feet_for_high_heels(&mut pos, &mut nrm, Some(ankle_l), Some(ankle_r), hdet);
+        let (posed, _, _) = pose_vam_feet_for_high_heels(
+            &mut pos,
+            &mut nrm,
+            Some(ankle_l),
+            Some(ankle_r),
+            hdet,
+            &[],
+        );
+        assert!(posed > 0);
+        // Verify footbed yaw + lateral alignment shifts straight VaM forefeet into outward-angled
+        // open-toe strappy heels on BOTH left (+X) and right (-X) feet.
+        let mut pos_y = Vec::new();
+        let mut nrm_y = Vec::new();
+        let mut shoes = Vec::new();
+        for k in 0..16 {
+            let f = 0.06 + (k as f32) * 0.01;
+            // Straight VaM left (+X) & right (-X) forefeet directly in front of each ankle.
+            pos_y.push([ankle_l[0], ankle_l[1] - f, ankle_l[2] - 0.05]);
+            nrm_y.push([0.0, 0.0, 1.0]);
+            pos_y.push([ankle_r[0], ankle_r[1] - f, ankle_r[2] - 0.05]);
+            nrm_y.push([0.0, 0.0, 1.0]);
+            // Sandal footbeds angled outward by ~12° (left toward +X, right toward -X).
+            shoes.push([ankle_l[0] + f * 0.22, ankle_l[1] - f, ankle_l[2] - 0.08]);
+            shoes.push([ankle_r[0] - f * 0.22, ankle_r[1] - f, ankle_r[2] - 0.08]);
+        }
+        let (posed_y, yaw_l, yaw_r) = pose_vam_feet_for_high_heels(
+            &mut pos_y,
+            &mut nrm_y,
+            Some(ankle_l),
+            Some(ankle_r),
+            hdet,
+            &shoes,
+        );
+        assert_eq!(posed_y, 32);
+        assert!(yaw_l > 8.0 && yaw_l < 16.0, "expected left foot toe-out yaw ~12 deg, got {yaw_l}");
+        assert!(yaw_r < -8.0 && yaw_r > -16.0, "expected right foot toe-out yaw ~-12 deg, got {yaw_r}");
+        // Forefoot tip on left (+X) moved outward (+X), and on right (-X) moved outward (-X).
+        assert!(pos_y[30][0] > ankle_l[0] + 0.025, "left forefoot X={}", pos_y[30][0]);
+        assert!(pos_y[31][0] < ankle_r[0] - 0.025, "right forefoot X={}", pos_y[31][0]);
         assert_eq!(posed, 3, "only the 3 foot vertices below ankle must be posed");
         assert_eq!(pos[0], orig[0], "left shin above ankle must stay untouched");
         assert_eq!(pos[4], orig[4], "right shin above ankle must stay untouched");
