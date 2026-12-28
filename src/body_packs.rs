@@ -4452,11 +4452,42 @@ fn rebind_cached_clothing_refits(
     Some(out)
 }
 
-/// Cached GPU-ready geometry/UV/meshlet build artifacts for instant reapplies when hair,
-/// tattoos, mirror, shower, bed, sleep, or Appearance Menu / UNDRESS rebuilds `CPedStreamRenderGfx`.
+/// Default LRU capacity for cached GPU-ready geometry/UV/meshlet build artifacts.
 /// Each slot holds ~2.5–3 MB of system RAM (0 VRAM, 0 FPS impact), so 64 slots (~160–190 MB max)
 /// comfortably covers dozens of outfits and undress combinations without LRU thrashing.
-const MAX_CACHED_BODY_BUILDS: usize = 64;
+pub const DEFAULT_OUTFIT_CACHE_LIMIT: usize = 64;
+static OUTFIT_CACHE_LIMIT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(DEFAULT_OUTFIT_CACHE_LIMIT);
+
+/// Normalizes a user-configured outfit cache size to one of the supported presets (`32`, `64`, `128`).
+pub const fn normalize_outfit_cache_limit(n: usize) -> usize {
+    if n <= 32 {
+        32
+    } else if n <= 64 {
+        64
+    } else {
+        128
+    }
+}
+
+pub fn outfit_cache_limit() -> usize {
+    normalize_outfit_cache_limit(OUTFIT_CACHE_LIMIT.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_outfit_cache_limit(n: usize) -> usize {
+    let norm = normalize_outfit_cache_limit(n);
+    OUTFIT_CACHE_LIMIT.store(norm, core::sync::atomic::Ordering::Relaxed);
+    norm
+}
+
+pub fn cycle_outfit_cache_limit() -> usize {
+    let next = match outfit_cache_limit() {
+        32 => 64,
+        64 => 128,
+        _ => 32,
+    };
+    set_outfit_cache_limit(next)
+}
 
 /// Order-independent FNV-1a signature of the kept clothing components' `(vert_cap, stock_pal_hash,
 /// has_cloth)` tuples so putting garments back on in a different order than originally worn still
@@ -4501,14 +4532,31 @@ fn hash_built_parts_mesh(parts: &[BuiltPart]) -> u64 {
     h
 }
 
-/// Inserts `entry` into an LRU cache of capacity `MAX_CACHED_BODY_BUILDS` (back = MRU).
+/// Inserts `entry` into an LRU cache of capacity [`outfit_cache_limit`] (back = MRU).
 fn lru_insert_cached_build(cache: &mut Vec<CachedBodyPackBuild>, entry: CachedBodyPackBuild) {
+    let limit = outfit_cache_limit();
     if let Some(pos) = cache.iter().position(|cb| cb.key == entry.key) {
         cache.remove(pos);
-    } else if cache.len() >= MAX_CACHED_BODY_BUILDS {
+    }
+    while cache.len() >= limit {
         cache.remove(0);
     }
     cache.push(entry);
+}
+
+/// Decides whether high-heel foot culling should drop VaM foot triangles below the ankle.
+/// - If `has_kept_vanilla_feet` is true (Option A: dedicated vanilla feet component present),
+///   always cull VaM feet so vanilla high-heel feet + toes render cleanly inside the heel.
+/// - Otherwise (feet are part of the VaM body): NEVER cull VaM feet on open-toe strappy heels
+///   (identified by `has_vanilla_toenails == true` or open forefoot), even when intricate straps
+///   push triangle count above 2,500! Only cull when toenails are absent AND the shoe encloses
+///   the forefoot/toebox.
+fn should_cull_high_heel_feet(
+    has_kept_vanilla_feet: bool,
+    has_vanilla_toenails: bool,
+    closed_toebox: bool,
+) -> bool {
+    has_kept_vanilla_feet || (!has_vanilla_toenails && closed_toebox)
 }
 
 struct CachedBodyPackBuild {
@@ -9125,13 +9173,18 @@ fn install_pack_on_ped(
             if let Some(hdet) =
                 crate::clothing_fit::detect_high_heels(&pos_bind, ankle_l, ankle_r, &raw_shoe_samples)
             {
-                let is_closed_heel = closed_footwear_opaque_tris >= 2500
-                    || crate::clothing_fit::detect_closed_flat_shoes(
-                        ankle_l,
-                        ankle_r,
-                        &opaque_shoe_pts,
-                    );
-                if has_kept_vanilla_feet || is_closed_heel {
+                let has_vanilla_toenails = clothing_comps.iter().any(|cc| cc.is_toenail);
+                let closed_toebox = crate::clothing_fit::detect_closed_flat_shoes(
+                    ankle_l,
+                    ankle_r,
+                    &opaque_shoe_pts,
+                );
+                let is_closed_heel = !has_vanilla_toenails && closed_toebox;
+                if should_cull_high_heel_feet(
+                    has_kept_vanilla_feet,
+                    has_vanilla_toenails,
+                    closed_toebox,
+                ) {
                     if has_kept_vanilla_feet {
                         high_heels_active = true;
                     }
@@ -9142,9 +9195,10 @@ fn install_pack_on_ped(
                     }
                     heel_culled = hc;
                     viper::log!(
-                        "body_packs: clothing_fit: high-heel foot cull active (vanilla_feet={}, closed_heel={}, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm) -> culled {heel_culled} VaM foot tri(s)",
+                        "body_packs: clothing_fit: high-heel foot cull active (vanilla_feet={}, closed_heel={}, toenails={}, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm) -> culled {heel_culled} VaM foot tri(s)",
                         has_kept_vanilla_feet,
                         is_closed_heel,
+                        has_vanilla_toenails,
                         hdet.left_drop_mm,
                         hdet.right_drop_mm,
                     );
@@ -9157,7 +9211,8 @@ fn install_pack_on_ped(
                         hdet,
                     );
                     viper::log!(
-                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (open strappy heels; drop L={:.1}mm R={:.1}mm) -> posed {posed} VaM foot vert(s), feet kept visible",
+                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (open strappy heels; toenails={}, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm) -> posed {posed} VaM foot vert(s), feet kept visible",
+                        has_vanilla_toenails,
                         hdet.left_drop_mm,
                         hdet.right_drop_mm,
                     );
@@ -12537,7 +12592,11 @@ fn tick_swap_textures(
             );
         }
         if !swap.was_fast_cache_hit {
-            log_shading_comparison(swap);
+            static SHADING_CMP_LOGGED: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            if !SHADING_CMP_LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                log_shading_comparison(swap);
+            }
         }
         }
         return;
@@ -12858,6 +12917,7 @@ pub const STORE_BP_SLOT_JASON_KEY: &str = "body_pack.slot.jason";
 pub const STORE_BP_SKIN_MODE_KEY: &str = "body_pack.skin_mode";
 pub const STORE_BP_WEAR_CLOTHING_KEY: &str = "body_pack.wear_vanilla_clothing";
 pub const STORE_BP_FULL_MODE_KEY: &str = "body_pack.full_mode";
+pub const STORE_BP_OUTFIT_CACHE_KEY: &str = "body_pack.outfit_cache_size";
 
 /// Persistent Body Pack assignment + options saved in `g.store()` across save loads & restarts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -16015,5 +16075,32 @@ mod tests {
         ];
         assert_eq!(compute_clothing_sig(&order_a), compute_clothing_sig(&order_b));
         assert_ne!(compute_clothing_sig(&order_a), compute_clothing_sig(&order_a[..2]));
+    }
+
+    #[test]
+    fn high_heel_foot_cull_keeps_vam_feet_visible_in_open_toe_strappy_heels() {
+        // Open-toe strappy heels (even with 6,328 opaque tris) have vanilla toenails equipped and
+        // no separate vanilla feet component -> MUST keep VaM feet visible and pose them!
+        assert!(!should_cull_high_heel_feet(false, true, true));
+        assert!(!should_cull_high_heel_feet(false, true, false));
+        // Open-toe without toenails and open forefoot -> keep VaM feet visible.
+        assert!(!should_cull_high_heel_feet(false, false, false));
+        // Closed-toe pumps/boots (no toenails + enclosed toebox) -> cull VaM feet.
+        assert!(should_cull_high_heel_feet(false, false, true));
+        // Option A (dedicated vanilla feet component present) -> always cull VaM feet.
+        assert!(should_cull_high_heel_feet(true, true, false));
+    }
+
+    #[test]
+    fn outfit_cache_limit_normalizes_and_cycles_cleanly() {
+        assert_eq!(normalize_outfit_cache_limit(8), 32);
+        assert_eq!(normalize_outfit_cache_limit(32), 32);
+        assert_eq!(normalize_outfit_cache_limit(64), 64);
+        assert_eq!(normalize_outfit_cache_limit(100), 128);
+        assert_eq!(normalize_outfit_cache_limit(256), 128);
+        assert_eq!(set_outfit_cache_limit(64), 64);
+        assert_eq!(cycle_outfit_cache_limit(), 128);
+        assert_eq!(cycle_outfit_cache_limit(), 32);
+        assert_eq!(cycle_outfit_cache_limit(), 64);
     }
 }
