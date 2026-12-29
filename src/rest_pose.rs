@@ -566,9 +566,12 @@ where
         solve_finger_chain(nm::BONE_R_HAND, fids, fi == 0);
     }
 
-    // Solve both leg chains (`Thigh -> Calf -> Foot`) rigidly around the avatar's own hip origin
-    // (`src_thigh`, `scale = 1.0`, zero `x1.20` leg stretching, 0.000 mm knee & ankle seams!).
-    let mut solve_leg_chain = |thigh_id: u32, calf_id: u32, foot_id: u32| {
+    // Solve both leg chains (`Thigh -> Calf -> Foot -> Toe0`) rigidly around the avatar's own hip
+    // origin (`src_thigh`, `scale = 1.0`, zero `x1.20` leg stretching, 0.000 mm knee & ankle seams!).
+    // Aligning `Foot -> Toe0` to GTA VI's `crSkeletonData` `BONE_L/R_FOOT -> BONE_L/R_TOE0` ensures
+    // VaM feet match GTA VI's native toe-out yaw & rest pitch across barefoot, mesh tights, sandals,
+    // open-toe high heels, and all animations!
+    let mut solve_leg_chain = |thigh_id: u32, calf_id: u32, foot_id: u32, toe_id: u32| {
         let (Some(j_thigh), Some(j_calf), Some(j_foot)) = (
             find_recognised(thigh_id),
             find_recognised(calf_id),
@@ -625,14 +628,32 @@ where
         stats.max_leg_deg = stats.max_leg_deg.max(deg_ca);
         stats.rotated_joints += 1;
 
-        // Foot (leaf): rigid transform anchored at exact `rot_foot` (0.000 mm ankle seam gap!).
-        xforms[j_foot] = BoneAffine::rigid(src_foot, rot_foot, q_ca);
+        // Foot: align `Foot -> Toe0` to GTA VI's `crSkeletonData` foot-to-toe vector rigidly around
+        // `rot_foot` (0.000 mm ankle seam gap!) so feet match GTA VI's native toe-out yaw & pitch
+        // in mesh tights, open-toe heels, sandals, and animations.
+        let q_ft = if let (Some(j_toe), Some(dst_toe)) =
+            (find_recognised(toe_id), gta_bind_for_bone_id(toe_id))
+        {
+            let src_toe = glb_joints_bind[j_toe];
+            let u_ft = v_sub(src_toe, src_foot);
+            let u_ft_after_ca = q_ca.rotate(u_ft);
+            let v_ft = v_sub(dst_toe, dst_foot);
+            let (q_ft_rel, _) = quat_from_two_vectors_clamped(
+                u_ft_after_ca,
+                v_ft,
+                25.0 * (core::f32::consts::PI / 180.0),
+            );
+            q_ft_rel.mul(q_ca)
+        } else {
+            q_ca
+        };
+        xforms[j_foot] = BoneAffine::rigid(src_foot, rot_foot, q_ft);
         solved[j_foot] = true;
         stats.rotated_joints += 1;
     };
 
-    solve_leg_chain(nm::BONE_L_THIGH, nm::BONE_L_CALF, nm::BONE_L_FOOT);
-    solve_leg_chain(nm::BONE_R_THIGH, nm::BONE_R_CALF, nm::BONE_R_FOOT);
+    solve_leg_chain(nm::BONE_L_THIGH, nm::BONE_L_CALF, nm::BONE_L_FOOT, nm::BONE_L_TOE0);
+    solve_leg_chain(nm::BONE_R_THIGH, nm::BONE_R_CALF, nm::BONE_R_FOOT, nm::BONE_R_TOE0);
 
     if stats.rotated_joints == 0 {
         return stats;
@@ -1184,6 +1205,61 @@ mod tests {
         assert!(
             cos_angle > 0.999,
             "thumb segments must remain colinear (zero S-kink at Finger01), cos={cos_angle}"
+        );
+    }
+
+    #[test]
+    fn foot_to_toe_bind_alignment_matches_gta_toe_out_with_zero_ankle_seam() {
+        // Straight VaM leg (`Thigh -> Calf -> Foot -> Toe0` pointing straight along `-Y`).
+        let glb_joints = vec![
+            [0.09, 0.0, -0.06],   // 0 L_Thigh
+            [0.09, 0.0, -0.45],   // 1 L_Calf
+            [0.09, 0.0, -0.90],   // 2 L_Foot
+            [0.09, -0.15, -0.90], // 3 L_Toe0 (straight forward!)
+        ];
+        let parents = vec![None, Some(0u16), Some(1), Some(2)];
+        let joint_ids = vec![
+            Some(nm::BONE_L_THIGH),
+            Some(nm::BONE_L_CALF),
+            Some(nm::BONE_L_FOOT),
+            Some(nm::BONE_L_TOE0),
+        ];
+        let recognised = vec![true; 4];
+        // GTA VI bind pose has ~14° outward toe-out (`+X` on left foot).
+        let gta_bind = |bid: u32| -> Option<[f32; 3]> {
+            match bid {
+                nm::BONE_L_THIGH => Some([0.09, 0.0, -0.06]),
+                nm::BONE_L_CALF => Some([0.09, 0.0, -0.45]),
+                nm::BONE_L_FOOT => Some([0.09, 0.0, -0.90]),
+                nm::BONE_L_TOE0 => Some([0.09 + 0.036, -0.145, -0.90]),
+                _ => None,
+            }
+        };
+        let mut pos = vec![
+            [0.09, 0.0, -0.90],   // 0: ankle on calf
+            [0.09, 0.0, -0.90],   // 1: ankle on foot
+            [0.09, -0.15, -0.90], // 2: toe tip on toe0
+        ];
+        let mut nrm = vec![[0.0, 0.0, 1.0]; 3];
+        let joints = vec![[1u16, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0]];
+        let weights = vec![[1.0, 0.0, 0.0, 0.0]; 3];
+        retarget_limbs_to_gta_bind(
+            &mut pos,
+            &mut nrm,
+            &weights,
+            &joints,
+            &glb_joints,
+            &joint_ids,
+            &recognised,
+            &parents,
+            true,
+            gta_bind,
+        );
+        assert!(v_len(v_sub(pos[0], pos[1])) < 1e-4, "ankle seam must stay 0.000mm");
+        assert!(
+            pos[2][0] > 0.09 + 0.030,
+            "left toe must align outward to GTA VI toe-out bind pose, got X={}",
+            pos[2][0]
         );
     }
 }

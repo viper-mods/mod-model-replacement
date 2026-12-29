@@ -8487,6 +8487,8 @@ fn install_pack_on_ped(
         //    high-flow seam cracks!), detect high heels, and upload refitted VBs!
         let mut raw_shoe_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
         let mut opaque_shoe_pts: Vec<[f32; 3]> = Vec::new();
+        let mut footwear_opaque_pos: Vec<[f32; 3]> = Vec::new();
+        let mut footwear_opaque_tris: Vec<[u32; 3]> = Vec::new();
         let mut closed_footwear_opaque_tris: usize = 0;
         let mut refitted_cloth_samples: Vec<crate::clothing_fit::ClothingSample> = Vec::new();
         let mut refitted_cloth_tris: Vec<[u32; 3]> = Vec::new();
@@ -8820,6 +8822,11 @@ fn install_pack_on_ped(
                             opaque_geom_cnt += 1;
                             if cc.is_footwear {
                                 closed_footwear_opaque_tris += local_tris.len();
+                                let fw_base = footwear_opaque_pos.len() as u32;
+                                footwear_opaque_pos.extend_from_slice(&comp_orig_pos[vert_start..vert_start + vn]);
+                                for &[ia, ib, ic] in &local_tris {
+                                    footwear_opaque_tris.push([fw_base + ia, fw_base + ib, fw_base + ic]);
+                                }
                                 if let Some(az) = ankle_z {
                                     for &bp in &comp_orig_pos[vert_start..vert_start + vn] {
                                         if bp[2].is_finite() && bp[2] <= az + 0.03 {
@@ -9186,15 +9193,34 @@ fn install_pack_on_ped(
         let mut tri_keep = vec![true; work_indices.len() / 3];
         let mut heel_culled = 0usize;
         if let Some(az) = ankle_z {
-            if let Some(hdet) =
-                crate::clothing_fit::detect_high_heels(&pos_bind, ankle_l, ankle_r, &raw_shoe_samples)
-            {
-                let closed_toebox = crate::clothing_fit::detect_closed_flat_shoes(
+            let hdet_opt = crate::clothing_fit::detect_high_heels(
+                &pos_bind,
+                ankle_l,
+                ankle_r,
+                &raw_shoe_samples,
+            );
+            let enc = if !footwear_opaque_tris.is_empty() {
+                crate::clothing_fit::detect_closed_footwear_by_raycast(
+                    &pos_bind,
+                    &nvs,
                     ankle_l,
                     ankle_r,
-                    &opaque_shoe_pts,
-                );
-                if should_cull_high_heel_feet(has_kept_vanilla_feet, closed_toebox) {
+                    hdet_opt,
+                    &footwear_opaque_pos,
+                    &footwear_opaque_tris,
+                )
+            } else {
+                crate::clothing_fit::FootwearEnclosureStats {
+                    closed: crate::clothing_fit::detect_closed_flat_shoes(
+                        ankle_l,
+                        ankle_r,
+                        &opaque_shoe_pts,
+                    ),
+                    ..Default::default()
+                }
+            };
+            if let Some(hdet) = hdet_opt {
+                if should_cull_high_heel_feet(has_kept_vanilla_feet, enc.closed) {
                     if has_kept_vanilla_feet {
                         high_heels_active = true;
                     }
@@ -9205,9 +9231,13 @@ fn install_pack_on_ped(
                     }
                     heel_culled = hc;
                     viper::log!(
-                        "body_packs: clothing_fit: high-heel foot cull active (vanilla_feet={}, closed_toebox={}, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm) -> culled {heel_culled} VaM foot tri(s)",
+                        "body_packs: clothing_fit: high-heel foot cull active (vanilla_feet={}, closed_ray={}, L={:.0}%/{:.0}% R={:.0}%/{:.0}%, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm) -> culled {heel_culled} VaM foot tri(s)",
                         has_kept_vanilla_feet,
-                        closed_toebox,
+                        enc.closed,
+                        enc.left_ff_pct * 100.0,
+                        enc.left_toe_pct * 100.0,
+                        enc.right_ff_pct * 100.0,
+                        enc.right_toe_pct * 100.0,
                         hdet.left_drop_mm,
                         hdet.right_drop_mm,
                     );
@@ -9221,16 +9251,16 @@ fn install_pack_on_ped(
                         &opaque_shoe_pts,
                     );
                     viper::log!(
-                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (open strappy heels; fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm, yaw L={yaw_l:+.1}deg R={yaw_r:+.1}deg) -> posed {posed} VaM foot vert(s), feet kept visible",
+                        "body_packs: clothing_fit: high-heel rigid ankle-pivot fallback (open strappy heels; L={:.0}%/{:.0}% R={:.0}%/{:.0}%, fw_tris={closed_footwear_opaque_tris}, drop L={:.1}mm R={:.1}mm, yaw L={yaw_l:+.1}deg R={yaw_r:+.1}deg) -> posed {posed} VaM foot vert(s), feet kept visible",
+                        enc.left_ff_pct * 100.0,
+                        enc.left_toe_pct * 100.0,
+                        enc.right_ff_pct * 100.0,
+                        enc.right_toe_pct * 100.0,
                         hdet.left_drop_mm,
                         hdet.right_drop_mm,
                     );
                 }
-            } else if crate::clothing_fit::detect_closed_flat_shoes(
-                ankle_l,
-                ankle_r,
-                &opaque_shoe_pts,
-            ) {
+            } else if enc.closed {
                 let (fmask, fc) =
                     crate::clothing_fit::compute_heel_foot_cull_mask(&pos_bind, &work_indices, az);
                 for (k, &fk) in tri_keep.iter_mut().zip(fmask.iter()) {
@@ -9238,22 +9268,20 @@ fn install_pack_on_ped(
                 }
                 heel_culled = fc;
                 viper::log!(
-                    "body_packs: clothing_fit: closed opaque flat shoes detected (pts={}, fw_tris={closed_footwear_opaque_tris}) -> culled {heel_culled} VaM foot tri(s) below ankle_z={az:.3}",
+                    "body_packs: clothing_fit: closed opaque flat shoes detected (L={:.0}%/{:.0}% R={:.0}%/{:.0}%, pts={}, fw_tris={closed_footwear_opaque_tris}) -> culled {heel_culled} VaM foot tri(s) below ankle_z={az:.3}",
+                    enc.left_ff_pct * 100.0,
+                    enc.left_toe_pct * 100.0,
+                    enc.right_ff_pct * 100.0,
+                    enc.right_toe_pct * 100.0,
                     opaque_shoe_pts.len(),
                 );
             } else if opaque_shoe_pts.len() >= 100 {
-                let mut z_lo = f32::MAX;
-                let mut z_hi = f32::MIN;
-                let mut y_lo = f32::MAX;
-                let mut y_hi = f32::MIN;
-                for &p in &opaque_shoe_pts {
-                    z_lo = z_lo.min(p[2]);
-                    z_hi = z_hi.max(p[2]);
-                    y_lo = y_lo.min(p[1]);
-                    y_hi = y_hi.max(p[1]);
-                }
                 viper::log!(
-                    "body_packs: clothing_fit: flat shoe check negative ({} opaque pts, y={y_lo:.3}..{y_hi:.3}, z={z_lo:.3}..{z_hi:.3}, ankle_l={ankle_l:?}, ankle_r={ankle_r:?})",
+                    "body_packs: clothing_fit: open footwear preserved (L={:.0}%/{:.0}% R={:.0}%/{:.0}%, {} opaque pts, fw_tris={closed_footwear_opaque_tris})",
+                    enc.left_ff_pct * 100.0,
+                    enc.left_toe_pct * 100.0,
+                    enc.right_ff_pct * 100.0,
+                    enc.right_toe_pct * 100.0,
                     opaque_shoe_pts.len(),
                 );
             }
