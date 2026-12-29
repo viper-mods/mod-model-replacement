@@ -791,43 +791,139 @@ pub(crate) unsafe fn patch_rd_gpu_skin_remap(
     }
 
     // 2. Patch every full-length LOD slice (`slice_len >= spec.pal_len`) of `spec.comp_idx` in
-    //    `*(rd + RD_SKIN_REMAP_BUF)` (skipping smaller LOD 2/3 slices so adjacent components'
-    //    remap slices can never be touched!). Also raise `active_counts[lod]` (within
-    //    `<= active_counts[0]`) if any `lod > 0` slice references `active_idx >= active_counts[lod]`.
+    //    `*(rd + RD_SKIN_REMAP_BUF)` and redirect any shorter LOD 1/2/3 offset (`a0[comp][lod]`)
+    //    to `a0[comp][0]` so LOD-0-pinned `ClonedHostDrawable`s NEVER read an unpatched/short
+    //    vanilla LOD 1/2/3 skinning remap slice (e.g. Buzzard helicopter chase cam at 12-16m!)
+    //    and ALWAYS have `active_counts[lod]` raised to cover every referenced LOD-0 bone!
     let comp_offs = rd::<[u16; 4]>(a0 + spec.comp_idx * 8);
     stats.a0_offs = comp_offs;
+    let slice_lens: [usize; 4] = core::array::from_fn(|lod| {
+        let start = comp_offs[lod] as usize;
+        if start == 0xFFFF || start >= elem_cnt {
+            0
+        } else {
+            slice_end_for(start).saturating_sub(start)
+        }
+    });
+    let a0_writable = sga_u16_writable(a0, comp_count * 8);
     let rd_counts_writable = sga_u16_writable(rd_ptr + RD_SKIN_ACTIVE_COUNTS, 16);
+    let mut lod0_start: Option<u16> = None;
+    let mut lod0_max_needed: usize = 0;
+
     for lod in 0..4usize {
         let start = comp_offs[lod] as usize;
-        if start == 0xFFFF || start + spec.pal_len > elem_cnt {
-            continue;
-        }
-        let slice_len = slice_end_for(start).saturating_sub(start);
+        let slice_len = slice_lens[lod];
         stats.lod_lens[lod] = slice_len;
         if lod == 0 {
             stats.lod0_len = slice_len;
         }
-        if slice_len < spec.pal_len {
+        let mut needed_for_lod: Option<usize> = None;
+        if start != 0xFFFF && start + spec.pal_len <= elem_cnt && slice_len >= spec.pal_len {
+            stats.lod_hits += 1;
+            let mut max_needed_count = active_counts[lod] as usize;
+            for &(slot, bi) in &spec.slot_bones {
+                if slot >= spec.pal_len {
+                    continue;
+                }
+                let Some(&(_, active_idx)) = bone_to_active.iter().find(|&&(b, _)| b == bi) else {
+                    continue;
+                };
+                let addr = gpu_cpu + (start + slot) * 2;
+                let cur = rd::<u16>(addr);
+                if record_and_write_u16(addr, cur, active_idx) {
+                    stats.remap_writes += 1;
+                }
+                max_needed_count = max_needed_count.max((active_idx as usize) + 1);
+            }
+            if lod == 0 {
+                lod0_start = Some(start as u16);
+                lod0_max_needed = max_needed_count;
+            } else {
+                needed_for_lod = Some(max_needed_count);
+            }
+        } else if lod > 0 {
+            // Shorter/unpatched LOD 1/2/3 slice on a LOD-0-pinned host: repoint `a0[comp][lod]`
+            // to `lod0_start` (leaving the short vanilla slice in `a8` untouched) and raise
+            // `active_counts[lod]` so helicopter/distance LOD 1/2/3 passes skin identically to LOD 0!
+            if let Some(l0_start) = lod0_start {
+                if start != 0xFFFF && start != l0_start as usize && a0_writable {
+                    let off_addr = a0 + spec.comp_idx * 8 + lod * 2;
+                    let _ = record_and_write_u16(off_addr, start as u16, l0_start);
+                }
+                if start != 0xFFFF {
+                    needed_for_lod = Some(lod0_max_needed);
+                }
+            }
+        }
+        if let Some(needed) = needed_for_lod {
+            let clamped_need = (needed.min(n_act)) as u32;
+            if lod > 0 && clamped_need > active_counts[lod] && rd_counts_writable {
+                let cnt_addr = rd_ptr + RD_SKIN_ACTIVE_COUNTS + lod * 4;
+                let old_cnt = rd::<u32>(cnt_addr);
+                if let Some(bk) = u32_backup.as_deref_mut() {
+                    if !bk.iter().any(|&(a, _)| a == cnt_addr) {
+                        bk.push((cnt_addr, old_cnt));
+                    }
+                }
+                wr::<u32>(cnt_addr, clamped_need);
+                active_counts[lod] = clamped_need;
+                stats.active_counts[lod] = clamped_need;
+                stats.lod_count_bumps += 1;
+            }
+        }
+    }
+    stats
+}
+
+/// Pins `RD_SKIN_REMAP_OFFSETS[comp_idx][1..4]` to `comp_offs[0]` and raises
+/// `RD_SKIN_ACTIVE_COUNTS[1..4]` to `active_counts[0]` for any LOD-0-pinned component whose
+/// bone palette is not remapped by [`patch_rd_gpu_skin_remap`] (e.g. refitted
+/// `ClonedClothingDrawable`s). Prevents helicopter/distance LOD 1/2/3 draws from reading shorter
+/// vanilla LOD 1/2/3 skinning slices with a LOD-0 mesh!
+pub(crate) unsafe fn pin_rd_comp_skin_lods_to_lod0(
+    rd_ptr: usize,
+    comp_idx: usize,
+    mut u16_backup: Option<&mut Vec<(usize, u16)>>,
+    mut u32_backup: Option<&mut Vec<(usize, u32)>>,
+) -> usize {
+    if !rd_ptr_readable(rd_ptr, 0xC8) {
+        return 0;
+    }
+    let comp_count = (rd::<u32>(rd_ptr + nm::RD_COMP_COUNT) as usize).min(MAX_PED_COMPONENTS);
+    if comp_idx >= comp_count {
+        return 0;
+    }
+    let Some((n_act, mut active_counts)) = read_rd_active_counts(rd_ptr) else {
+        return 0;
+    };
+    let a0 = rd::<usize>(rd_ptr + RD_SKIN_REMAP_OFFSETS);
+    if !sga_u16_writable(a0, comp_count * 8) {
+        return 0;
+    }
+    let comp_offs = rd::<[u16; 4]>(a0 + comp_idx * 8);
+    let l0_start = comp_offs[0];
+    if l0_start == 0xFFFF {
+        return 0;
+    }
+    let rd_counts_writable = sga_u16_writable(rd_ptr + RD_SKIN_ACTIVE_COUNTS, 16);
+    let mut pinned = 0usize;
+    for lod in 1..4usize {
+        let cur_off = comp_offs[lod];
+        if cur_off == 0xFFFF {
             continue;
         }
-        stats.lod_hits += 1;
-        let mut max_needed_count = active_counts[lod] as usize;
-        for &(slot, bi) in &spec.slot_bones {
-            if slot >= spec.pal_len {
-                continue;
+        if cur_off != l0_start {
+            let off_addr = a0 + comp_idx * 8 + lod * 2;
+            if let Some(bk) = u16_backup.as_deref_mut() {
+                if !bk.iter().any(|&(a, _)| a == off_addr) {
+                    bk.push((off_addr, cur_off));
+                }
             }
-            let Some(&(_, active_idx)) = bone_to_active.iter().find(|&&(b, _)| b == bi) else {
-                continue;
-            };
-            let addr = gpu_cpu + (start + slot) * 2;
-            let cur = rd::<u16>(addr);
-            if record_and_write_u16(addr, cur, active_idx) {
-                stats.remap_writes += 1;
-            }
-            max_needed_count = max_needed_count.max((active_idx as usize) + 1);
+            wr::<u16>(off_addr, l0_start);
+            pinned += 1;
         }
-        let clamped_need = (max_needed_count.min(n_act)) as u32;
-        if lod > 0 && clamped_need > active_counts[lod] && rd_counts_writable {
+        let target_cnt = n_act as u32;
+        if target_cnt > active_counts[lod] && rd_counts_writable {
             let cnt_addr = rd_ptr + RD_SKIN_ACTIVE_COUNTS + lod * 4;
             let old_cnt = rd::<u32>(cnt_addr);
             if let Some(bk) = u32_backup.as_deref_mut() {
@@ -835,13 +931,11 @@ pub(crate) unsafe fn patch_rd_gpu_skin_remap(
                     bk.push((cnt_addr, old_cnt));
                 }
             }
-            wr::<u32>(cnt_addr, clamped_need);
-            active_counts[lod] = clamped_need;
-            stats.active_counts[lod] = clamped_need;
-            stats.lod_count_bumps += 1;
+            wr::<u32>(cnt_addr, target_cnt);
+            active_counts[lod] = target_cnt;
         }
     }
-    stats
+    pinned
 }
 
 /// `CPedRenderData` offset for `m_hairLists` (`cc * 16` bytes, freed in `CPedRenderData_CleanupHair`).
@@ -7506,23 +7600,25 @@ mod tests {
             )
         };
         assert_eq!(st1.n_act, 8, "must read FULL active_counts[0]=8, NOT truncated active_counts[1]=4!");
-        assert_eq!(st1.lod_hits, 2, "must patch LOD0 & LOD1 and skip tiny LOD2");
+        assert_eq!(st1.lod_hits, 2, "must patch LOD0 & LOD1 in-place and repoint tiny LOD2 to LOD0");
         assert_eq!(st1.snapped_bones, 1, "only exotic helper bone 77 snaps to active parent 60");
-        assert_eq!(st1.lod_count_bumps, 1, "LOD1 active count must be raised to cover active_idx 6");
+        assert_eq!(st1.lod_count_bumps, 2, "BOTH LOD1 and repointed LOD2 active counts must be raised");
         assert_eq!(st1.remap_writes, 4, "2 slots x 2 LODs updated");
         assert_eq!(st1.missing_active, 0);
         // CRITICAL: `active_bones` is NEVER mutated or evicted — 100% untouched!
         assert_eq!(active_bones, orig_active, "must NEVER evict or mutate RD_SKIN_ACTIVE_BONES");
-        // Verify LOD0 & LOD1 updated cleanly, LOD2 untouched, comp[0] untouched!
+        // Verify LOD0 & LOD1 updated cleanly, tiny LOD2 slice untouched in `gpu_remap` BUT
+        // `a0_offs[1][2]` repointed to LOD0 (`4`) so helicopter/distance LOD2 draws never spike!
         assert_eq!(gpu_remap[4 + 1], 6); // bone 70 -> active_idx 6 (LOD0-only bone found directly!)
         assert_eq!(gpu_remap[4 + 3], 5); // bone 77 -> snapped to ancestor 60 -> active_idx 5!
         assert_eq!(gpu_remap[8 + 1], 6);
         assert_eq!(gpu_remap[8 + 3], 5);
-        assert_eq!(&gpu_remap[12..14], &[0, 1], "tiny LOD2 slice must stay untouched");
+        assert_eq!(a0_offs[1][2], 4, "short LOD2 offset must redirect to patched LOD0 offset");
+        assert_eq!(&gpu_remap[12..14], &[0, 1], "tiny LOD2 slice in gpu_remap must stay untouched");
         assert_eq!(&gpu_remap[0..4], &[7, 7, 7, 7], "Hybrid Head slice must stay untouched");
-        // Verify LOD1 active count raised from 4 -> 7 (clamped <= active_counts[0]=8)!
+        // Verify LOD1 raised from 4 -> 7 AND repointed LOD2 raised from 2 -> 8 (lod0_max_needed)!
         let bumped_counts = unsafe { rd::<[u32; 4]>(rdp + RD_SKIN_ACTIVE_COUNTS) };
-        assert_eq!(bumped_counts, [8, 7, 2, 1]);
+        assert_eq!(bumped_counts, [8, 7, 8, 1]);
 
         let st2 = unsafe {
             patch_rd_gpu_skin_remap(
@@ -7575,16 +7671,61 @@ mod tests {
         assert_eq!(clean[0x0A], 0x04);
         assert_eq!(clean[0x0B], 0x0A); // LOD0 bit 1 (`0x02`) now set alongside existing bits!
 
-        // Reverse restore brings BOTH `gpu_remap` AND `active_counts` back bit-for-bit!
+        // Reverse restore brings `gpu_remap`, `a0_offs`, AND `active_counts` back bit-for-bit!
         unsafe {
             restore_gpu_skin_u16_backup(&mut u16_backup);
             restore_gpu_skin_u32_backup(&mut u32_backup);
         }
         assert_eq!(active_bones, orig_active);
         assert_eq!(gpu_remap, orig_remap);
+        assert_eq!(a0_offs[1][2], 12);
         assert_eq!(unsafe { rd::<[u32; 4]>(rdp + RD_SKIN_ACTIVE_COUNTS) }, orig_counts);
         assert!(u16_backup.is_empty());
         assert!(u32_backup.is_empty());
+    }
+
+    #[test]
+    fn pin_rd_comp_skin_lods_to_lod0_prevents_helicopter_lod_spiking_and_restores_cleanly() {
+        use super::{
+            RD_SKIN_ACTIVE_COUNTS, RD_SKIN_REMAP_OFFSETS, pin_rd_comp_skin_lods_to_lod0, rd,
+            restore_gpu_skin_u16_backup, restore_gpu_skin_u32_backup, wr,
+        };
+        let mut rd_mem = [0u8; 0x100];
+        let mut a0_offs: [[u16; 4]; 2] = [
+            [0, 10, 16, 20],
+            [24, 60, 80, 0xFFFF],
+        ];
+        let orig_offs = a0_offs;
+        let orig_counts: [u32; 4] = [199, 72, 38, 18];
+        let rdp = rd_mem.as_mut_ptr() as usize;
+        unsafe {
+            wr::<u32>(rdp + nm::RD_COMP_COUNT, 2);
+            wr::<usize>(rdp + RD_SKIN_REMAP_OFFSETS, a0_offs.as_mut_ptr() as usize);
+            wr::<[u32; 4]>(rdp + RD_SKIN_ACTIVE_COUNTS, orig_counts);
+        }
+        let mut u16_bk = alloc::vec::Vec::new();
+        let mut u32_bk = alloc::vec::Vec::new();
+        let pinned = unsafe {
+            pin_rd_comp_skin_lods_to_lod0(rdp, 1, Some(&mut u16_bk), Some(&mut u32_bk))
+        };
+        assert_eq!(pinned, 2);
+        assert_eq!(a0_offs[1], [24, 24, 24, 0xFFFF]);
+        assert_eq!(a0_offs[0], orig_offs[0], "other components untouched");
+        assert_eq!(unsafe { rd::<[u32; 4]>(rdp + RD_SKIN_ACTIVE_COUNTS) }, [199, 199, 199, 18]);
+
+        // Idempotent second call -> 0 writes
+        assert_eq!(
+            unsafe { pin_rd_comp_skin_lods_to_lod0(rdp, 1, Some(&mut u16_bk), Some(&mut u32_bk)) },
+            0
+        );
+
+        // Exact reverse restore
+        unsafe {
+            restore_gpu_skin_u16_backup(&mut u16_bk);
+            restore_gpu_skin_u32_backup(&mut u32_bk);
+        }
+        assert_eq!(a0_offs, orig_offs);
+        assert_eq!(unsafe { rd::<[u32; 4]>(rdp + RD_SKIN_ACTIVE_COUNTS) }, orig_counts);
     }
 
     #[test]

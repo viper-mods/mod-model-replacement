@@ -42,7 +42,8 @@ use crate::avatar_swap::{
     grow_rd_active_bones_for_specs, host_buffer_room, inspect_sg_summary,
     install_native_skin_remap_buffer, is_uncovered_head_palette, layout_compatible,
     live_rd_comp_table_ranges, live_rd_meta_ranges, pal_mem_writable_unaligned,
-    patch_rd_gpu_skin_remap, rage9_live_bone_slots, rage9_skeleton_parents,
+    patch_rd_gpu_skin_remap, pin_rd_comp_skin_lods_to_lod0, rage9_live_bone_slots,
+    rage9_skeleton_parents,
     restore_active_bone_buffers, restore_gpu_skin_u16_backup, restore_gpu_skin_u32_backup,
     restore_native_skin_remap_buffers, revert_rebuilt_rd_palette, sanitize_ped_meta_entry,
     select_shader_lender, should_borrow_lender, valid_user_addr, vb_bytes_per_vertex,
@@ -5855,6 +5856,14 @@ impl PedPackSwap {
             }
             let ccd_ptr = ccd.drw_ptr();
             for &rdp in &rds {
+                let _ = unsafe {
+                    pin_rd_comp_skin_lods_to_lod0(
+                        rdp,
+                        ccd.comp_idx,
+                        Some(&mut self.gpu_skin_u16_backup),
+                        Some(&mut self.gpu_skin_u32_backup),
+                    )
+                };
                 let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
                 let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize)
                     .min(MAX_PED_COMPS);
@@ -11114,6 +11123,14 @@ fn install_pack_on_ped(
                 let mut reg_entries = 0usize;
                 let mut null_sg_entries = 0usize;
                 for rdp in render_data_ptrs(dh) {
+                    let _ = unsafe {
+                        pin_rd_comp_skin_lods_to_lod0(
+                            rdp,
+                            refit.comp_idx,
+                            Some(&mut gpu_skin_u16_backup),
+                            Some(&mut gpu_skin_u32_backup),
+                        )
+                    };
                     let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
                     let cc_n = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
                     if plausible(ep) && cc_n > 0 {
