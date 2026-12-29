@@ -255,6 +255,54 @@ pub fn patch_vb_extra_uv_channels(
     (patch_ch(29, uv1s), patch_ch(30, uv2s))
 }
 
+/// Patches `ch31` (`UV3`, secondary decal/damage UV) and `ch33` (raw per-vertex `ped_skin`
+/// attribute bytes, stride `1..=8`) in an already-built RAGE9 SoA vertex buffer so Hybrid
+/// vanilla-skin bodies preserve every vanilla vertex channel that tattoos/injuries may sample.
+pub fn patch_vb_extra_ch31_ch33(
+    vb_bytes: &mut [u8],
+    channel_offsets: &[u32; 52],
+    strides: &[u8; 52],
+    formats: &[u8; 52],
+    uv_scale: f32,
+    uv3s: Option<&[[f32; 2]]>,
+    ch33s: Option<&[[u8; 8]]>,
+) -> (usize, usize) {
+    let mut w31 = 0usize;
+    if let Some(uvs) = uv3s {
+        let off = channel_offsets[31] as usize;
+        let st = strides[31] as usize;
+        let fmt = formats[31];
+        if off >= 128 && (st == 4 || st == 8) && !uvs.is_empty() {
+            let end = off.saturating_add(uvs.len().saturating_mul(st));
+            if end <= vb_bytes.len() {
+                for (i, &uv) in uvs.iter().enumerate() {
+                    if let Some(enc) = encode_rage9_uv0_bytes(uv, fmt, st as u8, uv_scale) {
+                        let dst = off + i * st;
+                        vb_bytes[dst..dst + st].copy_from_slice(&enc[..st]);
+                        w31 += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut w33 = 0usize;
+    if let Some(raws) = ch33s {
+        let off = channel_offsets[33] as usize;
+        let st = strides[33] as usize;
+        if off >= 128 && (1..=8).contains(&st) && !raws.is_empty() {
+            let end = off.saturating_add(raws.len().saturating_mul(st));
+            if end <= vb_bytes.len() {
+                for (i, raw) in raws.iter().enumerate() {
+                    let dst = off + i * st;
+                    vb_bytes[dst..dst + st].copy_from_slice(&raw[..st]);
+                    w33 += 1;
+                }
+            }
+        }
+    }
+    (w31, w33)
+}
+
 /// Header flag bit in `masks.bin` (`VMSK` v1, bytes `6..8`) indicating a male VaM body pack.
 pub const MASK_FLAG_MALE_ANATOMY: u16 = 1 << 2;
 
@@ -876,6 +924,8 @@ pub struct VanillaSurfaceGrid {
     tris: Vec<[u32; 3]>,
     tri_nrms: Vec<[f32; 3]>,
     tri_cells: BTreeMap<[i32; 3], Vec<u32>>,
+    uv3s: Vec<[f32; 2]>,
+    ch33s: Vec<[u8; 8]>,
 }
 
 /// RAGE9 `ch26.g` body-zone ID tagging Rockstar's hidden waist-overlap / culled skirt vertices
@@ -2834,7 +2884,59 @@ impl VanillaSurfaceGrid {
                 }
             }
         }
-        Self { samples, rejected, cells, tris, tri_nrms, tri_cells }
+        Self {
+            samples,
+            rejected,
+            cells,
+            tris,
+            tri_nrms,
+            tri_cells,
+            uv3s: Vec::new(),
+            ch33s: Vec::new(),
+        }
+    }
+
+    /// Attaches optional per-sample `ch31` (`UV3`) and raw `ch33` bytes (aligned with `samples`)
+    /// so Hybrid vanilla-skin projection can transfer extra `ped_skin` channels cleanly.
+    pub fn set_extra_channels(&mut self, uv3s: Vec<[f32; 2]>, ch33s: Vec<[u8; 8]>) {
+        self.uv3s = uv3s;
+        self.ch33s = ch33s;
+    }
+
+    /// Queries the nearest non-rejected vanilla sample's optional `(uv3, ch33)` for `pos`.
+    pub fn query_nearest_extra(&self, pos: [f32; 3]) -> (Option<[f32; 2]>, Option<[u8; 8]>) {
+        if self.uv3s.is_empty() && self.ch33s.is_empty() {
+            return (None, None);
+        }
+        let [cx, cy, cz] = Self::cell_of(pos);
+        let mut best_d2 = f32::MAX;
+        let mut best_idx: Option<usize> = None;
+        for dz in -2..=2 {
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    if let Some(list) = self.cells.get(&[cx + dx, cy + dy, cz + dz]) {
+                        for &si in list {
+                            let idx = si as usize;
+                            if self.rejected.get(idx).copied().unwrap_or(false) {
+                                continue;
+                            }
+                            let sp = self.samples[idx].pos;
+                            let d2 = (sp[0] - pos[0]) * (sp[0] - pos[0])
+                                + (sp[1] - pos[1]) * (sp[1] - pos[1])
+                                + (sp[2] - pos[2]) * (sp[2] - pos[2]);
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                best_idx = Some(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match best_idx {
+            Some(i) => (self.uv3s.get(i).copied(), self.ch33s.get(i).copied()),
+            None => (None, None),
+        }
     }
 
     #[inline]
@@ -4833,5 +4935,43 @@ mod tests {
             "navel warp must decay cleanly before reaching breasts, got Δz={:.1}mm",
             (shifted[2] - nip_pt[2]) * 1000.0
         );
+    }
+
+    #[test]
+    fn patch_vb_extra_ch31_ch33_and_grid_query_transfer_extra_channels() {
+        let mut grid = VanillaSurfaceGrid::build(vec![VanillaUvSample {
+            pos: [0.1, -0.1, 0.2],
+            nrm: [0.0, -1.0, 0.0],
+            uv: [0.2, 0.3],
+            uv1: [0.2, 0.3],
+            uv2: [0.2, 0.3],
+        }]);
+        grid.set_extra_channels(vec![[0.625, 0.375]], vec![[0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0]]);
+        let (u3, c33) = grid.query_nearest_extra([0.105, -0.102, 0.201]);
+        assert_eq!(u3, Some([0.625, 0.375]));
+        assert_eq!(c33, Some([0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0]));
+
+        let mut vb = vec![0u8; 256];
+        let mut offs = [0u32; 52];
+        let mut strides = [0u8; 52];
+        let mut formats = [0u8; 52];
+        offs[31] = 128;
+        strides[31] = 4;
+        formats[31] = 38;
+        offs[33] = 160;
+        strides[33] = 4;
+        let (w31, w33) = patch_vb_extra_ch31_ch33(
+            &mut vb,
+            &offs,
+            &strides,
+            &formats,
+            1.0,
+            Some(&[[0.625, 0.375]]),
+            Some(&[[0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0]]),
+        );
+        assert_eq!((w31, w33), (1, 1));
+        assert_eq!(&vb[160..164], &[0x11, 0x22, 0x33, 0x44]);
+        let dec = decode_rage9_uv0_bytes(&vb[128..132], 38, 4, 1.0).unwrap();
+        assert!((dec[0] - 0.625).abs() < 1e-3 && (dec[1] - 0.375).abs() < 1e-3);
     }
 }
