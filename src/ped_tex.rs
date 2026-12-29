@@ -572,11 +572,91 @@ fn mat_block_textures(dh: usize, comp: u32) -> Option<(usize, [usize; 3])> {
     Some((at, unsafe { core::ptr::read_unaligned(at as *const [usize; 3]) }))
 }
 
-/// Test switch `strip_tattoos` (default off): while a custom model or body pack piece draws,
-/// bind the game's empty default for the per-ped buffer `PedDraw_SetupComponentMaterial` takes
-/// from `dh + 0x880` (0.4.3-beta.2: removed all tattoos but two) and empty the material block's
-/// three texture references (`+0x30/+0x38/+0x40`) for the call (0.4.3-beta.3: the two that
-/// stayed, the parachute on the arm and the bird on the belly, are on the lender's body piece).
+/// Bit flags packed into `PackMatBank.targets[i][2]`.
+pub const PACK_MAT_FLAG_BORROW: usize = 1 << 0;
+/// When set on a `Vanilla Skin (Hybrid)` host, `mat_hook` STILL clears RAGE9's global `0x822F6C34`
+/// clothing AO/wrinkle cutout mask AND STILL zeroes `+0x30/+0x38/+0x40` clothing-contact AO/dirt
+/// texture refs (zero blotches!), while preserving RAGE9's per-ped `0x2737F80B` (`dh + 0x880`)
+/// native in-game tattoo & damage buffer!
+pub const PACK_MAT_FLAG_PRESERVE_COMP_BUF: usize = 1 << 1;
+
+const PACK_MAT_DONOR_SHIFT: usize = 8;
+const PACK_MAT_DONOR_MASK: usize = 0xFF << PACK_MAT_DONOR_SHIFT;
+
+/// Packs a per-target material-cbuffer donor component index (`0..=254`, stored as `comp + 1` in
+/// bits `8..16`) into `PackMatBank.targets[i][2]`. Used when `Vanilla Skin (Hybrid)` places VaM
+/// lower-body legs in a higher-palette upper-body slot (`comp[6]`) while borrowing the real legs'
+/// `hd_sg` + UVs from `comp[7]`: `mat_hook` then calls `SetupPedMaterial(..., donor_comp=7, ...)`
+/// so RAGE9 binds the LOWER-BODY tattoo tile/transform in `0xF6C3FF80` instead of upper-body!
+#[inline]
+pub const fn pack_mat_flag_donor(donor_comp: usize) -> usize {
+    ((donor_comp.wrapping_add(1)) & 0xFF) << PACK_MAT_DONOR_SHIFT
+}
+
+/// Unpacks a per-target material-cbuffer donor component index from `PackMatBank.targets[i][2]`.
+#[inline]
+pub const fn unpack_mat_donor_comp(flags: usize) -> Option<u32> {
+    let v = (flags >> PACK_MAT_DONOR_SHIFT) & 0xFF;
+    if v > 0 {
+        Some((v - 1) as u32)
+    } else {
+        None
+    }
+}
+
+/// Replaces any packed donor component index in `flags` with `new_donor_comp` (used during `< 1 ms`
+/// in-place `CPedRenderData` rebind when component indices shift).
+#[inline]
+pub const fn remap_mat_flag_donor(flags: usize, new_donor_comp: usize) -> usize {
+    (flags & !PACK_MAT_DONOR_MASK) | pack_mat_flag_donor(new_donor_comp)
+}
+
+/// Pure decision helper for `ped_tex::mat_hook` per-target flags.
+/// Returns `(borrow, strip_mat_tex, strip_comp_buf, donor_comp)`.
+#[inline]
+pub(crate) const fn mat_hook_target_behavior(
+    flags: usize,
+    global_strip_tattoos: bool,
+) -> (bool, bool, bool, Option<u32>) {
+    let borrow = (flags & PACK_MAT_FLAG_BORROW) != 0;
+    let preserve_comp_buf = (flags & PACK_MAT_FLAG_PRESERVE_COMP_BUF) != 0;
+    let strip_mat_tex = global_strip_tattoos;
+    let strip_comp_buf = global_strip_tattoos && !preserve_comp_buf;
+    let donor_comp = unpack_mat_donor_comp(flags);
+    (borrow, strip_mat_tex, strip_comp_buf, donor_comp)
+}
+
+/// Spinlock serializing the temporary zero -> `orig(...)` -> restore of `*(dh + 0x5C0) + comp * 0x80 + 0x30`
+/// in `mat_hook`. RAGE9 submits shadow & GBuffer draw lists concurrently across render worker threads;
+/// without this lock, a second worker thread entering `mat_hook` while the first is inside `orig`
+/// would read `[0, 0, 0]` as `saved` and permanently wipe the ped's material texture pointers even
+/// after restoring back to the vanilla body!
+static MAT_TEX_LOCK: AtomicBool = AtomicBool::new(false);
+
+struct MatTexLockGuard;
+impl MatTexLockGuard {
+    #[inline]
+    fn acquire() -> Self {
+        while MAT_TEX_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for MatTexLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        MAT_TEX_LOCK.store(false, Ordering::Release);
+    }
+}
+
+/// Test switch `strip_tattoos` (default on): while a custom model or body pack piece draws,
+/// empties the material block's three clothing-contact/overlay texture references (`+0x30/+0x38/+0x40`)
+/// and (unless [`PACK_MAT_FLAG_PRESERVE_COMP_BUF`] is set on a `Vanilla Skin (Hybrid)` host) binds
+/// the game's empty default for `0x2737F80B` (`dh + 0x880`).
 pub static STRIP_TATTOOS: AtomicBool = AtomicBool::new(true);
 
 #[cfg(test)]
@@ -1018,44 +1098,55 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
         let comp_u = comp as usize;
         for slot in &mat_bank.targets[..pn] {
             if slot[0].load(Relaxed) == dh && slot[1].load(Relaxed) == comp_u {
-                let borrow = slot[2].load(Relaxed) != 0;
-                let (use_dh, use_comp) = if borrow && comp != pack_lender_comp {
-                    (pack_lender_dh, pack_lender_comp)
+                let flags = slot[2].load(Relaxed);
+                let (borrow, strip_mat_tex, strip_comp_buf, donor_comp) =
+                    mat_hook_target_behavior(flags, STRIP_TATTOOS.load(Relaxed));
+                let (use_dh, use_comp, use_flag, is_redirect) =
+                    if borrow && comp != pack_lender_comp {
+                        let raw_flag = lender[3].load(Relaxed);
+                        let lflag = if raw_flag == usize::MAX { flag } else { raw_flag as u8 };
+                        (pack_lender_dh, pack_lender_comp, lflag, true)
+                    } else if let Some(dcomp) = donor_comp {
+                        (dh, dcomp, flag, dcomp != comp)
+                    } else {
+                        (dh, comp, flag, false)
+                    };
+                // Always empty the material block's three texture references (`+0x30/+0x38/+0x40`,
+                // clothing-contact AO/dirt/shadow maps) when `strip_mat_tex` is set so legs/hands
+                // never get dark blotches. Guarded by `MAT_TEX_LOCK` so concurrent RAGE9 render
+                // worker threads can NEVER read `[0, 0, 0]` as `saved` and permanently wipe the
+                // ped's live material textures (even on vanilla body after restore)!
+                let _mat_lock = if strip_mat_tex {
+                    Some(MatTexLockGuard::acquire())
                 } else {
-                    (dh, comp)
+                    None
                 };
-                // Test switch `strip_tattoos`: the material block's three texture references
-                // (`+0x30/+0x38/+0x40`, turned into the material cbuffer's texture indices by
-                // `sub_144DA1360`) empty while this piece's material is set up, then put back.
-                let strip = STRIP_TATTOOS.load(Relaxed);
-                let mat_tex = if strip { mat_block_textures(use_dh, use_comp) } else { None };
+                let mat_tex = if strip_mat_tex {
+                    mat_block_textures(use_dh, use_comp).filter(|&(_, saved)| saved != [0; 3])
+                } else {
+                    None
+                };
                 if let Some((at, _)) = mat_tex {
                     unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], [0; 3]) };
                 }
-                let r = if borrow && comp != pack_lender_comp {
-                    if viper::debug::enabled() {
-                        MAT_HITS.fetch_add(1, Relaxed);
-                    }
-                    let raw_flag = lender[3].load(Relaxed);
-                    let lflag = if raw_flag == usize::MAX { flag } else { raw_flag as u8 };
-                    unsafe { orig(pack_lender_dh, drw, pass, pack_lender_comp, lflag) }
-                } else {
-                    unsafe { orig(dh, drw, pass, comp, flag) }
-                };
+                if is_redirect && viper::debug::enabled() {
+                    MAT_HITS.fetch_add(1, Relaxed);
+                }
+                let r = unsafe { orig(use_dh, drw, pass, use_comp, use_flag) };
                 if let Some((at, saved)) = mat_tex {
                     unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], saved) };
                 }
-                // Directly clear RAGE9's global `0x822F6C34` per-component mask texture
-                // (`*(dh + 0x5C0) + comp * 0x80 + 0x08`) via `sub_144E2F670(NULL)` — the exact
-                // null-clear `PedDraw` itself runs at `0x027A_61A4` — so tank-top/clothing
-                // masks never punch cutouts into swapped custom avatars or body packs!
+                drop(_mat_lock);
+                // Always clear RAGE9's global `0x822F6C34` clothing-underneath cutout/AO mask
+                // (`*(dh + 0x5C0) + comp * 0x80 + 0x08`) via `sub_144E2F670(NULL)`.
                 if base != 0 {
                     let clear_global_mask: BindGlobalTex =
                         unsafe { core::mem::transmute(base + BIND_GLOBAL_822F6C34_RVA) };
                     let _ = unsafe { clear_global_mask(0) };
-                    if STRIP_TATTOOS.load(Relaxed) {
-                        // Test switch: the piece's per-ped buffer (global 0x2737F80B, from
-                        // `dh + 0x880`) back to the game's empty default.
+                    if strip_comp_buf {
+                        // Wipe `0x2737F80B` (`dh + 0x880`) ONLY on custom / VaM Skin / detail-zone
+                        // hosts; preserved on `Vanilla Skin (Hybrid)` hosts so native in-game
+                        // tattoos & damage stay bound!
                         let bind_buf: BindCompBuffer =
                             unsafe { core::mem::transmute(base + BIND_COMP_BUFFER_RVA) };
                         let empty = [0u64; 2];
@@ -1665,14 +1756,14 @@ pub fn set_pack_sg_and_drw_map(entries: &[(usize, usize, usize, usize)]) {
     set_owner_pack_sg_drw_entry_map(0, &expanded);
 }
 
-/// Per-owner atomic update of `PACK_MAT_BANKS`: keeps all lenders & targets belonging to other
-/// owners intact and updates/removes only `owner`'s lender + targets.
-pub fn set_owner_pack_mat_lender(
+/// Per-owner atomic update of `PACK_MAT_BANKS` with explicit per-target bit flags
+/// (`PACK_MAT_FLAG_BORROW`, `PACK_MAT_FLAG_PRESERVE_COMP_BUF`).
+pub fn set_owner_pack_mat_lender_flags(
     owner: usize,
     lender_dh: usize,
     expected_rd: usize,
     lender_comp: usize,
-    targets: &[(usize, usize, bool)],
+    targets: &[(usize, usize, usize)],
 ) {
     let cur = PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1;
     let next = cur ^ 1;
@@ -1709,13 +1800,13 @@ pub fn set_owner_pack_mat_lender(
         }
     }
     if lender_dh != 0 && !targets.is_empty() {
-        for &(dh, comp, borrow) in targets {
+        for &(dh, comp, flags) in targets {
             if out_t >= PACK_SLOTS {
                 break;
             }
             next_bank.targets[out_t][0].store(dh, Relaxed);
             next_bank.targets[out_t][1].store(comp, Relaxed);
-            next_bank.targets[out_t][2].store(borrow as usize, Relaxed);
+            next_bank.targets[out_t][2].store(flags, Relaxed);
             next_bank.targets[out_t][3].store(owner, Relaxed);
             out_t += 1;
         }
@@ -1724,6 +1815,22 @@ pub fn set_owner_pack_mat_lender(
     next_bank.lender_count.store(out_l, Ordering::Release);
     next_bank.target_count.store(out_t, Ordering::Release);
     PACK_MAT_ACTIVE.store(next, Ordering::Release);
+}
+
+/// Per-owner atomic update of `PACK_MAT_BANKS` (boolean borrow wrapper).
+pub fn set_owner_pack_mat_lender(
+    owner: usize,
+    lender_dh: usize,
+    expected_rd: usize,
+    lender_comp: usize,
+    targets: &[(usize, usize, bool)],
+) {
+    let mut flagged = [(0usize, 0usize, 0usize); PACK_SLOTS];
+    let n = targets.len().min(PACK_SLOTS);
+    for (i, &(dh, comp, borrow)) in targets[..n].iter().enumerate() {
+        flagged[i] = (dh, comp, if borrow { PACK_MAT_FLAG_BORROW } else { 0 });
+    }
+    set_owner_pack_mat_lender_flags(owner, lender_dh, expected_rd, lender_comp, &flagged[..n]);
 }
 
 /// Removes the material lender and targets belonging to `owner` without touching other active peds.
@@ -1842,6 +1949,35 @@ mod tests {
         assert_eq!(match_pack_comp_override(0x1000_1000, 0, &entries), None);
         // Secondary `0x127E_25E2` overlay/mask hash from `SETTER_RVA` (`0x140293ce4`) must be zeroed.
         assert!(HASH_ZERO_OVERLAYS.contains(&0x127E_25E2));
+    }
+
+    #[test]
+    fn mat_hook_target_behavior_preserves_comp_buf_while_stripping_mat_tex_on_hybrid() {
+        // Hybrid vanilla-skin host (unswapped torso): no borrow, STILL strip +0x30/+0x38/+0x40
+        // (zero blotches!), preserve 0x2737F80B (`dh + 0x880`), no donor comp redirect.
+        assert_eq!(
+            mat_hook_target_behavior(PACK_MAT_FLAG_PRESERVE_COMP_BUF, true),
+            (false, true, false, None)
+        );
+        // Hybrid swapped legs host (e.g. comp[6] borrowing comp[7]'s legs hd_sg & UVs):
+        // redirects SetupPedMaterial to comp[7] so RAGE9 binds the LOWER-BODY tattoo tile!
+        let swapped_legs_flags = PACK_MAT_FLAG_PRESERVE_COMP_BUF | pack_mat_flag_donor(7);
+        assert_eq!(
+            mat_hook_target_behavior(swapped_legs_flags, true),
+            (false, true, false, Some(7))
+        );
+        assert_eq!(unpack_mat_donor_comp(remap_mat_flag_donor(swapped_legs_flags, 8)), Some(8));
+        assert_eq!(
+            remap_mat_flag_donor(swapped_legs_flags, 0) & PACK_MAT_FLAG_PRESERVE_COMP_BUF,
+            PACK_MAT_FLAG_PRESERVE_COMP_BUF
+        );
+        assert_eq!(unpack_mat_donor_comp(remap_mat_flag_donor(swapped_legs_flags, 0)), Some(0));
+        // VaM Skin / detail-zone host: strip BOTH +0x30/+0x38/+0x40 AND 0x2737F80B.
+        assert_eq!(mat_hook_target_behavior(0, true), (false, true, true, None));
+        assert_eq!(
+            mat_hook_target_behavior(PACK_MAT_FLAG_BORROW, true),
+            (true, true, true, None)
+        );
     }
 
     #[test]
