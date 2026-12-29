@@ -901,6 +901,7 @@ pub fn scan_installed_packs() -> Vec<DiscoveredPack> {
         let _ = win_fs::ensure_dir(primary);
         let _ = win_fs::ensure_dir(&join_win_path(primary, "Male"));
         let _ = win_fs::ensure_dir(&join_win_path(primary, "Female"));
+        let _ = win_fs::ensure_dir(&join_win_path(primary, "tattoos"));
     }
     viper::log!(
         "body_packs: scanning {} candidate root(s) (exe={:?}, host_exe={:?}, game={:?}, viper={:?}, cwd={:?})",
@@ -4359,6 +4360,55 @@ fn fnv1a_vdecl_template(tpl: &SoaTemplate) -> u64 {
     h
 }
 
+/// Loads custom `.png` tattoo overlays (sorted alphabetically) from `<body_packs>\tattoos\`
+/// and `<pack_source_dir>\tattoos\`.
+fn load_tattoo_overlays_for_pack(source_dir: &str) -> Vec<crate::skin_decals::TattooOverlay> {
+    let mut dirs: Vec<String> = Vec::new();
+    let clean = source_dir.replace('/', "\\");
+    let lower = clean.to_ascii_lowercase();
+    if let Some(pos) = lower.find("\\body_packs") {
+        let bp_root = &clean[..pos + "\\body_packs".len()];
+        let global_dir = join_win_path(bp_root, "tattoos");
+        let _ = win_fs::ensure_dir(&global_dir);
+        dirs.push(global_dir);
+    }
+    dirs.push(join_win_path(&clean, "tattoos"));
+
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Some(entries) = win_fs::list_dir_str(&dir) else {
+            continue;
+        };
+        let mut png_names: Vec<String> = entries
+            .into_iter()
+            .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".png"))
+            .map(|e| e.name)
+            .collect();
+        png_names.sort();
+        for name in png_names {
+            let dir_u16 = dir_to_u16_with_slash(&dir);
+            let path = WidePath::join(&[&dir_u16], &name);
+            let Some(bytes) = viper_rt::sys::read_file(&path, MAX_ASSET_BYTES) else {
+                continue;
+            };
+            let Some(decoded) = tex_decode::decode_image_rgba8_max(&bytes, MAX_PACK_TEX_DIM) else {
+                continue;
+            };
+            let mut flat = Vec::with_capacity(decoded.pixels.len() * 4);
+            for px in &decoded.pixels {
+                flat.extend_from_slice(px);
+            }
+            out.push(crate::skin_decals::TattooOverlay {
+                name,
+                width: decoded.width,
+                height: decoded.height,
+                rgba: flat,
+            });
+        }
+    }
+    out
+}
+
 struct BuiltPart {
     ci: usize,
     order_len: usize,
@@ -4382,6 +4432,10 @@ struct BuiltPart {
     soft_nrm_bind: Vec<[f32; 3]>,
     soft_region_mask: Vec<u8>,
     soft_tri_indices: Vec<u32>,
+    /// Optional per-vertex UV0 + `ch24` (`Color0`) stride for `Vanilla Skin (Hybrid)` dynamic
+    /// blood/bruise injury tinting via `ClonedHostDrawable`'s owned VB (empty on VaM Skin).
+    hybrid_uvs: Vec<[f32; 2]>,
+    ch24_stride: u8,
 }
 
 impl BuiltPart {
@@ -4409,6 +4463,8 @@ impl BuiltPart {
             soft_nrm_bind: self.soft_nrm_bind.clone(),
             soft_region_mask: self.soft_region_mask.clone(),
             soft_tri_indices: self.soft_tri_indices.clone(),
+            hybrid_uvs: self.hybrid_uvs.clone(),
+            ch24_stride: self.ch24_stride,
         }
     }
 }
@@ -4581,9 +4637,11 @@ struct LoadedPackAssets {
     vmsk_raw_bits: Option<Vec<u16>>,
     /// FNV-1a hash of `vam_detail_mask.json` used for `cached_build` (live hot-reload on reapply!).
     custom_mask_hash: u64,
-    /// Unmodified sRGB diffuse RGBA8 `(w, h, pixels)` kept so `Skin Tone Match` can re-grade
-    /// and re-upload live in-game without restarting.
+    /// Unmodified sRGB diffuse RGBA8 `(w, h, pixels)` kept so `Skin Tone Match` and the
+    /// Custom Skin Decal & Overlay Compositor can re-composite and re-upload live in-game.
     raw_diffuse_srgb: Option<(u32, u32, Vec<u8>)>,
+    /// Loaded custom `.png` tattoo overlays from `mods\body_packs\tattoos\` + `<pack>\tattoos\`.
+    tattoos: Vec<crate::skin_decals::TattooOverlay>,
     diffuse_gen: u32,
     /// Unmodified spec RGBA8 `(w, h, pixels)` kept so `Skin Matte / Roughness` can re-calibrate
     /// and re-upload live in-game without restarting.
@@ -5585,6 +5643,9 @@ struct PedPackSwap {
     body_mesh_hash: u64,
     was_fast_cache_hit: bool,
     in_place_meta: Option<InPlaceRebindMeta>,
+    /// `(comp_idx, ch24_off, uvs)` for `Vanilla Skin (Hybrid)` cloned hosts so dynamic blood/bruise
+    /// decals can tint `Color0` directly on our owned `ClonedHostDrawable` VB (zero `alt_list` touch).
+    hybrid_ch24_targets: Vec<(usize, usize, Vec<[f32; 2]>)>,
 }
 
 impl PedPackSwap {
@@ -5704,6 +5765,9 @@ impl PedPackSwap {
         }
         for h in &mut self.vam_tex_hosts {
             *h = remap_ci(*h);
+        }
+        for t in &mut self.hybrid_ch24_targets {
+            t.0 = remap_ci(t.0);
         }
         self.mat_lender_comp = plan.new_mat_lender_comp;
 
@@ -6032,6 +6096,41 @@ impl PedPackSwap {
             self.cloned_clothing_drws.len(),
         );
         true
+    }
+
+    /// Writes dynamic blood/bruise `Color0` (`ch24`, `R8G8B8A8_UNORM`) tinting onto our owned
+    /// `ClonedHostDrawable` VBs for `Vanilla Skin (Hybrid)` hosts (0 `alt_list` touch, 0 flash risk).
+    fn apply_hybrid_injury_vertex_colors(&self, decals: &[crate::skin_decals::InjuryDecal]) {
+        if self.hybrid_ch24_targets.is_empty() {
+            return;
+        }
+        let enabled = crate::skin_decals::dynamic_injuries_enabled();
+        for (comp_idx, ch24_off, uvs) in &self.hybrid_ch24_targets {
+            if *ch24_off < 128 || uvs.is_empty() {
+                continue;
+            }
+            let Some(cloned) = self.cloned_drws.iter().find(|c| c.comp_idx == *comp_idx) else {
+                continue;
+            };
+            let vb_sga = cloned.new_vb_sga;
+            if !plausible(vb_sga) {
+                continue;
+            }
+            let cpu = try_read::<usize>(vb_sga + nm::VB_GPU_ADDR).unwrap_or(0);
+            let byte_len = uvs.len() * 4;
+            if !plausible(cpu) || !readable(cpu + *ch24_off, byte_len) {
+                continue;
+            }
+            let cols = crate::skin_decals::compute_hybrid_vertex_injury_colors(uvs, enabled, decals);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    cols.as_ptr() as *const u8,
+                    (cpu + *ch24_off) as *mut u8,
+                    byte_len,
+                );
+            }
+            let _ = sga_flush::flush_buffer_quiet(vb_sga, "body_pack_skin_decals");
+        }
     }
 
     /// Returns `true` iff the ped's `CPedRenderData` and component draw table have NOT been freed
@@ -10220,6 +10319,8 @@ fn install_pack_on_ped(
                 soft_nrm_bind,
                 soft_region_mask,
                 soft_tri_indices,
+                hybrid_uvs: if is_vanilla_part { p_uv } else { Vec::new() },
+                ch24_stride: tpl.strides[24],
             });
         }
         for bp in built_parts.iter_mut() {
@@ -11562,6 +11663,24 @@ fn install_pack_on_ped(
         None
     };
 
+    let hybrid_ch24_targets: Vec<(usize, usize, Vec<[f32; 2]>)> = built_parts
+        .iter()
+        .filter_map(|b| {
+            if !b.is_vanilla_skin || b.ch24_stride != 4 || b.hybrid_uvs.is_empty() {
+                return None;
+            }
+            let ch24_off = b.vb.channel_offsets[24] as usize;
+            if ch24_off < 128 {
+                return None;
+            }
+            let comp_idx = cands[b.ci].idx;
+            cloned_drws
+                .iter()
+                .any(|c| c.comp_idx == comp_idx)
+                .then(|| (comp_idx, ch24_off, b.hybrid_uvs.clone()))
+        })
+        .collect();
+
     Ok(PedPackSwap {
         ped_addr,
         dh,
@@ -11619,6 +11738,7 @@ fn install_pack_on_ped(
         body_mesh_hash: cur_body_mesh_hash,
         was_fast_cache_hit,
         in_place_meta,
+        hybrid_ch24_targets,
     })
 }
 
@@ -13349,6 +13469,9 @@ struct ActiveSlot {
     neck_hex: String,
     swap: Option<PedPackSwap>,
     watchdog: WatchdogState,
+    injury_state: crate::skin_decals::PedInjuryState,
+    last_injury_tick_ms: u64,
+    applied_skin_effects_gen: u32,
 }
 
 /// Live diagnostics snapshot for the in-game `Body Packs` menu.
@@ -13869,40 +13992,109 @@ impl BodyPackManager {
         }
     }
 
+    fn reupload_pack_diffuse_with_overlays(
+        g: &Game<'_>,
+        entry: &mut LoadedPackAssets,
+        decals: &[crate::skin_decals::InjuryDecal],
+    ) {
+        let Some((w, h, ref raw)) = entry.raw_diffuse_srgb else {
+            return;
+        };
+        if entry.pending_diffuse.is_some() {
+            entry.diffuse_dirty = true;
+            return;
+        }
+        entry.diffuse_dirty = false;
+        let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
+        let tone = current_skin_tone();
+        let mut rgba = raw.clone();
+        crate::skin_decals::composite_skin_overlays_srgb(
+            w,
+            h,
+            &mut rgba,
+            crate::skin_decals::custom_tattoos_enabled(),
+            &entry.tattoos,
+            crate::skin_decals::dynamic_injuries_enabled(),
+            decals,
+        );
+        if linear_diffuse {
+            decode_srgb_rgba_in_place(&mut rgba);
+        }
+        apply_skin_tone_to_linear_rgba(&mut rgba, tone);
+        entry.diffuse_gen = entry.diffuse_gen.wrapping_add(1);
+        let name = format!("mr_bp_{}_d{}", entry.folder_name, entry.diffuse_gen);
+        match g.create_texture(&name, w, h, &rgba) {
+            Ok(rt) => {
+                entry.pending_diffuse = Some(rt);
+            }
+            Err(e) => {
+                viper::log!("body_packs: warning: diffuse texture re-upload '{}' failed: {e}", name);
+            }
+        }
+    }
+
     /// Re-grades and re-uploads every cached pack's diffuse texture using the active
-    /// `AB_LINEAR_DIFFUSE` + `SKIN_TONE_PRESET` settings. If a diffuse upload is already decoding
-    /// on RAGE9's background worker thread, marks `diffuse_dirty = true` instead of freeing the
-    /// in-flight DDS buffer!
+    /// `AB_LINEAR_DIFFUSE` + `SKIN_TONE_PRESET` + skin decals/tattoos settings.
     pub fn rebuild_diffuse_for_skin_tone(&mut self, g: &Game<'_>) {
         let now_ms = g.now_ms();
         self.tick_pending_textures(g, now_ms);
-        let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
-        let tone = current_skin_tone();
         for entry in &mut self.cache {
-            let Some((w, h, ref raw)) = entry.raw_diffuse_srgb else {
-                continue;
-            };
-            if entry.pending_diffuse.is_some() {
-                entry.diffuse_dirty = true;
-                continue;
-            }
-            entry.diffuse_dirty = false;
-            let mut rgba = raw.clone();
-            if linear_diffuse {
-                decode_srgb_rgba_in_place(&mut rgba);
-            }
-            apply_skin_tone_to_linear_rgba(&mut rgba, tone);
-            entry.diffuse_gen = entry.diffuse_gen.wrapping_add(1);
-            let name = format!("mr_bp_{}_d{}", entry.folder_name, entry.diffuse_gen);
-            match g.create_texture(&name, w, h, &rgba) {
-                Ok(rt) => {
-                    entry.pending_diffuse = Some(rt);
-                }
-                Err(e) => {
-                    viper::log!("body_packs: warning: diffuse texture re-upload '{}' failed: {e}", name);
+            let decals: Vec<crate::skin_decals::InjuryDecal> = self
+                .slots
+                .iter()
+                .flatten()
+                .find(|s| s.pack_folder == entry.folder_name)
+                .map(|s| s.injury_state.decals().to_vec())
+                .unwrap_or_default();
+            Self::reupload_pack_diffuse_with_overlays(g, entry, &decals);
+        }
+    }
+
+    /// Clears all dynamic injuries on every active Body Pack ped and re-composites immediately.
+    pub fn clear_all_injuries(&mut self, g: &Game<'_>) -> usize {
+        let mut cleared = 0usize;
+        for slot in self.slots.iter_mut().flatten() {
+            if slot.injury_state.clear() {
+                cleared += 1;
+                if let Some(ref sw) = slot.swap {
+                    sw.apply_hybrid_injury_vertex_colors(&[]);
                 }
             }
         }
+        if cleared > 0 {
+            self.rebuild_diffuse_for_skin_tone(g);
+        }
+        cleared
+    }
+
+    /// Hot-reloads all `.png` tattoo overlays from `mods\body_packs\tattoos\` and active pack
+    /// `tattoos\` folders and triggers an async re-composite.
+    pub fn reload_tattoo_overlays(&mut self, g: &Game<'_>) -> usize {
+        let mut total = 0usize;
+        for entry in &mut self.cache {
+            entry.tattoos = load_tattoo_overlays_for_pack(&entry.source_dir);
+            total = total.max(entry.tattoos.len());
+        }
+        crate::skin_decals::bump_skin_effects_gen();
+        self.rebuild_diffuse_for_skin_tone(g);
+        total
+    }
+
+    /// Returns `(active_injury_decals, loaded_tattoo_pngs)` for the in-game menu badge.
+    pub fn skin_effects_counts(&self) -> (usize, usize) {
+        let inj: usize = self
+            .slots
+            .iter()
+            .flatten()
+            .map(|s| s.injury_state.decals().len())
+            .sum();
+        let tat: usize = self
+            .cache
+            .iter()
+            .map(|c| c.tattoos.len())
+            .max()
+            .unwrap_or(0);
+        (inj, tat)
     }
 
     fn ensure_debug_uv_tex(&mut self, g: &Game<'_>) -> Option<RuntimeTexture> {
@@ -14027,6 +14219,14 @@ impl BodyPackManager {
             g.create_texture(name, 4, 4, &v).ok()
         };
 
+        let tattoos = load_tattoo_overlays_for_pack(&pack.source_dir);
+        if !tattoos.is_empty() {
+            viper::log!(
+                "body_packs: loaded {} custom tattoo PNG overlay(s) for '{}'",
+                tattoos.len(),
+                pack.folder_name,
+            );
+        }
         let mut pbr_count = 0u8;
         let ext_diffuse = pack.load_texture_rgba(pack.manifest.textures.diffuse.as_deref());
         let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
@@ -14036,6 +14236,15 @@ impl BodyPackManager {
             let raised = force_opaque_rgba8_alpha(&mut rgba);
             let (feathered, bled) = feather_neck_collar_diffuse_uv(&asset, w, h, &mut rgba);
             raw_diffuse_srgb = Some((w, h, rgba.clone()));
+            crate::skin_decals::composite_skin_overlays_srgb(
+                w,
+                h,
+                &mut rgba,
+                crate::skin_decals::custom_tattoos_enabled(),
+                &tattoos,
+                false,
+                &[],
+            );
             if linear_diffuse {
                 decode_srgb_rgba_in_place(&mut rgba);
             }
@@ -14141,6 +14350,7 @@ impl BodyPackManager {
             vmsk_raw_bits,
             custom_mask_hash: 0,
             raw_diffuse_srgb,
+            tattoos,
             diffuse_gen: 0,
             raw_spec_rgba,
             spec_gen: 0,
@@ -14203,6 +14413,11 @@ impl BodyPackManager {
             neck_hex: pack.manifest.neck_match_hex.clone(),
             swap: None,
             watchdog: WatchdogState::default(),
+            injury_state: crate::skin_decals::PedInjuryState::new(
+                (pinned_npc_addr as u64) ^ (g.now_ms().wrapping_mul(0x9E37_79B9)),
+            ),
+            last_injury_tick_ms: g.now_ms(),
+            applied_skin_effects_gen: crate::skin_decals::skin_effects_gen(),
         };
 
         let now_ms = g.now_ms();
@@ -14470,6 +14685,33 @@ impl BodyPackManager {
                 // bound (never touch freed/recycled `grmShaderGroup*`s after an outfit rebuild!).
                 if sw.is_same_render_data(cur_dh) {
                     tick_swap_textures(g, &ped, sw, &mut self.cache[ci], dbg_uv, outfit_unchanged);
+                    // Dynamic skin injuries & custom tattoo overlay compositor (0 ms steady-state).
+                    let dt_ms = now_ms.saturating_sub(slot.last_injury_tick_ms);
+                    let fx_gen = crate::skin_decals::skin_effects_gen();
+                    let fx_changed = fx_gen != slot.applied_skin_effects_gen;
+                    if dt_ms >= 200 || fx_changed {
+                        let dt_s = (dt_ms as f32) * 0.001;
+                        slot.last_injury_tick_ms = now_ms;
+                        let hp = ped.health().unwrap_or(200);
+                        let max_hp = ped.max_health().unwrap_or(200);
+                        let in_water = ped.entity().position().is_ok_and(|p| p.z <= 0.35);
+                        let inj_changed = slot.injury_state.observe_health_and_water(
+                            hp,
+                            max_hp,
+                            in_water,
+                            dt_s,
+                            crate::skin_decals::injury_intensity(),
+                        );
+                        if inj_changed || fx_changed {
+                            slot.applied_skin_effects_gen = fx_gen;
+                            sw.apply_hybrid_injury_vertex_colors(slot.injury_state.decals());
+                            Self::reupload_pack_diffuse_with_overlays(
+                                g,
+                                &mut self.cache[ci],
+                                slot.injury_state.decals(),
+                            );
+                        }
+                    }
                 }
             }
 
