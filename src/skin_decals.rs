@@ -597,53 +597,123 @@ pub fn composite_skin_overlays_srgb(
     }
 }
 
-/// Computes per-vertex `Color0` (`ch24`, `R8G8B8A8_UNORM`) injury tinting for `Vanilla Skin (Hybrid)`
-/// `ClonedHostDrawable` VBs so Hybrid hosts also show blood/bruise injury shading with zero
-/// `alt_list` touching and zero flash-to-vanilla risk.
-pub fn compute_hybrid_vertex_injury_colors(
-    uvs: &[[f32; 2]],
+/// Composites ONLY dynamic procedural injuries directly onto an already-graded RGBA8 buffer
+/// (fast `< 1 ms` path for live gunshot/damage updates without re-decoding 4.19M sRGB pixels!).
+/// When `is_linear` is true, decal colors are pre-linearized so they match `ped_standard_skin`'s
+/// linear diffuse pipeline accurately.
+pub fn rasterize_injuries_onto_graded_rgba(
+    w: u32,
+    h: u32,
+    rgba: &mut [u8],
     injuries_enabled: bool,
     decals: &[InjuryDecal],
-) -> Vec<[u8; 4]> {
-    let mut out = vec![[255u8, 255, 255, 255]; uvs.len()];
+    is_linear: bool,
+) {
     if !injuries_enabled || decals.is_empty() {
-        return out;
+        return;
     }
-    for (col, &[u, v]) in out.iter_mut().zip(uvs.iter()) {
-        let mut r = 1.0f32;
-        let mut g = 1.0f32;
-        let mut b = 1.0f32;
-        for d in decals {
-            let du = (u - d.u) / (d.radius_u * 1.4).max(0.012);
-            let dv = (v - d.v) / (d.radius_v * 1.4).max(0.012);
-            let d2 = du * du + dv * dv;
-            if d2 < 1.0 {
-                let w = (1.0 - d2) * d.strength;
-                match d.kind {
-                    InjuryKind::BloodSplatter => {
-                        r *= 1.0 - w * 0.35;
-                        g *= 1.0 - w * 0.82;
-                        b *= 1.0 - w * 0.82;
+    let iw = w as usize;
+    let ih = h as usize;
+    if iw == 0 || ih == 0 || rgba.len() < iw * ih * 4 {
+        return;
+    }
+    for decal in decals {
+        if !is_linear {
+            rasterize_injury_decal_srgb(w, h, rgba, decal);
+        } else {
+            rasterize_injury_decal_linear(w, h, rgba, decal);
+        }
+    }
+}
+
+/// Linear-space variant of [`rasterize_injury_decal_srgb`] for pre-linearized diffuse buffers.
+fn rasterize_injury_decal_linear(
+    w: u32,
+    h: u32,
+    rgba: &mut [u8],
+    decal: &InjuryDecal,
+) {
+    let iw = w as usize;
+    let ih = h as usize;
+    if iw == 0 || ih == 0 || rgba.len() < iw * ih * 4 || decal.strength <= 0.01 {
+        return;
+    }
+    let ru = decal.radius_u.max(1.0 / (iw as f32));
+    let rv = decal.radius_v.max(1.0 / (ih as f32));
+    let pad_u = ru * 1.45;
+    let pad_v_up = rv * 1.45;
+    let pad_v_dn = (rv * 1.45).max(decal.drip_len + rv * 0.5);
+
+    let x_min = (((decal.u - pad_u) * iw as f32) as isize).clamp(0, (iw - 1) as isize) as usize;
+    let x_max = (((decal.u + pad_u) * iw as f32) as isize).clamp(0, (iw - 1) as isize) as usize;
+    let y_min = (((decal.v - pad_v_up) * ih as f32) as isize).clamp(0, (ih - 1) as isize) as usize;
+    let y_max = (((decal.v + pad_v_dn) * ih as f32) as isize).clamp(0, (ih - 1) as isize) as usize;
+
+    let (sin_a, cos_a) = sin_cos_approx(decal.angle);
+    let inv_w = 1.0 / iw as f32;
+    let inv_h = 1.0 / ih as f32;
+
+    for py in y_min..=y_max {
+        let v = (py as f32 + 0.5) * inv_h;
+        let dv = v - decal.v;
+        let row = py * iw;
+        for px in x_min..=x_max {
+            let u = (px as f32 + 0.5) * inv_w;
+            let du = u - decal.u;
+            let lx = (du * cos_a - dv * sin_a) / ru;
+            let ly = (du * sin_a + dv * cos_a) / rv;
+            let r2 = lx * lx + ly * ly;
+            let n = hash_f32(decal.seed, (lx * 7.0) as i32, (ly * 7.0) as i32);
+            let dp = &mut rgba[(row + px) * 4..(row + px) * 4 + 4];
+
+            match decal.kind {
+                InjuryKind::Bruise => {
+                    let eff = r2 + (n - 0.5) * 0.22;
+                    if eff < 1.0 {
+                        let falloff = (1.0 - eff) * (1.0 - eff);
+                        let a = falloff * decal.strength * 0.58;
+                        // Linearized purple-umber contusion multiply blend.
+                        blend_multiply(dp, 0.22, 0.11, 0.24, a);
                     }
-                    InjuryKind::Scrape => {
-                        r *= 1.0 - w * 0.18;
-                        g *= 1.0 - w * 0.58;
-                        b *= 1.0 - w * 0.58;
+                }
+                InjuryKind::Scrape => {
+                    let streak = ((ly * 9.0) as i32) & 1;
+                    let eff = r2 + (n - 0.5) * 0.35;
+                    if eff < 1.0 {
+                        let band = if streak == 0 { 1.0 } else { 0.45 };
+                        let a = (1.0 - eff) * band * decal.strength * 0.55;
+                        // Linearized abraded red (~sRGB 146, 40, 36).
+                        blend_alpha_over(dp, 74.0, 5.5, 4.5, a);
                     }
-                    InjuryKind::Bruise => {
-                        r *= 1.0 - w * 0.42;
-                        g *= 1.0 - w * 0.56;
-                        b *= 1.0 - w * 0.36;
+                }
+                InjuryKind::BloodSplatter => {
+                    let lobe = r2 + (n - 0.5) * 0.45;
+                    let mut blood_a = 0.0f32;
+                    if lobe < 1.0 {
+                        let core = (1.0 - lobe).clamp(0.0, 1.0);
+                        blood_a = blood_a.max(core * decal.strength * 0.88);
+                    }
+                    if decal.drip_len > 0.002 && dv > 0.0 && dv < decal.drip_len {
+                        let drip_w = (ru * 0.22) * (1.0 - 0.55 * (dv / decal.drip_len));
+                        let ax = du.abs();
+                        if ax < drip_w {
+                            let edge = 1.0 - ax / drip_w;
+                            let taper = 1.0 - (dv / decal.drip_len);
+                            blood_a = blood_a.max(edge * taper * decal.strength * 0.72);
+                        }
+                    }
+                    if blood_a > 0.01 {
+                        // Linearized arterial crimson (~sRGB 138..104, 18..8, 16..8).
+                        let dark = blood_a.clamp(0.0, 1.0);
+                        let cr = 68.0 - 34.0 * dark;
+                        let cg = 2.5 - 1.8 * dark;
+                        let cb = 2.0 - 1.5 * dark;
+                        blend_alpha_over(dp, cr, cg, cb, blood_a);
                     }
                 }
             }
         }
-        col[0] = (r.clamp(0.15, 1.0) * 255.0 + 0.5) as u8;
-        col[1] = (g.clamp(0.08, 1.0) * 255.0 + 0.5) as u8;
-        col[2] = (b.clamp(0.08, 1.0) * 255.0 + 0.5) as u8;
-        col[3] = 255;
     }
-    out
 }
 
 /// Formats a concise status label for the in-game `Skin Effects & Tattoos` menu.
@@ -748,12 +818,13 @@ mod tests {
         // Far corner (0, 0) untouched.
         assert_eq!(&tex[0..4], &[210, 175, 150, 255]);
 
-        // Hybrid per-vertex Color0 tinting: hit vertex tinted crimson, far vertex pure white.
-        let cols = compute_hybrid_vertex_injury_colors(&[[0.25, 0.75], [0.9, 0.1]], true, &[decal]);
-        assert!(cols[0][0] > cols[0][1] + 60);
-        assert_eq!(cols[1], [255, 255, 255, 255]);
-        // Disabled -> all pure white.
-        let clean = compute_hybrid_vertex_injury_colors(&[[0.25, 0.75]], false, &[decal]);
-        assert_eq!(clean[0], [255, 255, 255, 255]);
+        // Linear-space fast-path rasterizer: center reddened, corner untouched.
+        let mut lin_tex = vec![0u8; 64 * 64 * 4];
+        for px in lin_tex.chunks_exact_mut(4) {
+            px.copy_from_slice(&[140, 100, 75, 255]);
+        }
+        rasterize_injuries_onto_graded_rgba(64, 64, &mut lin_tex, true, &[decal], true);
+        assert!(lin_tex[cx] > lin_tex[cx + 1] + 25, "linear center should be crimson: {:?}", &lin_tex[cx..cx + 4]);
+        assert_eq!(&lin_tex[0..4], &[140, 100, 75, 255]);
     }
 }

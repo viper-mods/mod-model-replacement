@@ -108,7 +108,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.5.6-beta.1";
+pub const MOD_VERSION: &str = "0.5.6-beta.2";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -7516,7 +7516,7 @@ impl ReplaceMenu {
                 } else {
                     String::from("OFF")
                 })
-                .description("Composits procedural blood splatters, scrapes, and bruises when taking damage; washes off automatically in water/swimming or on healing/respawn (0 ms steady-state cost, zero flash risk)."),
+                .description("VaM Skin mode: composites procedural blood splatters, scrapes, and bruises onto the VaM diffuse atlas when taking damage; washes off in water/healing/respawn (zero alt_list touch, zero freeze). Note: Vanilla Skin (Hybrid) uses Lucia/Jason's untouched GPU vanilla skin."),
             Row::action("Injury Intensity")
                 .detail(format!("{}%", skin_decals::injury_intensity_pct()))
                 .description("Controls intensity of dynamic blood & bruise decals. Click or Left/Right cycles: 50% -> 100% (default) -> 150% -> 200%."),
