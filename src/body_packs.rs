@@ -4459,33 +4459,6 @@ pub const DEFAULT_OUTFIT_CACHE_LIMIT: usize = 64;
 static OUTFIT_CACHE_LIMIT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(DEFAULT_OUTFIT_CACHE_LIMIT);
 
-/// When `true` (default ON), `Vanilla Skin (Hybrid)` body hosts (which carry projected vanilla
-/// `uv0`/`uv1`/`uv2`) preserve RAGE9's global `0x822F6C34` per-component overlay/tattoo/damage
-/// texture instead of calling `sub_144E2F670(NULL)` in `ped_tex::mat_hook`. `VaM Skin` mode and
-/// Hybrid detail-zone (`is_vanilla_skin == false`, G2F Atlas UV) ALWAYS clear `0x822F6C34`.
-pub static HYBRID_VANILLA_OVERLAYS: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(true);
-
-pub fn hybrid_vanilla_overlays_enabled() -> bool {
-    HYBRID_VANILLA_OVERLAYS.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-pub fn set_hybrid_vanilla_overlays(on: bool) {
-    HYBRID_VANILLA_OVERLAYS.store(on, core::sync::atomic::Ordering::Relaxed);
-}
-
-/// Returns `true` if a non-borrowed body host should be registered in `pack_mat_targets` to clear
-/// RAGE9's global `0x822F6C34` per-component overlay/mask/tattoo/damage texture (`sub_144E2F670(0)`).
-/// - `VaM Skin` mode & Hybrid detail-zone (`is_vanilla_skin == false`): ALWAYS `true`.
-/// - `Vanilla Skin (Hybrid)` torso/legs (`is_vanilla_skin == true`): `false` when
-///   `preserve_hybrid_overlays == true` (default ON) so native tattoos & blood/bruise decals render.
-pub(crate) const fn should_clear_global_overlay_mask(
-    is_vanilla_skin: bool,
-    preserve_hybrid_overlays: bool,
-) -> bool {
-    !(is_vanilla_skin && preserve_hybrid_overlays)
-}
-
 /// Normalizes a user-configured outfit cache size to one of the supported presets (`32`, `64`, `128`).
 pub const fn normalize_outfit_cache_limit(n: usize) -> usize {
     if n <= 32 {
@@ -10688,9 +10661,7 @@ fn install_pack_on_ped(
                     pack_sg_overrides.push(tup);
                 }
             }
-            if should_clear_global_overlay_mask(b.is_vanilla_skin, hybrid_vanilla_overlays_enabled()) {
-                pack_mat_targets.push((dh, cand.idx, false));
-            }
+            pack_mat_targets.push((dh, cand.idx, false));
             if let Some(sh_idx) = own_diff_sh {
                 if orig_sh != Some(sh_idx) {
                     if let Some(ci) = cloned_idx {
@@ -10916,18 +10887,8 @@ fn install_pack_on_ped(
             }
         }
         let target_idxs: Vec<usize> = pack_mat_targets.iter().map(|t| t.1).collect();
-        let preserved_idxs: Vec<usize> = built_parts
-            .iter()
-            .filter(|b| {
-                !should_clear_global_overlay_mask(
-                    b.is_vanilla_skin,
-                    hybrid_vanilla_overlays_enabled(),
-                )
-            })
-            .map(|b| cands[b.ci].idx)
-            .collect();
         viper::log!(
-            "body_packs:   uncovered head mat-cbuffer lender comp[{head_ci}] -> targets={target_idxs:?} (borrow=true); 0x822F6C34 preserved on Hybrid hosts={preserved_idxs:?}"
+            "body_packs:   uncovered head mat-cbuffer lender comp[{head_ci}] -> targets={target_idxs:?} (borrow=true)"
         );
         Some(head_ci)
     } else {
@@ -12993,7 +12954,6 @@ pub const STORE_BP_SKIN_MODE_KEY: &str = "body_pack.skin_mode";
 pub const STORE_BP_WEAR_CLOTHING_KEY: &str = "body_pack.wear_vanilla_clothing";
 pub const STORE_BP_FULL_MODE_KEY: &str = "body_pack.full_mode";
 pub const STORE_BP_OUTFIT_CACHE_KEY: &str = "body_pack.outfit_cache_size";
-pub const STORE_BP_HYBRID_OVERLAYS_KEY: &str = "body_pack.hybrid_vanilla_overlays";
 
 /// Persistent Body Pack assignment + options saved in `g.store()` across save loads & restarts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -13259,23 +13219,6 @@ impl BodyPackManager {
         let next = !crate::clothing_fit::wear_vanilla_clothing();
         self.set_wear_vanilla_clothing_and_reapply(next);
         next
-    }
-
-    /// Sets `Vanilla Tattoos & Damage (Hybrid)` (`ON`/`OFF`) and triggers a fast re-apply of any
-    /// active Body Pack so `0x822F6C34` preservation updates live.
-    pub fn set_hybrid_vanilla_overlays_and_reapply(&mut self, enabled: bool) {
-        set_hybrid_vanilla_overlays(enabled);
-        viper::log!("body_packs: hybrid_vanilla_overlays -> {}", if enabled { "ON" } else { "OFF" });
-        for slot in self.slots.iter_mut().flatten() {
-            if let Some(mut swap) = slot.swap.take() {
-                let ped_addr = swap.ped_addr;
-                swap.restore_for_ped(None);
-                self.pending_bus_events.push((ped_addr, false));
-            }
-            slot.watchdog.last_sig = 0;
-            slot.watchdog.consecutive_failures = 0;
-            slot.watchdog.last_failed_sig = 0;
-        }
     }
 
     /// Cycles the Head-to-Body `Skin Tone Match` preset, syncs the 4 RGB/Brightness sliders, and
@@ -16191,16 +16134,5 @@ mod tests {
         assert_eq!(cycle_outfit_cache_limit(), 128);
         assert_eq!(cycle_outfit_cache_limit(), 32);
         assert_eq!(cycle_outfit_cache_limit(), 64);
-    }
-
-    #[test]
-    fn hybrid_hosts_preserve_0x822f6c34_while_vam_and_detail_zone_clear_it() {
-        // Hybrid torso/legs (`is_vanilla_skin = true`) with default ON -> preserve 0x822F6C34!
-        assert!(!should_clear_global_overlay_mask(true, true));
-        // Hybrid detail-zone comp[8] or VaM Skin mode (`is_vanilla_skin = false`) -> ALWAYS clear!
-        assert!(should_clear_global_overlay_mask(false, true));
-        assert!(should_clear_global_overlay_mask(false, false));
-        // When user explicitly disables Hybrid overlay preservation -> clear even on Hybrid hosts.
-        assert!(should_clear_global_overlay_mask(true, false));
     }
 }
