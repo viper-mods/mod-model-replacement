@@ -5472,7 +5472,13 @@ fn match_render_data_for_in_place_rebind(
         Vec::with_capacity(meta.pack_mat_targets.len());
     for &(tdh, old_ci, flags) in &meta.pack_mat_targets {
         let new_ci = old_to_new.get(old_ci).copied().flatten()?;
-        new_pack_mat_targets.push((tdh, new_ci, flags));
+        let new_flags = if let Some(old_donor) = ped_tex::unpack_mat_donor_comp(flags) {
+            let new_donor = old_to_new.get(old_donor as usize).copied().flatten()?;
+            ped_tex::remap_mat_flag_donor(flags, new_donor)
+        } else {
+            flags
+        };
+        new_pack_mat_targets.push((tdh, new_ci, new_flags));
     }
 
     let shifted_or_reallocated = new_cc != meta.comp_count
@@ -11046,11 +11052,23 @@ fn install_pack_on_ped(
             // On `Vanilla Skin (Hybrid)` hosts, preserve RAGE9's per-ped `0x2737F80B` (`dh + 0x880`)
             // native in-game tattoo & damage buffer while STILL clearing `0x822F6C34` and zeroing
             // `+0x30/+0x38/+0x40` clothing-contact AO/dirt refs (zero blotches!).
-            let mat_flags = if b.is_vanilla_skin {
+            // CRITICAL: when a Hybrid host borrows its `hd_sg` & UVs from a swapped donor component
+            // (e.g. `comp[6]` carrying VaM Legs with `comp[7]`'s legs `hd_sg` + legs UVs), also
+            // redirect `SetupPedMaterial` to `donor_comp` (`comp[7]`) so RAGE9 binds the LOWER-BODY
+            // material cbuffer `0xF6C3FF80` (selecting the lower-body tattoo tile instead of upper-body!).
+            let mut mat_flags = if b.is_vanilla_skin {
                 ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF
             } else {
                 0
             };
+            if b.is_vanilla_skin {
+                if let Some(dci) = b.vanilla_sg_donor_ci {
+                    let donor_comp = cands[dci].idx;
+                    if donor_comp != cand.idx {
+                        mat_flags |= ped_tex::pack_mat_flag_donor(donor_comp);
+                    }
+                }
+            }
             pack_mat_targets.push((dh, cand.idx, mat_flags));
             if let Some(sh_idx) = own_diff_sh {
                 if orig_sh != Some(sh_idx) {
@@ -11294,15 +11312,24 @@ fn install_pack_on_ped(
             let mut mt_diag = Vec::new();
             for &(tdh, tcomp, tflags) in &pack_mat_targets {
                 if tdh == dh && (tflags & ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF) != 0 {
+                    let donor = ped_tex::unpack_mat_donor_comp(tflags).map(|d| d as usize);
+                    let mat_ci = donor.unwrap_or(tcomp);
                     let t3 = if plausible(mat_base) {
-                        try_read::<[usize; 3]>(mat_base + tcomp * 0x80 + 0x30).unwrap_or([0; 3])
+                        try_read::<[usize; 3]>(mat_base + mat_ci * 0x80 + 0x30).unwrap_or([0; 3])
                     } else {
                         [0; 3]
                     };
-                    mt_diag.push(format!(
-                        "c[{tcomp}](m30={:#x},{:#x},{:#x})",
-                        t3[0], t3[1], t3[2]
-                    ));
+                    if let Some(d) = donor {
+                        mt_diag.push(format!(
+                            "c[{tcomp}]->mat[{d}](m30={:#x},{:#x},{:#x})",
+                            t3[0], t3[1], t3[2]
+                        ));
+                    } else {
+                        mt_diag.push(format!(
+                            "c[{tcomp}](m30={:#x},{:#x},{:#x})",
+                            t3[0], t3[1], t3[2]
+                        ));
+                    }
                 }
             }
             viper::log!(
@@ -16610,7 +16637,15 @@ mod tests {
             ],
             cloth_entries: vec![],
             orig_comps,
-            pack_mat_targets: vec![(0xdead, 1, 0), (0xdead, 2, ped_tex::PACK_MAT_FLAG_BORROW), (0xdead, 3, 0)],
+            pack_mat_targets: vec![
+                (
+                    0xdead,
+                    1,
+                    ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF | ped_tex::pack_mat_flag_donor(2),
+                ),
+                (0xdead, 2, ped_tex::PACK_MAT_FLAG_BORROW),
+                (0xdead, 3, ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF),
+            ],
         };
 
         // Case 1: First gunshot reallocates every `rmcDrawable*` pointer at the same indices.
@@ -16645,7 +16680,18 @@ mod tests {
         assert_eq!(plan2.new_mat_lender_comp, Some(1));
         assert_eq!(plan2.new_host_entries.iter().map(|h| h.comp_idx).collect::<Vec<_>>(), vec![2, 3, 4]);
         assert_eq!(plan2.new_host_entries[1].donor_comp, Some(2));
-        assert_eq!(plan2.new_pack_mat_targets, vec![(0xdead, 2, 0), (0xdead, 3, ped_tex::PACK_MAT_FLAG_BORROW), (0xdead, 4, 0)]);
+        assert_eq!(
+            plan2.new_pack_mat_targets,
+            vec![
+                (
+                    0xdead,
+                    2,
+                    ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF | ped_tex::pack_mat_flag_donor(3),
+                ),
+                (0xdead, 3, ped_tex::PACK_MAT_FLAG_BORROW),
+                (0xdead, 4, ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF),
+            ]
+        );
         assert!(plan2.new_keep.contains(&0));
 
         // Case 3: Player equips a real new shirt (`vert_count=4200, pal_count=28`) -> MUST decline!

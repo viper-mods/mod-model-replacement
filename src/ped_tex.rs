@@ -580,18 +580,50 @@ pub const PACK_MAT_FLAG_BORROW: usize = 1 << 0;
 /// native in-game tattoo & damage buffer!
 pub const PACK_MAT_FLAG_PRESERVE_COMP_BUF: usize = 1 << 1;
 
+const PACK_MAT_DONOR_SHIFT: usize = 8;
+const PACK_MAT_DONOR_MASK: usize = 0xFF << PACK_MAT_DONOR_SHIFT;
+
+/// Packs a per-target material-cbuffer donor component index (`0..=254`, stored as `comp + 1` in
+/// bits `8..16`) into `PackMatBank.targets[i][2]`. Used when `Vanilla Skin (Hybrid)` places VaM
+/// lower-body legs in a higher-palette upper-body slot (`comp[6]`) while borrowing the real legs'
+/// `hd_sg` + UVs from `comp[7]`: `mat_hook` then calls `SetupPedMaterial(..., donor_comp=7, ...)`
+/// so RAGE9 binds the LOWER-BODY tattoo tile/transform in `0xF6C3FF80` instead of upper-body!
+#[inline]
+pub const fn pack_mat_flag_donor(donor_comp: usize) -> usize {
+    ((donor_comp.wrapping_add(1)) & 0xFF) << PACK_MAT_DONOR_SHIFT
+}
+
+/// Unpacks a per-target material-cbuffer donor component index from `PackMatBank.targets[i][2]`.
+#[inline]
+pub const fn unpack_mat_donor_comp(flags: usize) -> Option<u32> {
+    let v = (flags >> PACK_MAT_DONOR_SHIFT) & 0xFF;
+    if v > 0 {
+        Some((v - 1) as u32)
+    } else {
+        None
+    }
+}
+
+/// Replaces any packed donor component index in `flags` with `new_donor_comp` (used during `< 1 ms`
+/// in-place `CPedRenderData` rebind when component indices shift).
+#[inline]
+pub const fn remap_mat_flag_donor(flags: usize, new_donor_comp: usize) -> usize {
+    (flags & !PACK_MAT_DONOR_MASK) | pack_mat_flag_donor(new_donor_comp)
+}
+
 /// Pure decision helper for `ped_tex::mat_hook` per-target flags.
-/// Returns `(borrow, strip_mat_tex, strip_comp_buf)`.
+/// Returns `(borrow, strip_mat_tex, strip_comp_buf, donor_comp)`.
 #[inline]
 pub(crate) const fn mat_hook_target_behavior(
     flags: usize,
     global_strip_tattoos: bool,
-) -> (bool, bool, bool) {
+) -> (bool, bool, bool, Option<u32>) {
     let borrow = (flags & PACK_MAT_FLAG_BORROW) != 0;
     let preserve_comp_buf = (flags & PACK_MAT_FLAG_PRESERVE_COMP_BUF) != 0;
     let strip_mat_tex = global_strip_tattoos;
     let strip_comp_buf = global_strip_tattoos && !preserve_comp_buf;
-    (borrow, strip_mat_tex, strip_comp_buf)
+    let donor_comp = unpack_mat_donor_comp(flags);
+    (borrow, strip_mat_tex, strip_comp_buf, donor_comp)
 }
 
 /// Spinlock serializing the temporary zero -> `orig(...)` -> restore of `*(dh + 0x5C0) + comp * 0x80 + 0x30`
@@ -1067,13 +1099,18 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
         for slot in &mat_bank.targets[..pn] {
             if slot[0].load(Relaxed) == dh && slot[1].load(Relaxed) == comp_u {
                 let flags = slot[2].load(Relaxed);
-                let (borrow, strip_mat_tex, strip_comp_buf) =
+                let (borrow, strip_mat_tex, strip_comp_buf, donor_comp) =
                     mat_hook_target_behavior(flags, STRIP_TATTOOS.load(Relaxed));
-                let (use_dh, use_comp) = if borrow && comp != pack_lender_comp {
-                    (pack_lender_dh, pack_lender_comp)
-                } else {
-                    (dh, comp)
-                };
+                let (use_dh, use_comp, use_flag, is_redirect) =
+                    if borrow && comp != pack_lender_comp {
+                        let raw_flag = lender[3].load(Relaxed);
+                        let lflag = if raw_flag == usize::MAX { flag } else { raw_flag as u8 };
+                        (pack_lender_dh, pack_lender_comp, lflag, true)
+                    } else if let Some(dcomp) = donor_comp {
+                        (dh, dcomp, flag, dcomp != comp)
+                    } else {
+                        (dh, comp, flag, false)
+                    };
                 // Always empty the material block's three texture references (`+0x30/+0x38/+0x40`,
                 // clothing-contact AO/dirt/shadow maps) when `strip_mat_tex` is set so legs/hands
                 // never get dark blotches. Guarded by `MAT_TEX_LOCK` so concurrent RAGE9 render
@@ -1092,16 +1129,10 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
                 if let Some((at, _)) = mat_tex {
                     unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], [0; 3]) };
                 }
-                let r = if borrow && comp != pack_lender_comp {
-                    if viper::debug::enabled() {
-                        MAT_HITS.fetch_add(1, Relaxed);
-                    }
-                    let raw_flag = lender[3].load(Relaxed);
-                    let lflag = if raw_flag == usize::MAX { flag } else { raw_flag as u8 };
-                    unsafe { orig(pack_lender_dh, drw, pass, pack_lender_comp, lflag) }
-                } else {
-                    unsafe { orig(dh, drw, pass, comp, flag) }
-                };
+                if is_redirect && viper::debug::enabled() {
+                    MAT_HITS.fetch_add(1, Relaxed);
+                }
+                let r = unsafe { orig(use_dh, drw, pass, use_comp, use_flag) };
                 if let Some((at, saved)) = mat_tex {
                     unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], saved) };
                 }
@@ -1922,15 +1953,31 @@ mod tests {
 
     #[test]
     fn mat_hook_target_behavior_preserves_comp_buf_while_stripping_mat_tex_on_hybrid() {
-        // Hybrid vanilla-skin host: no borrow, STILL strip +0x30/+0x38/+0x40 (zero blotches!),
-        // but PRESERVE 0x2737F80B (`dh + 0x880`) native in-game tattoo & damage buffer!
+        // Hybrid vanilla-skin host (unswapped torso): no borrow, STILL strip +0x30/+0x38/+0x40
+        // (zero blotches!), preserve 0x2737F80B (`dh + 0x880`), no donor comp redirect.
         assert_eq!(
             mat_hook_target_behavior(PACK_MAT_FLAG_PRESERVE_COMP_BUF, true),
-            (false, true, false)
+            (false, true, false, None)
         );
+        // Hybrid swapped legs host (e.g. comp[6] borrowing comp[7]'s legs hd_sg & UVs):
+        // redirects SetupPedMaterial to comp[7] so RAGE9 binds the LOWER-BODY tattoo tile!
+        let swapped_legs_flags = PACK_MAT_FLAG_PRESERVE_COMP_BUF | pack_mat_flag_donor(7);
+        assert_eq!(
+            mat_hook_target_behavior(swapped_legs_flags, true),
+            (false, true, false, Some(7))
+        );
+        assert_eq!(unpack_mat_donor_comp(remap_mat_flag_donor(swapped_legs_flags, 8)), Some(8));
+        assert_eq!(
+            remap_mat_flag_donor(swapped_legs_flags, 0) & PACK_MAT_FLAG_PRESERVE_COMP_BUF,
+            PACK_MAT_FLAG_PRESERVE_COMP_BUF
+        );
+        assert_eq!(unpack_mat_donor_comp(remap_mat_flag_donor(swapped_legs_flags, 0)), Some(0));
         // VaM Skin / detail-zone host: strip BOTH +0x30/+0x38/+0x40 AND 0x2737F80B.
-        assert_eq!(mat_hook_target_behavior(0, true), (false, true, true));
-        assert_eq!(mat_hook_target_behavior(PACK_MAT_FLAG_BORROW, true), (true, true, true));
+        assert_eq!(mat_hook_target_behavior(0, true), (false, true, true, None));
+        assert_eq!(
+            mat_hook_target_behavior(PACK_MAT_FLAG_BORROW, true),
+            (true, true, true, None)
+        );
     }
 
     #[test]
