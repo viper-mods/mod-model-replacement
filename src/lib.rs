@@ -107,7 +107,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.5.3";
+pub const MOD_VERSION: &str = "0.5.4";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -3303,6 +3303,7 @@ pub fn register(m: &mut Mod) {
             }
             // Body Pack persistence is strictly independent of ped replacement `remember`!
             s.persist_body_packs = read_persist_body_packs(g);
+            body_packs::set_outfit_cache_limit(read_outfit_cache_limit(g));
             if s.persist_body_packs {
                 if let Some(bp) = read_saved_body_packs(g) {
                     viper::log!(
@@ -4632,6 +4633,22 @@ fn read_persist_body_packs(g: &Game<'_>) -> bool {
 fn write_persist_body_packs(g: &Game<'_>, on: bool) {
     let store = g.store();
     let _ = store.set(body_packs::STORE_BP_PERSIST_KEY, on);
+    let _ = store.save();
+}
+
+/// Reads the configurable outfit LRU cache size (`32`, `64` default, or `128`) from `g.store()`.
+fn read_outfit_cache_limit(g: &Game<'_>) -> usize {
+    g.store()
+        .get(body_packs::STORE_BP_OUTFIT_CACHE_KEY)
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(body_packs::normalize_outfit_cache_limit)
+        .unwrap_or(body_packs::DEFAULT_OUTFIT_CACHE_LIMIT)
+}
+
+/// Persists the outfit LRU cache size (`32` / `64` / `128`) to `g.store()`.
+fn write_outfit_cache_limit(g: &Game<'_>, limit: usize) {
+    let store = g.store();
+    let _ = store.set(body_packs::STORE_BP_OUTFIT_CACHE_KEY, &format!("{limit}"));
     let _ = store.save();
 }
 
@@ -7410,6 +7427,12 @@ impl ReplaceMenu {
             Row::action("Clear Saved Body Packs")
                 .detail(if s.body_packs.snapshot_persistent().is_empty() { "None" } else { "Clear" })
                 .description("Clears persisted Body Pack assignments so they will not auto-apply on next load (does not affect ped replacement rules)."),
+            Row::action("Outfit Cache Size")
+                .detail({
+                    let lim = body_packs::outfit_cache_limit();
+                    format!("{lim} (~{} MB RAM)", lim * 3)
+                })
+                .description("Number of refitted outfit/undress states kept in system RAM for instant swaps (0 VRAM, 0 FPS impact). Click or Left/Right cycles: 32 -> 64 (default) -> 128."),
         ];
         Page::new(PAGE_BODY_PACK_SETTINGS, "Swap & Clothing Options", rows)
     }
@@ -8419,6 +8442,11 @@ impl ReplaceMenu {
                         self.shared.borrow_mut().body_packs.clear_pending_startup();
                         let _ = g.notify("Cleared saved Body Packs (ped replacement rules untouched)");
                     }
+                    5 => {
+                        let next = body_packs::cycle_outfit_cache_limit();
+                        write_outfit_cache_limit(g, next);
+                        let _ = g.notify(&format!("Outfit Cache Size: {next} outfits (~{} MB RAM)", next * 3));
+                    }
                     _ => {}
                 }
                 if let Some(p) = menu.page_mut() {
@@ -8447,6 +8475,14 @@ impl ReplaceMenu {
                     if let Some(p) = menu.page_mut() {
                         *p = self.body_pack_settings_page();
                         p.select(2);
+                    }
+                } else if sel == 5 {
+                    let next = body_packs::cycle_outfit_cache_limit();
+                    write_outfit_cache_limit(g, next);
+                    let _ = g.notify(&format!("Outfit Cache Size: {next} outfits (~{} MB RAM)", next * 3));
+                    if let Some(p) = menu.page_mut() {
+                        *p = self.body_pack_settings_page();
+                        p.select(5);
                     }
                 }
             }

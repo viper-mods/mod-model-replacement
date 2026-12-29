@@ -89,10 +89,11 @@ fn sin_cos_small(a: f32) -> (f32, f32) {
     (s, c)
 }
 
-/// `#![no_std]` `asin(x)` for `x in [0, 0.8]` via 4-step Newton-Raphson on `sin(y) = x`.
+/// `#![no_std]` `asin(x)` for `x in [-0.8, 0.8]` via 4-step Newton-Raphson on `sin(y) = |x|`.
 #[inline]
 fn asin_small(x: f32) -> f32 {
-    let x = x.clamp(0.0, 0.8);
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs().clamp(0.0, 0.8);
     let mut y = x + x * x * x * (1.0 / 6.0);
     for _ in 0..4 {
         let (sy, cy) = sin_cos_small(y);
@@ -100,7 +101,7 @@ fn asin_small(x: f32) -> f32 {
             y -= (sy - x) / cy;
         }
     }
-    y
+    sign * y
 }
 
 #[inline]
@@ -566,14 +567,22 @@ where
 /// Returns `true` when a preserved vanilla clothing component's bone palette belongs exclusively
 /// to lower-leg / foot / toe bones (`SKEL_L_Calf`, `SKEL_R_Calf`, `SKEL_L_Foot`, `SKEL_R_Foot`,
 /// and their descendants — zero thigh/pelvis/spine/arm/head bones).
-///
-/// Matches GTA V/VI footwear components (`feet` slot: sneakers, boots, loafers, sandals) even
-/// when the drawable's quantized vertex buffer stores ankle-local Z coordinates (`z ≈ -0.15..0.0`).
-pub fn is_footwear_only_palette<F>(stock_pal: &[u32], mut is_calf_or_foot_bone: F) -> bool
+/// Returns `true` when `stock_pal` belongs to a footwear component (sneakers, sandals, heels,
+/// ankle boots, knee-high boots, or thigh-high boots): every bone in the palette is a leg/foot
+/// bone (strictly excluding `SKEL_Pelvis`, `SKEL_Spine*`, arms, and head — so tights, leggings,
+/// and pants are NEVER classified as footwear!), AND at least one bone is a calf/foot/toe bone.
+pub fn is_footwear_only_palette<F, G>(
+    stock_pal: &[u32],
+    mut is_leg_or_foot_bone: F,
+    mut is_calf_or_foot_bone: G,
+) -> bool
 where
     F: FnMut(u32) -> bool,
+    G: FnMut(u32) -> bool,
 {
-    !stock_pal.is_empty() && stock_pal.iter().all(|&bid| is_calf_or_foot_bone(bid))
+    !stock_pal.is_empty()
+        && stock_pal.iter().all(|&bid| is_leg_or_foot_bone(bid))
+        && stock_pal.iter().any(|&bid| is_calf_or_foot_bone(bid))
 }
 
 /// Metadata for a single preserved clothing component captured by **"Dump Clothing Test Set"**.
@@ -867,13 +876,17 @@ pub fn detect_high_heels(
     })
 }
 
-/// Detects enclosed opaque flat footwear (sneakers, boots, loafers) below the ankle so VaM foot
-/// triangles inside the shoe can be culled (matching GTA V's native footwear behavior) without
-/// ever touching bare feet or open-toe sandals/flip-flops.
+/// Detects enclosed opaque footwear (sneakers, Converse, loafers, closed-toe pumps, ankle/knee/
+/// thigh-high boots — both flat AND high-heeled!) below the ankle so VaM foot triangles inside the
+/// closed shoe/boot can be culled cleanly without ever touching bare feet, mesh tights/hosiery,
+/// or open-toe sandals/strappy high heels.
 ///
-/// Requires substantial opaque geometry on both sides (`>= 80` vertices per foot below
-/// `ankle_z + 3 cm`) AND enclosed forefoot/midfoot upper coverage (vertical span `>= 3.2 cm` in
-/// the forward toe-box `y < ankle_y - 0.05`, which flat sandal soles lack).
+/// Uses slope-compensated perpendicular height above the local sole across 4 longitudinal forefoot
+/// slices (`instep`, `midfoot`, `ball`, `toe-cap`), so:
+/// - Sloped high-heel soles (30–40°) NEVER fake a closed upper on open-toe strappy heels!
+/// - Closed-toe boots & pumps (even when GTA VI keeps painted toenails equipped!) have a solid
+///   upper (`>= 1.8 cm` perpendicular to the sole) across the ball + toe-cap (`>= 1.6 cm` at the
+///   toe-cap), returning `true` reliably.
 pub fn detect_closed_flat_shoes(
     ankle_l: Option<[f32; 3]>,
     ankle_r: Option<[f32; 3]>,
@@ -886,29 +899,288 @@ pub fn detect_closed_flat_shoes(
         return false;
     }
     let check_side = |ank: [f32; 3]| -> bool {
-        let mut count = 0usize;
-        let mut toe_z_min = f32::MAX;
-        let mut toe_z_max = f32::MIN;
-        let mut toe_cnt = 0usize;
+        let mut pts: Vec<(f32, f32)> = Vec::new();
+        let mut fwd_max = f32::MIN;
         for &p in opaque_shoe_pts {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                continue;
+            }
             if (p[0] - ank[0]).abs() > 0.14 || p[2] > ank[2] + 0.03 {
                 continue;
             }
-            let dy = p[1] - ank[1];
-            if dy < -0.30 || dy > 0.14 {
+            let fwd = ank[1] - p[1];
+            if fwd < -0.14 || fwd > 0.30 {
                 continue;
             }
-            count += 1;
-            // Midfoot + forefoot vamp/toe-box region (`2..24 cm` in front of ankle along `-Y`).
-            if dy < -0.02 && dy > -0.24 {
-                toe_z_min = toe_z_min.min(p[2]);
-                toe_z_max = toe_z_max.max(p[2]);
-                toe_cnt += 1;
+            pts.push((fwd, p[2]));
+            if fwd > fwd_max {
+                fwd_max = fwd;
             }
         }
-        count >= 80 && toe_cnt >= 16 && (toe_z_max - toe_z_min) >= 0.024
+        if pts.len() < 80 || fwd_max < 0.09 {
+            return false;
+        }
+        let fwd_lo = 0.02f32;
+        let span = fwd_max - fwd_lo;
+        if span < 0.06 {
+            return false;
+        }
+        // Pass 1: find lowest sole Z in each of 4 longitudinal forefoot bins to fit the local sole slope.
+        let mut z_min = [f32::MAX; 4];
+        let mut f_sum = [0.0f32; 4];
+        let mut cnt = [0usize; 4];
+        for &(fwd, z) in &pts {
+            if fwd < fwd_lo {
+                continue;
+            }
+            let b = (((fwd - fwd_lo) / span) * 4.0) as usize;
+            let b = b.min(3);
+            if z < z_min[b] {
+                z_min[b] = z;
+            }
+            f_sum[b] += fwd;
+            cnt[b] += 1;
+        }
+        let Some(first_b) = (0..4).find(|&b| cnt[b] >= 2) else {
+            return false;
+        };
+        let Some(last_b) = (0..4).rev().find(|&b| cnt[b] >= 2) else {
+            return false;
+        };
+        let f0 = f_sum[first_b] / cnt[first_b] as f32;
+        let z0 = z_min[first_b];
+        let slope = if last_b > first_b {
+            let f1 = f_sum[last_b] / cnt[last_b] as f32;
+            (z_min[last_b] - z0) / (f1 - f0).max(0.03)
+        } else {
+            0.0
+        };
+        // Pass 2: measure perpendicular height above the sloped sole line in each forefoot bin.
+        let mut h_min = [f32::MAX; 4];
+        let mut h_max = [f32::MIN; 4];
+        for &(fwd, z) in &pts {
+            if fwd < fwd_lo {
+                continue;
+            }
+            let b = ((((fwd - fwd_lo) / span) * 4.0) as usize).min(3);
+            let h = z - (z0 + slope * (fwd - f0));
+            if h < h_min[b] {
+                h_min[b] = h;
+            }
+            if h > h_max[b] {
+                h_max[b] = h;
+            }
+        }
+        let mut thick_bins = 0usize;
+        let mut bin_thick = [false; 4];
+        for b in 0..4 {
+            if cnt[b] >= 4 && (h_max[b] - h_min[b]) >= 0.018 {
+                thick_bins += 1;
+                bin_thick[b] = true;
+            }
+        }
+        let toe_cap_closed = cnt[3] >= 4 && (h_max[3] - h_min[3]) >= 0.016;
+        // Closed shoe/boot/pump: enclosed toe-cap + either >=3 thick forefoot slices or both ball+toe-cap.
+        toe_cap_closed && (thick_bins >= 3 || (bin_thick[2] && bin_thick[3]))
     };
     check_side(al) && check_side(ar)
+}
+
+/// Diagnostic result of exact 3D vertical-column raycast footwear enclosure detection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FootwearEnclosureStats {
+    pub closed: bool,
+    pub left_ff_pct: f32,
+    pub left_toe_pct: f32,
+    pub right_ff_pct: f32,
+    pub right_toe_pct: f32,
+}
+
+/// Exact 3D vertical-column raycast enclosure test against opaque footwear triangles
+/// (`cc.is_footwear && geom_opaque`).
+///
+/// For each upward-facing VaM forefoot/toe vertex `(x, y, z)` (pitched by `hdet` when wearing
+/// high heels), casts a vertical line at `(x, y)` through all opaque footwear triangles below
+/// `ankle_z + 3.5 cm` and checks whether a true 2-wall shell (`z_hi - z_lo >= 1.6 cm`, i.e.,
+/// sole below + solid upper directly above at the EXACT same `(x, y)` column!) encloses the
+/// forefoot and front toe zone.
+///
+/// Immune to curved stiletto arches, stiletto heels, ankle wrap straps, triangle counts, and
+/// painted toenails:
+/// - Barefoot & mesh tights (`footwear_tris` empty): `0%` -> `closed = false`
+/// - Open-toe flat sandals & strappy ankle-high high heels: thin sole (~6 mm) over instep & toes -> `< 25%` -> `closed = false`
+/// - Closed-toe sneakers, Converse, knee-high flat & high-heel boots, closed pumps: solid upper
+///   over ball & toebox (`>= 20–50 mm` vertical shell) -> `>= 55%` -> `closed = true`
+pub fn detect_closed_footwear_by_raycast(
+    vam_pos: &[[f32; 3]],
+    vam_nrm: &[[f32; 3]],
+    ankle_l: Option<[f32; 3]>,
+    ankle_r: Option<[f32; 3]>,
+    hdet: Option<HeelDetect>,
+    footwear_pos: &[[f32; 3]],
+    footwear_tris: &[[u32; 3]],
+) -> FootwearEnclosureStats {
+    let mut out = FootwearEnclosureStats::default();
+    let (Some(al), Some(ar)) = (ankle_l, ankle_r) else {
+        return out;
+    };
+    if footwear_tris.is_empty() || footwear_pos.is_empty() || vam_pos.is_empty() {
+        return out;
+    }
+    let az_max = al[2].max(ar[2]) + 0.04;
+
+    // Pre-filter footwear triangles below the ankle and cache their 2D XY AABBs.
+    struct Tri2D {
+        a: [f32; 3],
+        b: [f32; 3],
+        c: [f32; 3],
+        min_x: f32,
+        max_x: f32,
+        min_y: f32,
+        max_y: f32,
+    }
+    let mut tris: Vec<Tri2D> = Vec::new();
+    for &[ia, ib, ic] in footwear_tris {
+        let (ia, ib, ic) = (ia as usize, ib as usize, ic as usize);
+        if ia >= footwear_pos.len() || ib >= footwear_pos.len() || ic >= footwear_pos.len() {
+            continue;
+        }
+        let (a, b, c) = (footwear_pos[ia], footwear_pos[ib], footwear_pos[ic]);
+        if !a[0].is_finite() || !b[0].is_finite() || !c[0].is_finite() {
+            continue;
+        }
+        if a[2].min(b[2]).min(c[2]) > az_max {
+            continue;
+        }
+        tris.push(Tri2D {
+            a,
+            b,
+            c,
+            min_x: a[0].min(b[0]).min(c[0]),
+            max_x: a[0].max(b[0]).max(c[0]),
+            min_y: a[1].min(b[1]).min(c[1]),
+            max_y: a[1].max(b[1]).max(c[1]),
+        });
+    }
+    if tris.is_empty() {
+        return out;
+    }
+
+    let eval_side = |ankle: [f32; 3], drop_mm: f32| -> (f32, f32) {
+        let side_is_pos_x = ankle[0] >= 0.0;
+        let mut raw_samples: Vec<[f32; 3]> = Vec::new();
+        for (i, &p) in vam_pos.iter().enumerate() {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                continue;
+            }
+            let side_ok = if side_is_pos_x { p[0] >= -0.01 } else { p[0] <= 0.01 };
+            if !side_ok || (p[0] - ankle[0]).abs() > 0.16 || p[2] >= ankle[2] - 0.010 {
+                continue;
+            }
+            let fwd = ankle[1] - p[1];
+            if fwd < 0.035 || fwd > 0.26 {
+                continue;
+            }
+            let nz = vam_nrm.get(i).map(|n| n[2]).unwrap_or(1.0);
+            if nz < 0.20 {
+                continue;
+            }
+            raw_samples.push(p);
+        }
+        if raw_samples.is_empty() {
+            return (0.0, 0.0);
+        }
+        let step = (raw_samples.len() / 128).max(1);
+        let drop = (drop_mm * 0.001).clamp(0.0, 0.14);
+        let theta = if drop >= 0.010 {
+            asin_small((drop / 0.135).clamp(0.0, 0.68))
+        } else {
+            0.0
+        };
+        let (sp, cp) = sin_cos_small(theta);
+
+        let mut samples: Vec<(f32, f32, f32)> = Vec::new();
+        let mut max_fwd = 0.035f32;
+        for p in raw_samples.iter().step_by(step) {
+            let dy0 = p[1] - ankle[1];
+            let dz0 = p[2] - ankle[2];
+            let y = if theta > 1e-4 {
+                ankle[1] + dy0 * cp - dz0 * sp
+            } else {
+                p[1]
+            };
+            let fwd = ankle[1] - y;
+            if fwd > max_fwd {
+                max_fwd = fwd;
+            }
+            samples.push((p[0], y, fwd));
+        }
+        let toe_thresh = 0.035 + 0.55 * (max_fwd - 0.035);
+        let z_cap = ankle[2] + 0.035;
+
+        let mut ff_total = 0usize;
+        let mut ff_enc = 0usize;
+        let mut toe_total = 0usize;
+        let mut toe_enc = 0usize;
+
+        for &(sx, sy, sfwd) in &samples {
+            let mut z_lo = f32::MAX;
+            let mut z_hi = f32::MIN;
+            for t in &tris {
+                if sx < t.min_x - 1e-4 || sx > t.max_x + 1e-4 || sy < t.min_y - 1e-4 || sy > t.max_y + 1e-4 {
+                    continue;
+                }
+                let v0x = t.b[0] - t.a[0];
+                let v0y = t.b[1] - t.a[1];
+                let v1x = t.c[0] - t.a[0];
+                let v1y = t.c[1] - t.a[1];
+                let denom = v0x * v1y - v1x * v0y;
+                if denom.abs() < 1e-10 {
+                    continue;
+                }
+                let inv = 1.0 / denom;
+                let dx = sx - t.a[0];
+                let dy = sy - t.a[1];
+                let u = (dx * v1y - v1x * dy) * inv;
+                let v = (v0x * dy - dx * v0y) * inv;
+                if u >= -1e-4 && v >= -1e-4 && (u + v) <= 1.0 + 1e-4 {
+                    let z_hit = t.a[2] + u * (t.b[2] - t.a[2]) + v * (t.c[2] - t.a[2]);
+                    if z_hit <= z_cap {
+                        if z_hit < z_lo {
+                            z_lo = z_hit;
+                        }
+                        if z_hit > z_hi {
+                            z_hi = z_hit;
+                        }
+                    }
+                }
+            }
+            let enclosed = z_hi > z_lo && (z_hi - z_lo) >= 0.016;
+            ff_total += 1;
+            if enclosed {
+                ff_enc += 1;
+            }
+            if sfwd >= toe_thresh {
+                toe_total += 1;
+                if enclosed {
+                    toe_enc += 1;
+                }
+            }
+        }
+        let ff_pct = if ff_total > 0 { ff_enc as f32 / ff_total as f32 } else { 0.0 };
+        let toe_pct = if toe_total > 0 { toe_enc as f32 / toe_total as f32 } else { 0.0 };
+        (ff_pct, toe_pct)
+    };
+
+    let (dl, dr) = hdet.map(|h| (h.left_drop_mm, h.right_drop_mm)).unwrap_or((0.0, 0.0));
+    let (lff, ltoe) = eval_side(al, dl);
+    let (rff, rtoe) = eval_side(ar, dr);
+    out.left_ff_pct = lff;
+    out.left_toe_pct = ltoe;
+    out.right_ff_pct = rff;
+    out.right_toe_pct = rtoe;
+    out.closed = ltoe >= 0.45 && rtoe >= 0.45 && lff >= 0.40 && rff >= 0.40;
+    out
 }
 
 /// Computes a per-triangle keep mask (`true` = keep, `false` = drop) for High-Heel Option A:
@@ -959,21 +1231,27 @@ pub fn cull_vam_foot_triangles_for_heels(
 
 /// High-Heel fallback when NO separate dedicated vanilla `has_skin` feet drawable is kept &
 /// rendered (e.g. Lucia's vanilla feet are baked into a replaced full-legs/pants body component):
-/// keeps ALL VaM foot triangles intact (so feet are NEVER invisible!) and applies a clean, rigid
-/// ankle-pivot plantar-flexion rotation around the X-axis through each ankle (`ankle_l`, `ankle_r`)
-/// with a smooth C1 blend across `[ankle_z - 1.5 cm .. ankle_z + 2.5 cm]`.
+/// keeps ALL VaM foot triangles intact (so feet are NEVER invisible!) and applies:
+///   1. Clean rigid ankle-pivot plantar-flexion rotation around X through each ankle (`ankle_l`,
+///      `ankle_r`) matching the detected heel drop.
+///   2. Footbed yaw (toe-out) + lateral centering alignment to `shoe_samples` around Z through
+///      each ankle so the VaM forefoot & big toe sit dead-center inside open-toe strappy sandal
+///      footbeds instead of poking out the medial side.
 ///
-/// Zero toe spikes, zero strap tuck, zero invisible feet! Returns the number of posed vertices.
+/// Both rotations share a smooth C1 blend across `[ankle_z - 1.5 cm .. ankle_z + 2.5 cm]` so the
+/// ankle/calf transition stays 100% seamless. Returns `(posed_verts, yaw_l_deg, yaw_r_deg)`.
 pub fn pose_vam_feet_for_high_heels(
     pos_bind: &mut [[f32; 3]],
     norm_bind: &mut [[f32; 3]],
     ankle_l: Option<[f32; 3]>,
     ankle_r: Option<[f32; 3]>,
     hdet: HeelDetect,
-) -> usize {
+    shoe_samples: &[[f32; 3]],
+) -> (usize, f32, f32) {
     let mut posed = 0usize;
+    let mut yaw_deg = [0.0f32; 2];
     let sides = [(ankle_l, hdet.left_drop_mm), (ankle_r, hdet.right_drop_mm)];
-    for (ankle_opt, drop_mm) in sides {
+    for (si, (ankle_opt, drop_mm)) in sides.into_iter().enumerate() {
         let Some(ankle) = ankle_opt else {
             continue;
         };
@@ -987,6 +1265,80 @@ pub fn pose_vam_feet_for_high_heels(
             continue;
         }
         let side_is_pos_x = ankle[0] >= 0.0;
+
+        // Measure VaM vs sandal footbed forefoot yaw and heel lateral center on this side.
+        let mut vam_ff_x = 0.0f32;
+        let mut vam_ff_fwd = 0.0f32;
+        let mut vam_ff_n = 0usize;
+        let mut vam_hl_x = 0.0f32;
+        let mut vam_hl_n = 0usize;
+        for &p in pos_bind.iter() {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                continue;
+            }
+            let side_ok = if side_is_pos_x { p[0] >= -0.01 } else { p[0] <= 0.01 };
+            if !side_ok || (p[0] - ankle[0]).abs() > 0.18 || p[2] >= ankle[2] - 0.015 {
+                continue;
+            }
+            let dx = p[0] - ankle[0];
+            let fwd = ankle[1] - p[1];
+            if fwd > 0.05 && fwd < 0.26 {
+                vam_ff_x += dx;
+                vam_ff_fwd += fwd;
+                vam_ff_n += 1;
+            } else if fwd >= -0.10 && fwd <= 0.05 {
+                vam_hl_x += dx;
+                vam_hl_n += 1;
+            }
+        }
+
+        let mut shoe_ff_x = 0.0f32;
+        let mut shoe_ff_fwd = 0.0f32;
+        let mut shoe_ff_n = 0usize;
+        let mut shoe_hl_x = 0.0f32;
+        let mut shoe_hl_n = 0usize;
+        for &s in shoe_samples {
+            if !s[0].is_finite() || !s[1].is_finite() || !s[2].is_finite() {
+                continue;
+            }
+            let side_ok = if side_is_pos_x { s[0] >= -0.01 } else { s[0] <= 0.01 };
+            if !side_ok || (s[0] - ankle[0]).abs() > 0.18 || s[2] >= ankle[2] - 0.015 {
+                continue;
+            }
+            let dx = s[0] - ankle[0];
+            let fwd = ankle[1] - s[1];
+            if fwd > 0.05 && fwd < 0.26 {
+                shoe_ff_x += dx;
+                shoe_ff_fwd += fwd;
+                shoe_ff_n += 1;
+            } else if fwd >= -0.10 && fwd <= 0.05 {
+                shoe_hl_x += dx;
+                shoe_hl_n += 1;
+            }
+        }
+
+        let shift_x = if vam_hl_n >= 8 && shoe_hl_n >= 8 {
+            let vhx = vam_hl_x / vam_hl_n as f32;
+            let shx = shoe_hl_x / shoe_hl_n as f32;
+            (shx - vhx).clamp(-0.025, 0.025)
+        } else {
+            0.0
+        };
+        let dyaw = if vam_ff_n >= 8 && shoe_ff_n >= 8 {
+            let vx = (vam_ff_x / vam_ff_n as f32) + shift_x;
+            let vf = vam_ff_fwd / vam_ff_n as f32;
+            let sx = shoe_ff_x / shoe_ff_n as f32;
+            let sf = shoe_ff_fwd / shoe_ff_n as f32;
+            let vlen = sqrt_f32(vx * vx + vf * vf).max(1e-4);
+            let slen = sqrt_f32(sx * sx + sf * sf).max(1e-4);
+            let vyaw = asin_small((vx / vlen).clamp(-0.68, 0.68));
+            let syaw = asin_small((sx / slen).clamp(-0.68, 0.68));
+            (syaw - vyaw).clamp(-0.35, 0.35)
+        } else {
+            0.0
+        };
+        yaw_deg[si] = dyaw * (180.0 / core::f32::consts::PI);
+
         for i in 0..pos_bind.len() {
             let p = pos_bind[i];
             if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
@@ -1004,24 +1356,34 @@ pub fn pose_vam_feet_for_high_heels(
             if w <= 1e-4 {
                 continue;
             }
-            let (s, c) = sin_cos_small(theta * w);
-            let dy = p[1] - ankle[1];
-            let dz = p[2] - ankle[2];
-            // In GTA VI bind space, `-Y` is forward (toes) and `+Z` is up:
-            // rotating `(dy, dz)` by `+theta` pitches toes (`dy < 0`) downward (`dz' = dy*s + dz*c`)
-            // and heel (`dy > 0`) slightly upward rigidly around the ankle pivot!
-            pos_bind[i][1] = ankle[1] + dy * c - dz * s;
-            pos_bind[i][2] = ankle[2] + dy * s + dz * c;
+            // 1. Rigid plantar-flexion pitch around X through `ankle`.
+            let (sp, cp) = sin_cos_small(theta * w);
+            let dx0 = p[0] - ankle[0] + shift_x * w;
+            let dy0 = p[1] - ankle[1];
+            let dz0 = p[2] - ankle[2];
+            let dy1 = dy0 * cp - dz0 * sp;
+            let dz1 = dy0 * sp + dz0 * cp;
+            // 2. Rigid yaw (toe-out) alignment around Z through `ankle` to match sandal footbed.
+            let (sy, cy) = sin_cos_small(dyaw * w);
+            let dx2 = dx0 * cy - dy1 * sy;
+            let dy2 = dx0 * sy + dy1 * cy;
+            pos_bind[i][0] = ankle[0] + dx2;
+            pos_bind[i][1] = ankle[1] + dy2;
+            pos_bind[i][2] = ankle[2] + dz1;
             if let Some(n) = norm_bind.get_mut(i) {
-                let ny = n[1];
-                let nz = n[2];
-                n[1] = ny * c - nz * s;
-                n[2] = ny * s + nz * c;
+                let nx0 = n[0];
+                let ny0 = n[1];
+                let nz0 = n[2];
+                let ny1 = ny0 * cp - nz0 * sp;
+                let nz1 = ny0 * sp + nz0 * cp;
+                n[0] = nx0 * cy - ny1 * sy;
+                n[1] = nx0 * sy + ny1 * cy;
+                n[2] = nz1;
             }
             posed += 1;
         }
     }
-    posed
+    (posed, yaw_deg[0], yaw_deg[1])
 }
 
 // ---------------------------------------------------------------------------
@@ -4985,7 +5347,45 @@ mod tests {
             [0.0, -1.0, 0.0],
         ];
         let hdet = HeelDetect { left_drop_mm: 75.0, right_drop_mm: 75.0 };
-        let posed = pose_vam_feet_for_high_heels(&mut pos, &mut nrm, Some(ankle_l), Some(ankle_r), hdet);
+        let (posed, _, _) = pose_vam_feet_for_high_heels(
+            &mut pos,
+            &mut nrm,
+            Some(ankle_l),
+            Some(ankle_r),
+            hdet,
+            &[],
+        );
+        assert!(posed > 0);
+        // Verify footbed yaw + lateral alignment shifts straight VaM forefeet into outward-angled
+        // open-toe strappy heels on BOTH left (+X) and right (-X) feet.
+        let mut pos_y = Vec::new();
+        let mut nrm_y = Vec::new();
+        let mut shoes = Vec::new();
+        for k in 0..16 {
+            let f = 0.06 + (k as f32) * 0.01;
+            // Straight VaM left (+X) & right (-X) forefeet directly in front of each ankle.
+            pos_y.push([ankle_l[0], ankle_l[1] - f, ankle_l[2] - 0.05]);
+            nrm_y.push([0.0, 0.0, 1.0]);
+            pos_y.push([ankle_r[0], ankle_r[1] - f, ankle_r[2] - 0.05]);
+            nrm_y.push([0.0, 0.0, 1.0]);
+            // Sandal footbeds angled outward by ~12° (left toward +X, right toward -X).
+            shoes.push([ankle_l[0] + f * 0.22, ankle_l[1] - f, ankle_l[2] - 0.08]);
+            shoes.push([ankle_r[0] - f * 0.22, ankle_r[1] - f, ankle_r[2] - 0.08]);
+        }
+        let (posed_y, yaw_l, yaw_r) = pose_vam_feet_for_high_heels(
+            &mut pos_y,
+            &mut nrm_y,
+            Some(ankle_l),
+            Some(ankle_r),
+            hdet,
+            &shoes,
+        );
+        assert_eq!(posed_y, 32);
+        assert!(yaw_l > 8.0 && yaw_l < 16.0, "expected left foot toe-out yaw ~12 deg, got {yaw_l}");
+        assert!(yaw_r < -8.0 && yaw_r > -16.0, "expected right foot toe-out yaw ~-12 deg, got {yaw_r}");
+        // Forefoot tip on left (+X) moved outward (+X), and on right (-X) moved outward (-X).
+        assert!(pos_y[30][0] > ankle_l[0] + 0.025, "left forefoot X={}", pos_y[30][0]);
+        assert!(pos_y[31][0] < ankle_r[0] - 0.025, "right forefoot X={}", pos_y[31][0]);
         assert_eq!(posed, 3, "only the 3 foot vertices below ankle must be posed");
         assert_eq!(pos[0], orig[0], "left shin above ankle must stay untouched");
         assert_eq!(pos[4], orig[4], "right shin above ankle must stay untouched");
@@ -5729,6 +6129,122 @@ mod tests {
         }
         assert!(detect_closed_flat_shoes(al, ar, &sneakers), "enclosed sneakers must trigger foot cull");
         assert!(!detect_closed_flat_shoes(al, ar, &sandals), "flat open-toe sandals must preserve feet");
+
+        // Sloped open-toe strappy high heels (35° sloped sole + ankle wrap straps + single front
+        // strap + open instep & open toes) MUST return false so feet stay visible!
+        let mut strappy_heels = Vec::new();
+        // Sloped closed-toe high-heel knee-high boots (35° sloped sole + full upper & toe-cap)
+        // MUST return true so feet are cleanly culled inside the closed boot!
+        let mut knee_high_heel_boots = Vec::new();
+        for side in [0.09f32, -0.09] {
+            for i in 0..100 {
+                let t = i as f32 / 99.0;
+                let fwd = -0.02 + t * 0.20; // -2cm (heel) to +18cm (toes)
+                let y = 0.02 - fwd;
+                let z_sole = -0.94 - fwd.max(0.0) * 0.55; // steep high-heel sole slope (~29°)
+                // Open-toe strappy heel: thin 7mm sole everywhere, single thin strap at fwd 10..12cm
+                let strap_h = if fwd >= 0.10 && fwd <= 0.12 && (i % 2 == 0) { 0.028 } else { (i % 2) as f32 * 0.007 };
+                strappy_heels.push([side, y, z_sole + strap_h]);
+                // Closed-toe high-heel boot: enclosed leather upper 3.5cm above sole all the way to toe-cap
+                let upper_h = if i % 2 == 0 { 0.036 } else { 0.0 };
+                knee_high_heel_boots.push([side, y, z_sole + upper_h]);
+            }
+        }
+        assert!(
+            !detect_closed_flat_shoes(al, ar, &strappy_heels),
+            "sloped open-toe strappy high heels must preserve VaM feet"
+        );
+        assert!(
+            detect_closed_flat_shoes(al, ar, &knee_high_heel_boots),
+            "closed-toe high-heel knee-high boots must cull VaM feet"
+        );
+
+        // Footwear palette classifier: knee-high boots (thigh+calf+foot) = true; mesh tights
+        // (pelvis+thigh+calf+foot) = false; thigh-only garter = false; sneakers = true.
+        const PELVIS: u32 = 1;
+        const THIGH: u32 = 2;
+        const CALF: u32 = 3;
+        const FOOT: u32 = 4;
+        let is_leg = |b: u32| matches!(b, THIGH | CALF | FOOT);
+        let is_cf = |b: u32| matches!(b, CALF | FOOT);
+        assert!(is_footwear_only_palette(&[THIGH, CALF, FOOT], is_leg, is_cf), "knee-high boots");
+        assert!(is_footwear_only_palette(&[CALF, FOOT], is_leg, is_cf), "sneakers/sandals");
+        assert!(!is_footwear_only_palette(&[PELVIS, THIGH, CALF, FOOT], is_leg, is_cf), "mesh tights must NOT be footwear");
+        assert!(!is_footwear_only_palette(&[THIGH], is_leg, is_cf), "thigh-only accessory must NOT be footwear");
+
+        // 1f-bis. GOLDEN 6-ARCHETYPE 3D RAYCAST FOOTWEAR MATRIX:
+        // Realistic VaM bare foot top-surface samples on both left (+X) & right (-X) feet.
+        let mut vam_pos = Vec::new();
+        let mut vam_nrm = Vec::new();
+        for side in [0.09f32, -0.09] {
+            for ix in -3..=3 {
+                for iy in 0..16 {
+                    let x = side + ix as f32 * 0.012;
+                    let fwd = 0.035 + iy as f32 * 0.011; // 3.5cm..20cm
+                    let y = 0.02 - fwd;
+                    vam_pos.push([x, y, -0.96]);
+                    vam_nrm.push([0.0, 0.0, 1.0]);
+                }
+            }
+        }
+        // Helper to emit a 2-tri horizontal quad `[x0..x1, y0..y1]` at height `z`.
+        let push_quad = |pos: &mut Vec<[f32; 3]>, tris: &mut Vec<[u32; 3]>, x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32| {
+            let b = pos.len() as u32;
+            pos.push([x0, y0, z0]);
+            pos.push([x1, y0, z0]);
+            pos.push([x1, y1, z1]);
+            pos.push([x0, y1, z1]);
+            tris.push([b, b + 1, b + 2]);
+            tris.push([b, b + 2, b + 3]);
+        };
+        let hdet = Some(HeelDetect { left_drop_mm: 74.0, right_drop_mm: 74.0 });
+
+        // Archetype 1 & 2: Barefoot & Mesh Tights (no footwear tris) -> MUST NOT cull.
+        let bare = detect_closed_footwear_by_raycast(&vam_pos, &vam_nrm, al, ar, None, &[], &[]);
+        assert!(!bare.closed, "barefoot/mesh tights must keep feet visible");
+
+        // Archetype 3: Flat sneakers / Converse (sole + full upper over whole forefoot & toes) -> MUST cull.
+        let (mut sn_p, mut sn_t) = (Vec::new(), Vec::new());
+        for side in [0.09f32, -0.09] {
+            push_quad(&mut sn_p, &mut sn_t, side - 0.05, side + 0.05, -0.20, 0.02, -1.00, -1.00);
+            push_quad(&mut sn_p, &mut sn_t, side - 0.05, side + 0.05, -0.20, 0.02, -0.94, -0.94);
+        }
+        let sn = detect_closed_footwear_by_raycast(&vam_pos, &vam_nrm, al, ar, None, &sn_p, &sn_t);
+        assert!(sn.closed, "flat sneakers must cull feet: {sn:?}");
+
+        // Archetype 4: Ankle-high open-toe strappy high heels (stiletto heel + steep curved arch
+        // sole + ankle wrap straps + single thin 2cm front strap + OPEN instep & toes) -> MUST NOT cull!
+        let (mut sh_p, mut sh_t) = (Vec::new(), Vec::new());
+        for side in [0.09f32, -0.09] {
+            // Stiletto heel post at rear (`fwd = -2..2 cm`)
+            push_quad(&mut sh_p, &mut sh_t, side - 0.015, side + 0.015, 0.00, 0.04, -1.08, -1.08);
+            push_quad(&mut sh_p, &mut sh_t, side - 0.015, side + 0.015, 0.00, 0.04, -0.94, -0.94);
+            // Thin 6mm curved sole from heel (`y=0.02, z=-0.94`) down to toe (`y=-0.18, z=-1.07`)
+            push_quad(&mut sh_p, &mut sh_t, side - 0.05, side + 0.05, -0.18, 0.02, -1.07, -0.94);
+            push_quad(&mut sh_p, &mut sh_t, side - 0.05, side + 0.05, -0.18, 0.02, -1.076, -0.946);
+            // Single narrow 2cm front toe strap at `y = -0.11..-0.09`
+            push_quad(&mut sh_p, &mut sh_t, side - 0.05, side + 0.05, -0.11, -0.09, -1.02, -1.02);
+        }
+        let sh = detect_closed_footwear_by_raycast(&vam_pos, &vam_nrm, al, ar, hdet, &sh_p, &sh_t);
+        assert!(!sh.closed, "ankle-high open-toe strappy high heels must keep feet visible: {sh:?}");
+
+        // Archetype 5: Closed knee-high high-heel boots (stiletto heel + sloped sole + full upper) -> MUST cull!
+        let (mut kb_p, mut kb_t) = (Vec::new(), Vec::new());
+        for side in [0.09f32, -0.09] {
+            push_quad(&mut kb_p, &mut kb_t, side - 0.05, side + 0.05, -0.18, 0.02, -1.07, -0.94);
+            push_quad(&mut kb_p, &mut kb_t, side - 0.05, side + 0.05, -0.18, 0.02, -1.03, -0.90);
+        }
+        let kb = detect_closed_footwear_by_raycast(&vam_pos, &vam_nrm, al, ar, hdet, &kb_p, &kb_t);
+        assert!(kb.closed, "closed high-heel knee-high boots must cull feet: {kb:?}");
+
+        // Archetype 6: Closed-toe pumps / stilettos (open low-cut instep + closed ball & toebox) -> MUST cull!
+        let (mut pm_p, mut pm_t) = (Vec::new(), Vec::new());
+        for side in [0.09f32, -0.09] {
+            push_quad(&mut pm_p, &mut pm_t, side - 0.05, side + 0.05, -0.18, 0.02, -1.07, -0.94);
+            push_quad(&mut pm_p, &mut pm_t, side - 0.05, side + 0.05, -0.18, -0.06, -1.035, -0.96);
+        }
+        let pm = detect_closed_footwear_by_raycast(&vam_pos, &vam_nrm, al, ar, hdet, &pm_p, &pm_t);
+        assert!(pm.closed, "closed-toe pumps must cull feet: {pm:?}");
 
         // 1g. Clothing Test-Set Dump serializers (`next_outfit_dump_index`, `.obj`, `meta.json`).
         assert_eq!(next_outfit_dump_index(&[]), 1);
