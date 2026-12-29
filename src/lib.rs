@@ -72,7 +72,6 @@ mod screen;
 mod sga_flush;
 mod shader_dump;
 mod shader_restore;
-mod skin_decals;
 mod skin_probe;
 pub mod soft_surface;
 mod soldiers;
@@ -108,7 +107,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.5.6-beta.3";
+pub const MOD_VERSION: &str = "0.5.6-beta.4";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -6506,7 +6505,6 @@ const PAGE_BODY_PACK_DETAIL: u32 = 19;
 const PAGE_BODY_PACK_SETTINGS: u32 = 20;
 const PAGE_BODY_PACK_SKIN_TONE: u32 = 21;
 const PAGE_BODY_PACK_DEBUG: u32 = 22;
-const PAGE_BODY_PACK_SKIN_EFFECTS: u32 = 23;
 
 /// Minimum gap (`ms`) between consecutive `EnhancedAvatarSwap::install_prebuilt` builds across
 /// protagonist slots so Jason + Lucia never rebuild back-to-back on the same frame.
@@ -6525,7 +6523,6 @@ fn is_body_pack_studio_page(pid: u32) -> bool {
             | PAGE_BODY_PACK_DETAIL
             | PAGE_BODY_PACK_SETTINGS
             | PAGE_BODY_PACK_SKIN_TONE
-            | PAGE_BODY_PACK_SKIN_EFFECTS
             | PAGE_BODY_PACK_DEBUG
     )
 }
@@ -7370,12 +7367,6 @@ impl ReplaceMenu {
             Row::submenu("Skin Tone & Shading")
                 .detail(body_packs::current_skin_tone().label())
                 .description("Head-to-body skin tone presets, live Brightness / R / G / B / Roughness sliders, Skin Micro-Pores, and tone logger."),
-            Row::submenu("Skin Effects & Tattoos")
-                .detail({
-                    let (inj, tat) = s.body_packs.skin_effects_counts();
-                    skin_decals::menu_summary_detail(inj, tat)
-                })
-                .description("Dynamic health-driven blood/bruise injuries (washes off in water/healing) and custom PNG tattoo overlays (zero alt_list touch, zero flash risk)."),
             Row::submenu("Diagnostics & Debug")
                 .detail(s.body_packs.debug_overlay.label())
                 .description("3D alignment debug overlay, live watchdog diagnostics, and texture A/B debug toggles."),
@@ -7504,37 +7495,6 @@ impl ReplaceMenu {
                 .description("Saves vanilla body + VaM body + every worn garment (pre-refit & post-refit .obj + meta.json) to outfit_001, outfit_002, ... for offline volumetric clothing verification."),
         ];
         Page::new(PAGE_BODY_PACK_DEBUG, "Diagnostics & Debug", rows)
-    }
-
-    fn body_pack_skin_effects_page(&self) -> Page {
-        let s = self.shared.borrow();
-        let (inj_cnt, tat_cnt) = s.body_packs.skin_effects_counts();
-        let rows = vec![
-            Row::toggle("Dynamic Injuries (Blood & Bruises)", skin_decals::dynamic_injuries_enabled())
-                .detail(if skin_decals::dynamic_injuries_enabled() {
-                    format!("{inj_cnt} active")
-                } else {
-                    String::from("OFF")
-                })
-                .description("Works on BOTH Vanilla Skin (Hybrid) (via native alpha-blended decal overlay pass over untouched vanilla skin) and VaM Skin: procedural blood splatters, scrapes, and bruises on damage, washing off in water/healing/respawn (zero alt_list touch, zero freeze)."),
-            Row::action("Injury Intensity")
-                .detail(format!("{}%", skin_decals::injury_intensity_pct()))
-                .description("Controls intensity of dynamic blood & bruise decals. Click or Left/Right cycles: 50% -> 100% (default) -> 150% -> 200%."),
-            Row::action("Clear Injuries")
-                .detail(if inj_cnt > 0 { format!("Clear ({inj_cnt})") } else { String::from("Clean") })
-                .description("Immediately washes off all active dynamic blood, scrape, and bruise decals on every active Body Pack ped."),
-            Row::toggle("Custom Tattoo Overlays", skin_decals::custom_tattoos_enabled())
-                .detail(if skin_decals::custom_tattoos_enabled() {
-                    format!("{tat_cnt} PNG(s)")
-                } else {
-                    String::from("OFF")
-                })
-                .description("Composites transparent PNG tattoo sheets from mods\\body_packs\\tattoos\\ and <pack>\\tattoos\\ directly onto VaM Skin diffuse atlases (zero alt_list touching)."),
-            Row::action("Reload Tattoo PNGs")
-                .detail(format!("{tat_cnt} loaded"))
-                .description("Hot-reloads all .png tattoo overlays from mods\\body_packs\\tattoos\\ and active pack tattoos\\ folders without restarting."),
-        ];
-        Page::new(PAGE_BODY_PACK_SKIN_EFFECTS, "Skin Effects & Tattoos", rows)
     }
 
     fn body_pack_detail_page(&self) -> Page {
@@ -8393,15 +8353,11 @@ impl ReplaceMenu {
                         return Ok(());
                     }
                     4 => {
-                        menu.push(self.body_pack_skin_effects_page());
-                        return Ok(());
-                    }
-                    5 => {
                         menu.push(self.body_pack_debug_page());
                         return Ok(());
                     }
-                    r if r >= 6 => {
-                        let idx = r - 6;
+                    r if r >= 5 => {
+                        let idx = r - 5;
                         let len = self.shared.borrow().body_packs.packs().len();
                         if idx < len {
                             self.selected_body_pack = idx;
@@ -8615,67 +8571,6 @@ impl ReplaceMenu {
             }
 
             // Body Packs > Diagnostics & Debug submenu
-            // Body Packs > Skin Effects & Tattoos submenu
-            Event::Toggled { page: PAGE_BODY_PACK_SKIN_EFFECTS, row: 0, on } => {
-                skin_decals::set_dynamic_injuries_enabled(on);
-                let _ = g.notify(if on {
-                    "Dynamic Injuries (Blood & Bruises): ON"
-                } else {
-                    "Dynamic Injuries: OFF"
-                });
-                if let Some(p) = menu.page_mut() {
-                    let sel = p.selected();
-                    *p = self.body_pack_skin_effects_page();
-                    p.select(sel);
-                }
-            }
-            Event::Toggled { page: PAGE_BODY_PACK_SKIN_EFFECTS, row: 3, on } => {
-                skin_decals::set_custom_tattoos_enabled(on);
-                let _ = g.notify(if on {
-                    "Custom Tattoo Overlays: ON"
-                } else {
-                    "Custom Tattoo Overlays: OFF"
-                });
-                if let Some(p) = menu.page_mut() {
-                    let sel = p.selected();
-                    *p = self.body_pack_skin_effects_page();
-                    p.select(sel);
-                }
-            }
-            Event::Selected { page: PAGE_BODY_PACK_SKIN_EFFECTS, row } => {
-                match row {
-                    1 => {
-                        let pct = skin_decals::cycle_injury_intensity_pct();
-                        let _ = g.notify(&format!("Injury Intensity: {pct}%"));
-                    }
-                    2 => {
-                        let cleared = self.shared.borrow_mut().body_packs.clear_all_injuries(g);
-                        let _ = g.notify(&format!("Cleared injuries on {cleared} ped(s)"));
-                    }
-                    4 => {
-                        let n = self.shared.borrow_mut().body_packs.reload_tattoo_overlays(g);
-                        let _ = g.notify(&format!("Reloaded {n} custom tattoo PNG overlay(s)"));
-                    }
-                    _ => {}
-                }
-                if let Some(p) = menu.page_mut() {
-                    let sel = p.selected();
-                    *p = self.body_pack_skin_effects_page();
-                    p.select(sel);
-                }
-            }
-            Event::Side { page: PAGE_BODY_PACK_SKIN_EFFECTS, .. } => {
-                studio_mouse::hide_cursor();
-                if menu.page().map(|p| p.selected()) == Some(1) {
-                    let pct = skin_decals::cycle_injury_intensity_pct();
-                    let _ = g.notify(&format!("Injury Intensity: {pct}%"));
-                    if let Some(p) = menu.page_mut() {
-                        *p = self.body_pack_skin_effects_page();
-                        p.select(1);
-                    }
-                }
-            }
-
             Event::Toggled { page: PAGE_BODY_PACK_DEBUG, row: 2, on } => {
                 body_packs::set_tex_debug(Some(on), None);
                 if let Some(p) = menu.page_mut() {

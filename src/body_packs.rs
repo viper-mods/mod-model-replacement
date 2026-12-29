@@ -901,7 +901,6 @@ pub fn scan_installed_packs() -> Vec<DiscoveredPack> {
         let _ = win_fs::ensure_dir(primary);
         let _ = win_fs::ensure_dir(&join_win_path(primary, "Male"));
         let _ = win_fs::ensure_dir(&join_win_path(primary, "Female"));
-        let _ = win_fs::ensure_dir(&join_win_path(primary, "tattoos"));
     }
     viper::log!(
         "body_packs: scanning {} candidate root(s) (exe={:?}, host_exe={:?}, game={:?}, viper={:?}, cwd={:?})",
@@ -4360,55 +4359,6 @@ fn fnv1a_vdecl_template(tpl: &SoaTemplate) -> u64 {
     h
 }
 
-/// Loads custom `.png` tattoo overlays (sorted alphabetically) from `<body_packs>\tattoos\`
-/// and `<pack_source_dir>\tattoos\`.
-fn load_tattoo_overlays_for_pack(source_dir: &str) -> Vec<crate::skin_decals::TattooOverlay> {
-    let mut dirs: Vec<String> = Vec::new();
-    let clean = source_dir.replace('/', "\\");
-    let lower = clean.to_ascii_lowercase();
-    if let Some(pos) = lower.find("\\body_packs") {
-        let bp_root = &clean[..pos + "\\body_packs".len()];
-        let global_dir = join_win_path(bp_root, "tattoos");
-        let _ = win_fs::ensure_dir(&global_dir);
-        dirs.push(global_dir);
-    }
-    dirs.push(join_win_path(&clean, "tattoos"));
-
-    let mut out = Vec::new();
-    for dir in dirs {
-        let Some(entries) = win_fs::list_dir_str(&dir) else {
-            continue;
-        };
-        let mut png_names: Vec<String> = entries
-            .into_iter()
-            .filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".png"))
-            .map(|e| e.name)
-            .collect();
-        png_names.sort();
-        for name in png_names {
-            let dir_u16 = dir_to_u16_with_slash(&dir);
-            let path = WidePath::join(&[&dir_u16], &name);
-            let Some(bytes) = viper_rt::sys::read_file(&path, MAX_ASSET_BYTES) else {
-                continue;
-            };
-            let Some(decoded) = tex_decode::decode_image_rgba8_max(&bytes, MAX_PACK_TEX_DIM) else {
-                continue;
-            };
-            let mut flat = Vec::with_capacity(decoded.pixels.len() * 4);
-            for px in &decoded.pixels {
-                flat.extend_from_slice(px);
-            }
-            out.push(crate::skin_decals::TattooOverlay {
-                name,
-                width: decoded.width,
-                height: decoded.height,
-                rgba: flat,
-            });
-        }
-    }
-    out
-}
-
 struct BuiltPart {
     ci: usize,
     order_len: usize,
@@ -4432,9 +4382,6 @@ struct BuiltPart {
     soft_nrm_bind: Vec<[f32; 3]>,
     soft_region_mask: Vec<u8>,
     soft_tri_indices: Vec<u32>,
-    /// Optional `+0.35 mm` offset G2F-UV vertex buffer for the `Vanilla Skin (Hybrid)` native
-    /// alpha-blended blood/bruise/tattoo overlay pass (`geom1` on `ClonedHostDrawable`).
-    overlay_vb: Option<viper::native_mesh::BuiltSoaVb>,
 }
 
 impl BuiltPart {
@@ -4462,11 +4409,6 @@ impl BuiltPart {
             soft_nrm_bind: self.soft_nrm_bind.clone(),
             soft_region_mask: self.soft_region_mask.clone(),
             soft_tri_indices: self.soft_tri_indices.clone(),
-            overlay_vb: self.overlay_vb.as_ref().map(|ov| viper::native_mesh::BuiltSoaVb {
-                bytes: ov.bytes.clone(),
-                vert_count: ov.vert_count,
-                channel_offsets: ov.channel_offsets,
-            }),
         }
     }
 }
@@ -4639,24 +4581,10 @@ struct LoadedPackAssets {
     vmsk_raw_bits: Option<Vec<u16>>,
     /// FNV-1a hash of `vam_detail_mask.json` used for `cached_build` (live hot-reload on reapply!).
     custom_mask_hash: u64,
-    /// Unmodified sRGB diffuse RGBA8 `(w, h, pixels)` kept so `Skin Tone Match` and the
-    /// Custom Skin Decal & Overlay Compositor can re-composite and re-upload live in-game.
+    /// Unmodified sRGB diffuse RGBA8 `(w, h, pixels)` kept so `Skin Tone Match` can re-grade
+    /// and re-upload live in-game without restarting.
     raw_diffuse_srgb: Option<(u32, u32, Vec<u8>)>,
-    /// Pre-graded (tattoos + sRGB->linear + Skin Tone Match) base diffuse RGBA8 so dynamic
-    /// gunshot/injury updates skip 4.19M-pixel sRGB decoding and finish in `< 1 ms`!
-    graded_base_diffuse: Option<(u32, u32, Vec<u8>)>,
-    /// Loaded custom `.png` tattoo overlays from `mods\body_packs\tattoos\` + `<pack>\tattoos\`.
-    tattoos: Vec<crate::skin_decals::TattooOverlay>,
-    last_injury_upload_ms: u64,
     diffuse_gen: u32,
-    /// Transparent `1024x1024` RGBA8 decal overlay texture (blood/bruises + PNG tattoos) used by
-    /// the native alpha-blended 2nd-geometry pass on `Vanilla Skin (Hybrid)` hosts.
-    tex_decal_overlay: Option<RuntimeTexture>,
-    pending_decal_overlay: Option<RuntimeTexture>,
-    decal_overlay_dirty: bool,
-    decal_overlay_has_pixels: bool,
-    decal_overlay_gen: u32,
-    last_decal_overlay_upload_ms: u64,
     /// Unmodified spec RGBA8 `(w, h, pixels)` kept so `Skin Matte / Roughness` can re-calibrate
     /// and re-upload live in-game without restarting.
     raw_spec_rgba: Option<(u32, u32, Vec<u8>)>,
@@ -4745,24 +4673,16 @@ pub(crate) struct ClonedHostDrawable {
     _lod0: alloc::boxed::Box<AlignedBuf<0x20>>,
     _model_arr: alloc::boxed::Box<[usize; 1]>,
     _model: alloc::boxed::Box<AlignedBuf<0x48>>,
-    _geom_arr: alloc::boxed::Box<[usize; 2]>,
+    _geom_arr: alloc::boxed::Box<[usize; 1]>,
     _geom: alloc::boxed::Box<AlignedBuf<0x80>>,
     _vb: alloc::boxed::Box<AlignedBuf<0x80>>,
     _vcl: alloc::boxed::Box<AlignedBuf<0x180>>,
     _md: alloc::boxed::Box<AlignedBuf<0x20>>,
-    /// 3 AABBs (`[model_aabb, geom0_aabb, geom1_aabb]`, `3 * 32 = 96 = 0x60` bytes).
-    _aabbs: alloc::boxed::Box<AlignedBuf<0x60>>,
-    shader_idx: alloc::boxed::Box<[u16; 2]>,
+    _aabbs: alloc::boxed::Box<AlignedBuf<0x40>>,
+    shader_idx: alloc::boxed::Box<[u16; 1]>,
     _bone_ids: alloc::boxed::Box<[u32]>,
     pub(crate) new_vb_sga: usize,
     pub(crate) new_md_sga: usize,
-    /// Optional 2nd geometry (`geom1`) for the `Vanilla Skin (Hybrid)` alpha-blended decal overlay.
-    _geom_ov: Option<alloc::boxed::Box<AlignedBuf<0x80>>>,
-    _vb_ov: Option<alloc::boxed::Box<AlignedBuf<0x80>>>,
-    _vcl_ov: Option<alloc::boxed::Box<AlignedBuf<0x180>>>,
-    pub(crate) new_vb_ov_sga: usize,
-    orig_bmask: [u32; 4],
-    overlay_active: bool,
 }
 
 impl ClonedHostDrawable {
@@ -4799,36 +4719,6 @@ impl ClonedHostDrawable {
         unsafe { self.drw.write_val(nm::DRAWABLE_BUCKET_MASKS, bmask) };
     }
 
-    #[inline]
-    pub(crate) fn has_overlay_geom(&self) -> bool {
-        self._geom_ov.is_some()
-    }
-
-    /// Toggles the 2nd-geometry alpha-blended decal overlay shell (`geom1`) on/off cleanly.
-    /// When `active == false`, sets `MODEL_GEOM_COUNT = 1` (0 extra triangles drawn!).
-    pub(crate) fn set_overlay_active(&mut self, active: bool, overlay_sh_idx: u16, overlay_bmask: u32) {
-        if active && self._geom_ov.is_some() {
-            self.shader_idx[1] = overlay_sh_idx;
-            unsafe {
-                self._model.write_val(nm::MODEL_GEOM_COUNT, 2u16);
-                let mut bm = self.orig_bmask;
-                for m in &mut bm {
-                    if *m != 0 {
-                        *m |= overlay_bmask & 0xFF;
-                    }
-                }
-                self.drw.write_val(nm::DRAWABLE_BUCKET_MASKS, bm);
-            }
-            self.overlay_active = true;
-        } else if self.overlay_active {
-            unsafe {
-                self._model.write_val(nm::MODEL_GEOM_COUNT, 1u16);
-                self.drw.write_val(nm::DRAWABLE_BUCKET_MASKS, self.orig_bmask);
-            }
-            self.overlay_active = false;
-        }
-    }
-
     pub(crate) fn set_shader_group(&mut self, sg: usize) {
         if plausible(sg) {
             unsafe { self.drw.write_val(nm::DRAWABLE_SHADER_GROUP, sg) };
@@ -4856,7 +4746,6 @@ impl ClonedHostDrawable {
         sym_lo: [f32; 3],
         sym_hi: [f32; 3],
         existing_sga: Option<(usize, usize)>,
-        overlay_vb: Option<(&[u8], &[u32], u32)>,
     ) -> Option<Self> {
         if !plausible(orig_drw)
             || !plausible(orig_model)
@@ -4935,52 +4824,10 @@ impl ClonedHostDrawable {
             geom.write_val(nm::GEOM_VB, vb.as_ptr());
             geom.write_val(nm::GEOM_MESHLET, md.as_ptr());
         }
+        let geom_arr = alloc::boxed::Box::new([geom.as_ptr()]);
 
-        // Optional 2nd geometry (`geom1`) for `Vanilla Skin (Hybrid)` alpha-blended decal overlay:
-        // shares `md` (meshlet index buffer), uses its own `+0.35 mm` G2F-UV VB!
-        let mut geom_ov_opt: Option<alloc::boxed::Box<AlignedBuf<0x80>>> = None;
-        let mut vb_ov_opt: Option<alloc::boxed::Box<AlignedBuf<0x80>>> = None;
-        let mut vcl_ov_opt: Option<alloc::boxed::Box<AlignedBuf<0x180>>> = None;
-        let mut new_vb_ov_sga = 0usize;
-        if let Some((ov_bytes, ov_offsets, ov_vert_count)) = overlay_vb {
-            if let Some(ov_sga) = unsafe { sga_flush::create_sga_buffer_like(orig_vb, ov_bytes) } {
-                let mut vcl_ov = AlignedBuf::<0x180>::zeroed();
-                unsafe { core::ptr::copy_nonoverlapping(orig_vcl as *const u8, vcl_ov.0.as_mut_ptr(), 0x180) };
-                for (ch, &off) in ov_offsets.iter().enumerate() {
-                    if off != 0 {
-                        unsafe { vcl_ov.write_val(nm::VCL_OFFSETS + ch * 4, off) };
-                    }
-                }
-                unsafe {
-                    vcl_ov.write_val(
-                        nm::VCL_VERT_COUNT,
-                        (ov_vert_count << 10) | (orig_vcl_cnt & 0x3FF),
-                    );
-                }
-                let mut vb_ov = AlignedBuf::<0x80>::zeroed();
-                unsafe {
-                    core::ptr::copy_nonoverlapping(orig_vb as *const u8, vb_ov.0.as_mut_ptr(), 0x80);
-                    core::ptr::copy_nonoverlapping(ov_sga as *const u8, vb_ov.0.as_mut_ptr(), 0x40);
-                    vb_ov.write_val(nm::VB_CHANNEL_LAYOUT, vcl_ov.as_ptr());
-                }
-                let mut geom_ov = AlignedBuf::<0x80>::zeroed();
-                unsafe {
-                    core::ptr::copy_nonoverlapping(orig_geom as *const u8, geom_ov.0.as_mut_ptr(), 0x80);
-                    geom_ov.write_val(nm::GEOM_VB, vb_ov.as_ptr());
-                    geom_ov.write_val(nm::GEOM_MESHLET, md.as_ptr());
-                }
-                new_vb_ov_sga = ov_sga;
-                vcl_ov_opt = Some(vcl_ov);
-                vb_ov_opt = Some(vb_ov);
-                geom_ov_opt = Some(geom_ov);
-            }
-        }
-        let geom1_ptr = geom_ov_opt.as_ref().map(|g| g.as_ptr()).unwrap_or(0);
-        let geom_arr = alloc::boxed::Box::new([geom.as_ptr(), geom1_ptr]);
-
-        // Clone expanded AABBs (`[model_aabb, geom0_aabb, geom1_aabb]`, `0x60` bytes),
-        // shader indices `[orig_sh, orig_sh]`, and bone palette.
-        let mut aabbs = AlignedBuf::<0x60>::zeroed();
+        // Clone expanded AABB, shader index, and bone palette.
+        let mut aabbs = AlignedBuf::<0x40>::zeroed();
         let (omin, omax) = try_read::<usize>(orig_model + MODEL_AABBS)
             .filter(|&p| plausible(p) && readable(p, 32))
             .and_then(|p| Some((try_read::<[f32; 4]>(p)?, try_read::<[f32; 4]>(p + 16)?)))
@@ -4988,14 +4835,12 @@ impl ClonedHostDrawable {
         let (nmin, nmax) = compute_expanded_model_aabb(omin, omax, sym_lo, sym_hi)
             .unwrap_or(([sym_lo[0], sym_lo[1], sym_lo[2], 0.0], [sym_hi[0], sym_hi[1], sym_hi[2], 0.0]));
         unsafe {
-            for off in [0usize, 32, 64] {
-                aabbs.write_val(off, nmin);
-                aabbs.write_val(off + 16, nmax);
-            }
+            aabbs.write_val(0, nmin);
+            aabbs.write_val(16, nmax);
         }
 
         let orig_sh = drawable_first_shader_index(orig_drw).unwrap_or(0);
-        let shader_idx = alloc::boxed::Box::new([orig_sh, orig_sh]);
+        let shader_idx = alloc::boxed::Box::new([orig_sh]);
         let bone_ids_box: alloc::boxed::Box<[u32]> = bone_ids.to_vec().into_boxed_slice();
 
         // Clone grmModel: 1 geom, private AABBs, private shader index, private bone palette.
@@ -5045,7 +4890,6 @@ impl ClonedHostDrawable {
             }
         }
 
-        let orig_bmask = try_read::<[u32; 4]>(orig_drw + nm::DRAWABLE_BUCKET_MASKS).unwrap_or([0; 4]);
         Some(Self {
             comp_idx,
             drw,
@@ -5062,12 +4906,6 @@ impl ClonedHostDrawable {
             _bone_ids: bone_ids_box,
             new_vb_sga,
             new_md_sga,
-            _geom_ov: geom_ov_opt,
-            _vb_ov: vb_ov_opt,
-            _vcl_ov: vcl_ov_opt,
-            new_vb_ov_sga,
-            orig_bmask,
-            overlay_active: false,
         })
     }
 }
@@ -5435,7 +5273,7 @@ struct InPlaceRebindPlan {
     new_mat_lender_comp: Option<usize>,
     new_host_entries: Vec<InPlaceHostEntry>,
     new_cloth_entries: Vec<InPlaceCompRecord>,
-    new_pack_mat_targets: Vec<(usize, usize, bool)>,
+    new_pack_mat_targets: Vec<(usize, usize, usize)>,
 }
 
 /// Pure matcher deciding whether a freshly reallocated `CPedRenderData` (`new_comps`) represents
@@ -5630,11 +5468,11 @@ fn match_render_data_for_in_place_rebind(
     }
     new_keep.sort_unstable();
 
-    let mut new_pack_mat_targets: Vec<(usize, usize, bool)> =
+    let mut new_pack_mat_targets: Vec<(usize, usize, usize)> =
         Vec::with_capacity(meta.pack_mat_targets.len());
-    for &(tdh, old_ci, borrow) in &meta.pack_mat_targets {
+    for &(tdh, old_ci, flags) in &meta.pack_mat_targets {
         let new_ci = old_to_new.get(old_ci).copied().flatten()?;
-        new_pack_mat_targets.push((tdh, new_ci, borrow));
+        new_pack_mat_targets.push((tdh, new_ci, flags));
     }
 
     let shifted_or_reallocated = new_cc != meta.comp_count
@@ -5671,7 +5509,7 @@ struct InPlaceRebindMeta {
     host_entries: Vec<InPlaceHostEntry>,
     cloth_entries: Vec<InPlaceCompRecord>,
     orig_comps: Vec<InPlaceCompRecord>,
-    pack_mat_targets: Vec<(usize, usize, bool)>,
+    pack_mat_targets: Vec<(usize, usize, usize)>,
 }
 
 struct PedPackSwap {
@@ -5747,13 +5585,6 @@ struct PedPackSwap {
     body_mesh_hash: u64,
     was_fast_cache_hit: bool,
     in_place_meta: Option<InPlaceRebindMeta>,
-    /// Native RAGE9 alpha-blended decal overlay shader (`grmShader*`) + bucket mask + per-host
-    /// 2-shader `ClonedEmissiveShaderGroup` (`[lucia_vanilla_sh0, decal_overlay_sh]`) for
-    /// `Vanilla Skin (Hybrid)` blood/bruise/tattoo overlays (retired safely via `deferred_retire`).
-    decal_overlay_sh: usize,
-    decal_overlay_bmask: u32,
-    decal_overlay_sgs: Vec<(usize, crate::emissive::ClonedEmissiveShaderGroup, u16)>,
-    decal_overlay_failed: bool,
 }
 
 impl PedPackSwap {
@@ -5873,14 +5704,6 @@ impl PedPackSwap {
         }
         for h in &mut self.vam_tex_hosts {
             *h = remap_ci(*h);
-        }
-        // Retire stale per-RD decal overlay shader groups (they will be recreated cleanly on next
-        // `sync_hybrid_decal_overlay` tick against `new_rd`'s fresh `grmShaderGroup*`s!).
-        for (_, old_sg, _) in self.decal_overlay_sgs.drain(..) {
-            crate::deferred_retire::retire_cloned_emissive_sg(old_sg);
-        }
-        for c in &mut self.cloned_drws {
-            c.set_overlay_active(false, 0, 0);
         }
         self.mat_lender_comp = plan.new_mat_lender_comp;
 
@@ -6148,7 +5971,7 @@ impl PedPackSwap {
         // 4. Atomically publish updated `ped_tex` hooks (ZERO clear gap!) and capture new `alt_list`s.
         ped_tex::set_owner_pack_sg_drw_entry_map(self.dh, &pack_sg_overrides);
         if let Some(lcomp) = self.mat_lender_comp {
-            ped_tex::set_owner_pack_mat_lender(
+            ped_tex::set_owner_pack_mat_lender_flags(
                 self.dh,
                 self.dh,
                 new_rd,
@@ -6156,7 +5979,7 @@ impl PedPackSwap {
                 &meta.pack_mat_targets,
             );
         } else if !meta.pack_mat_targets.is_empty() {
-            ped_tex::set_owner_pack_mat_lender(
+            ped_tex::set_owner_pack_mat_lender_flags(
                 self.dh,
                 self.dh,
                 new_rd,
@@ -6211,178 +6034,6 @@ impl PedPackSwap {
         true
     }
 
-    /// Syncs the native RAGE9 alpha-blended 2nd-geometry decal overlay pass (`geom1` +
-    /// `decal_overlay_sh` appended to a cloned `grmShaderGroup`) onto `Vanilla Skin (Hybrid)`
-    /// hosts whenever `loaded.tex_decal_overlay` is ready (0 `alt_list` touch, 0 `ch24` touch,
-    /// 0 freeze, 100% untouched Lucia/Jason vanilla skin underneath!).
-    fn sync_hybrid_decal_overlay(&mut self, g: &Game<'_>, loaded: &LoadedPackAssets) {
-        if !self.used_ped_tex_hooks || self.decal_overlay_failed {
-            return;
-        }
-        let has_any_ov_host = self
-            .cloned_drws
-            .iter()
-            .any(|c| c.has_overlay_geom() && !self.vam_tex_hosts.contains(&c.comp_idx));
-        if !has_any_ov_host {
-            return;
-        }
-        if !loaded.decal_overlay_has_pixels {
-            for c in &mut self.cloned_drws {
-                c.set_overlay_active(false, 0, 0);
-            }
-            return;
-        }
-        let Some(ov_rt) = loaded.tex_decal_overlay else {
-            return;
-        };
-        if !ov_rt.is_ready(g) {
-            return;
-        }
-        let Some(decal_ptr) = resolve_runtime_texture_ptr(g, ov_rt) else {
-            return;
-        };
-        let aux = |t: Option<RuntimeTexture>| t.and_then(|t| resolve_runtime_texture_ptr(g, t));
-        if self.decal_overlay_sh == 0 {
-            let n_bump = aux(loaded.tex_neutral[1]);
-            let n_zero = aux(loaded.tex_neutral[2]);
-            match crate::emissive::build_ped_decal_overlay_shader(decal_ptr, n_bump, n_zero) {
-                Some((sh, _eff, bmask)) => {
-                    self.decal_overlay_sh = sh;
-                    self.decal_overlay_bmask = bmask;
-                }
-                None => {
-                    viper::log!(
-                        "body_packs: skin_decals: no alpha/decal ped shader effect available; Hybrid overlay disabled"
-                    );
-                    self.decal_overlay_failed = true;
-                    return;
-                }
-            }
-        } else {
-            let _ = crate::emissive::update_ped_decal_overlay_texture(
-                self.decal_overlay_sh,
-                decal_ptr,
-            );
-        }
-
-        // Ensure every Hybrid host with `geom1` has a cloned `grmShaderGroup` preserving its
-        // original `0..orig_cnt` vanilla skin shaders verbatim and appending `decal_overlay_sh`.
-        let rds = render_data_ptrs(self.dh);
-        let Some(&rd_ptr) = rds.first() else {
-            return;
-        };
-        let cc = (try_read::<u32>(rd_ptr + nm::RD_COMP_COUNT).unwrap_or(0) as usize).min(MAX_PED_COMPS);
-        let ep = try_read::<usize>(rd_ptr + nm::RD_COMP_ENTRIES).unwrap_or(0);
-        if cc == 0 || !plausible(ep) || !readable(ep, cc * nm::COMP_ENTRY_STRIDE) {
-            return;
-        }
-
-        let mut sg_changed = false;
-        for c in &mut self.cloned_drws {
-            if !c.has_overlay_geom() || self.vam_tex_hosts.contains(&c.comp_idx) || c.comp_idx >= cc {
-                continue;
-            }
-            let existing = self
-                .decal_overlay_sgs
-                .iter()
-                .find(|(ci, _, _)| *ci == c.comp_idx)
-                .map(|(_, sg, idx)| (sg.sg_ptr(), *idx));
-            let (sg_ptr, ov_sh_idx) = if let Some(pair) = existing {
-                pair
-            } else {
-                let live_sg = try_read::<usize>(
-                    ep + c.comp_idx * nm::COMP_ENTRY_STRIDE + nm::COMP_SG_HD,
-                )
-                .unwrap_or(0);
-                let Some((cloned_sg, ov_idx)) =
-                    crate::emissive::ClonedEmissiveShaderGroup::build_from_live_appending_shader(
-                        live_sg,
-                        self.decal_overlay_sh,
-                    )
-                else {
-                    continue;
-                };
-                let ptr = cloned_sg.sg_ptr();
-                self.decal_overlay_sgs.push((c.comp_idx, cloned_sg, ov_idx));
-                sg_changed = true;
-                (ptr, ov_idx)
-            };
-            c.set_shader_group(sg_ptr);
-            c.set_overlay_active(true, ov_sh_idx, self.decal_overlay_bmask);
-        }
-
-        if sg_changed {
-            // Re-publish `PACK_SG_BANKS` so `get_comp_hook` hands RAGE9 our 2-shader cloned SG
-            // (`[lucia_vanilla_sh0, decal_overlay_sh]`) for Hybrid hosts!
-            let Some(meta) = self.in_place_meta.as_ref() else {
-                return;
-            };
-            let mut pack_sg_overrides: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
-            for h in &meta.host_entries {
-                let ci = h.comp_idx;
-                let Some(cloned_idx) = self.cloned_drws.iter().position(|c| c.comp_idx == ci) else {
-                    continue;
-                };
-                let cloned_drw_ptr = self.cloned_drws[cloned_idx].drw_ptr();
-                let target_sg = self
-                    .decal_overlay_sgs
-                    .iter()
-                    .find(|(oci, _, _)| *oci == ci)
-                    .map(|(_, sg, _)| sg.sg_ptr())
-                    .or_else(|| {
-                        h.donor_comp.and_then(|dci| {
-                            (dci < cc)
-                                .then(|| {
-                                    try_read::<usize>(
-                                        ep + dci * nm::COMP_ENTRY_STRIDE + nm::COMP_SG_HD,
-                                    )
-                                })
-                                .flatten()
-                                .filter(|&p| plausible(p))
-                        })
-                    })
-                    .unwrap_or(0);
-                for &rdp in &rds {
-                    let rep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
-                    let rcc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize)
-                        .min(MAX_PED_COMPS);
-                    if plausible(rep) && ci < rcc {
-                        let e = rep + ci * nm::COMP_ENTRY_STRIDE;
-                        let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
-                        let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
-                        if plausible(r_drw) && plausible(r_sg) {
-                            let tup = (r_drw, r_sg, target_sg, cloned_drw_ptr, 0);
-                            if !pack_sg_overrides.contains(&tup) {
-                                pack_sg_overrides.push(tup);
-                            }
-                        }
-                    }
-                }
-            }
-            for ccd in &self.cloned_clothing_drws {
-                let ccd_ptr = ccd.drw_ptr();
-                for &rdp in &rds {
-                    let rep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
-                    let rcc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize)
-                        .min(MAX_PED_COMPS);
-                    if plausible(rep) && ccd.comp_idx < rcc {
-                        let e = rep + ccd.comp_idx * nm::COMP_ENTRY_STRIDE;
-                        let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
-                        if r_drw == ccd._orig_drw {
-                            let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
-                            let exp_sg = if plausible(r_sg) { r_sg } else { 0 };
-                            let tup = (r_drw, exp_sg, 0, ccd_ptr, e);
-                            if !pack_sg_overrides.contains(&tup) {
-                                pack_sg_overrides.push(tup);
-                            }
-                        }
-                    }
-                }
-            }
-            ped_tex::set_owner_pack_sg_drw_entry_map(self.dh, &pack_sg_overrides);
-        }
-    }
-
     /// Returns `true` iff the ped's `CPedRenderData` and component draw table have NOT been freed
     /// and rebuilt by an outfit change (`undress` / `vi_body` / Wardrobe).
     fn is_same_render_data(&self, cur_dh: usize) -> bool {
@@ -6417,9 +6068,6 @@ impl PedPackSwap {
         for c in self.cloned_drws.drain(..) {
             crate::deferred_retire::retire_cloned_host_drawable(c);
         }
-        for (_, old_sg, _) in self.decal_overlay_sgs.drain(..) {
-            crate::deferred_retire::retire_cloned_emissive_sg(old_sg);
-        }
         for cc in self.cloned_clothing_drws.drain(..) {
             crate::deferred_retire::retire_cloned_clothing_drawable(cc);
         }
@@ -6440,9 +6088,6 @@ impl PedPackSwap {
         }
         for c in self.cloned_drws.drain(..) {
             crate::deferred_retire::retire_cloned_host_drawable(c);
-        }
-        for (_, old_sg, _) in self.decal_overlay_sgs.drain(..) {
-            crate::deferred_retire::retire_cloned_emissive_sg(old_sg);
         }
         for cc in self.cloned_clothing_drws.drain(..) {
             crate::deferred_retire::retire_cloned_clothing_drawable(cc);
@@ -10485,22 +10130,6 @@ fn install_pack_on_ped(
                 overflow = true;
                 continue;
             };
-            // Build a `+0.35 mm` outward-offset G2F-UV overlay VB for `Vanilla Skin (Hybrid)` hosts
-            // so native alpha-blended blood/bruise/tattoo decals render cleanly over untouched skin!
-            let overlay_vb = if is_vanilla_part && can_clone_drawable {
-                let ov_vs: Vec<[f32; 3]> = p_vs
-                    .iter()
-                    .zip(&p_n)
-                    .map(|(p, n)| [p[0] + n[0] * 0.00035, p[1] + n[1] * 0.00035, p[2] + n[2] * 0.00035])
-                    .collect();
-                let ov_uv: Vec<[f32; 2]> = order
-                    .iter()
-                    .map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0]))
-                    .collect();
-                build_native_vb(&tpl, &ov_vs, &p_n, &ov_uv, &p_col, &p_idx, &p_w)
-            } else {
-                None
-            };
             if let (Some(uv1s), Some(uv2s)) = (projected_uv1s.as_deref(), projected_uv2s.as_deref()) {
                 let uv_scale = f32::from_bits(tpl.header_u32[31]);
                 let _ = crate::vanilla_skin::patch_vb_extra_uv_channels(
@@ -10591,7 +10220,6 @@ fn install_pack_on_ped(
                 soft_nrm_bind,
                 soft_region_mask,
                 soft_tri_indices,
-                overlay_vb,
             });
         }
         for bp in built_parts.iter_mut() {
@@ -10741,10 +10369,6 @@ fn install_pack_on_ped(
         };
         let used_existing_sga = existing_sga.is_some();
         let cloned_opt = if can_clone_drawable {
-            let ov_ref = b
-                .overlay_vb
-                .as_ref()
-                .map(|ov| (ov.bytes.as_slice(), ov.channel_offsets.as_slice(), ov.vert_count));
             ClonedHostDrawable::build(
                 cand.idx,
                 cand.drw,
@@ -10763,7 +10387,6 @@ fn install_pack_on_ped(
                 sym_lo,
                 sym_hi,
                 existing_sga,
-                ov_ref,
             )
         } else {
             None
@@ -11283,7 +10906,7 @@ fn install_pack_on_ped(
     // `(dh, comp_idx, borrow_lender)`: every swapped host enters `mat_hook` to clear global
     // `0x822F6C34` via `sub_144E2F670(0)`, while `borrow_lender = true` also borrows the lender's
     // uncovered `0xF6C3FF80` material cbuffer!
-    let mut pack_mat_targets: Vec<(usize, usize, bool)> = Vec::new();
+    let mut pack_mat_targets: Vec<(usize, usize, usize)> = Vec::new();
     // `(comp_idx, borrowed_sg, meta_donor_comp_idx)`: records the exact component whose
     // `RD_META_ARRAY[comp]` (`m01` shader/overlay metadata) matches `borrowed_sg`.
     let mut borrowed_sg_for_comp: Vec<(usize, usize, usize)> = Vec::new();
@@ -11361,7 +10984,7 @@ fn install_pack_on_ped(
                         pack_sg_overrides.push(tup);
                     }
                 }
-                pack_mat_targets.push((dh, cand.idx, true));
+                pack_mat_targets.push((dh, cand.idx, ped_tex::PACK_MAT_FLAG_BORROW));
                 if !sgs_all.contains(&l.sg) {
                     sgs_all.push(l.sg);
                 }
@@ -11419,7 +11042,15 @@ fn install_pack_on_ped(
                     pack_sg_overrides.push(tup);
                 }
             }
-            pack_mat_targets.push((dh, cand.idx, false));
+            // On `Vanilla Skin (Hybrid)` hosts, preserve RAGE9's per-ped `0x2737F80B` (`dh + 0x880`)
+            // native in-game tattoo & damage buffer while STILL clearing `0x822F6C34` and zeroing
+            // `+0x30/+0x38/+0x40` clothing-contact AO/dirt refs (zero blotches!).
+            let mat_flags = if b.is_vanilla_skin {
+                ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF
+            } else {
+                0
+            };
+            pack_mat_targets.push((dh, cand.idx, mat_flags));
             if let Some(sh_idx) = own_diff_sh {
                 if orig_sh != Some(sh_idx) {
                     if let Some(ci) = cloned_idx {
@@ -11638,9 +11269,9 @@ fn install_pack_on_ped(
                     .iter_mut()
                     .find(|t| t.0 == dh && t.1 == cand.idx)
                 {
-                    slot.2 = true;
+                    slot.2 |= ped_tex::PACK_MAT_FLAG_BORROW;
                 } else {
-                    pack_mat_targets.push((dh, cand.idx, true));
+                    pack_mat_targets.push((dh, cand.idx, ped_tex::PACK_MAT_FLAG_BORROW));
                 }
             }
         }
@@ -11654,11 +11285,37 @@ fn install_pack_on_ped(
     };
 
     if used_ped_tex_hooks {
+        if pack_mat_targets.iter().any(|t| (t.2 & ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF) != 0)
+            && plausible(dh)
+        {
+            let dh_880 = try_read::<[u64; 2]>(dh + 0x880).unwrap_or([0, 0]);
+            let mat_base = try_read::<usize>(dh + 0x5C0).unwrap_or(0);
+            let mut mt_diag = Vec::new();
+            for &(tdh, tcomp, tflags) in &pack_mat_targets {
+                if tdh == dh && (tflags & ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF) != 0 {
+                    let t3 = if plausible(mat_base) {
+                        try_read::<[usize; 3]>(mat_base + tcomp * 0x80 + 0x30).unwrap_or([0; 3])
+                    } else {
+                        [0; 3]
+                    };
+                    mt_diag.push(format!(
+                        "c[{tcomp}](m30={:#x},{:#x},{:#x})",
+                        t3[0], t3[1], t3[2]
+                    ));
+                }
+            }
+            viper::log!(
+                "body_packs:   hybrid native tattoo/damage diag: dh+0x880=[{:#x},{:#x}] {}",
+                dh_880[0],
+                dh_880[1],
+                mt_diag.join(" ")
+            );
+        }
         ped_tex::set_owner_pack_sg_drw_entry_map(dh, &pack_sg_overrides);
         if let Some(lcomp) = mat_lender_comp {
-            ped_tex::set_owner_pack_mat_lender(dh, dh, rd_ptr, lcomp, &pack_mat_targets);
+            ped_tex::set_owner_pack_mat_lender_flags(dh, dh, rd_ptr, lcomp, &pack_mat_targets);
         } else if !pack_mat_targets.is_empty() {
-            ped_tex::set_owner_pack_mat_lender(dh, dh, rd_ptr, 0, &pack_mat_targets);
+            ped_tex::set_owner_pack_mat_lender_flags(dh, dh, rd_ptr, 0, &pack_mat_targets);
         } else {
             ped_tex::clear_owner_pack_mat_lender(dh);
         }
@@ -11996,10 +11653,6 @@ fn install_pack_on_ped(
         body_mesh_hash: cur_body_mesh_hash,
         was_fast_cache_hit,
         in_place_meta,
-        decal_overlay_sh: 0,
-        decal_overlay_bmask: 0,
-        decal_overlay_sgs: Vec::new(),
-        decal_overlay_failed: false,
     })
 }
 
@@ -13730,9 +13383,6 @@ struct ActiveSlot {
     neck_hex: String,
     swap: Option<PedPackSwap>,
     watchdog: WatchdogState,
-    injury_state: crate::skin_decals::PedInjuryState,
-    last_injury_tick_ms: u64,
-    applied_skin_effects_gen: u32,
 }
 
 /// Live diagnostics snapshot for the in-game `Body Packs` menu.
@@ -14203,27 +13853,6 @@ impl BodyPackManager {
                     }
                 }
             }
-            if let Some(p_rt) = entry.pending_decal_overlay {
-                if p_rt.is_ready(g) {
-                    if let Some(d) = p_rt.dict(g) {
-                        d.hold(g, true);
-                    }
-                    if let Some(old) = entry.tex_decal_overlay.replace(p_rt) {
-                        for ov in entry.retired_textures.push_and_cap(
-                            old,
-                            now_ms.saturating_add(RETIRE_GRACE_MS),
-                            MAX_RETIRED_KEEP,
-                        ) {
-                            release_runtime_tex(g, ov);
-                        }
-                    }
-                    entry.pending_decal_overlay = None;
-                    promoted += 1;
-                } else if p_rt.failed(g) {
-                    release_runtime_tex(g, p_rt);
-                    entry.pending_decal_overlay = None;
-                }
-            }
         }
         if promoted > 0 {
             TEX_DEBUG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -14274,223 +13903,40 @@ impl BodyPackManager {
         }
     }
 
-    /// Rebuilds `entry.graded_base_diffuse` (tattoos + sRGB->linear + Skin Tone Match) from
-    /// `raw_diffuse_srgb`, then composites active injuries and kicks off an async texture upload.
-    fn reupload_pack_diffuse_with_overlays(
-        g: &Game<'_>,
-        entry: &mut LoadedPackAssets,
-        decals: &[crate::skin_decals::InjuryDecal],
-    ) {
-        let Some((w, h, ref raw)) = entry.raw_diffuse_srgb else {
-            return;
-        };
-        if entry.pending_diffuse.is_some() {
-            entry.diffuse_dirty = true;
-            return;
-        }
-        entry.diffuse_dirty = false;
-        let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
-        let tone = current_skin_tone();
-        let mut base = raw.clone();
-        crate::skin_decals::composite_skin_overlays_srgb(
-            w,
-            h,
-            &mut base,
-            crate::skin_decals::custom_tattoos_enabled(),
-            &entry.tattoos,
-            false,
-            &[],
-        );
-        if linear_diffuse {
-            decode_srgb_rgba_in_place(&mut base);
-        }
-        apply_skin_tone_to_linear_rgba(&mut base, tone);
-        let mut rgba = base.clone();
-        entry.graded_base_diffuse = Some((w, h, base));
-        crate::skin_decals::rasterize_injuries_onto_graded_rgba(
-            w,
-            h,
-            &mut rgba,
-            crate::skin_decals::dynamic_injuries_enabled(),
-            decals,
-            linear_diffuse,
-        );
-        entry.diffuse_gen = entry.diffuse_gen.wrapping_add(1);
-        let name = format!("mr_bp_{}_d{}", entry.folder_name, entry.diffuse_gen);
-        match g.create_texture(&name, w, h, &rgba) {
-            Ok(rt) => {
-                entry.pending_diffuse = Some(rt);
-            }
-            Err(e) => {
-                viper::log!("body_packs: warning: diffuse texture re-upload '{}' failed: {e}", name);
-            }
-        }
-    }
-
-    /// Fast `< 1 ms` injury-only re-upload using `entry.graded_base_diffuse` (avoids re-decoding
-    /// 4.19M sRGB pixels on gunshot frames and rate-limits uploads to once per 400 ms!).
-    fn reupload_pack_diffuse_fast_injuries(
-        g: &Game<'_>,
-        entry: &mut LoadedPackAssets,
-        decals: &[crate::skin_decals::InjuryDecal],
-        now_ms: u64,
-    ) {
-        if entry.pending_diffuse.is_some()
-            || (entry.last_injury_upload_ms != 0
-                && now_ms.saturating_sub(entry.last_injury_upload_ms) < 400)
-        {
-            entry.diffuse_dirty = true;
-            return;
-        }
-        let Some((w, h, ref base)) = entry.graded_base_diffuse else {
-            Self::reupload_pack_diffuse_with_overlays(g, entry, decals);
-            return;
-        };
-        entry.diffuse_dirty = false;
-        entry.last_injury_upload_ms = now_ms;
-        let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
-        let mut rgba = base.clone();
-        crate::skin_decals::rasterize_injuries_onto_graded_rgba(
-            w,
-            h,
-            &mut rgba,
-            crate::skin_decals::dynamic_injuries_enabled(),
-            decals,
-            linear_diffuse,
-        );
-        entry.diffuse_gen = entry.diffuse_gen.wrapping_add(1);
-        let name = format!("mr_bp_{}_d{}", entry.folder_name, entry.diffuse_gen);
-        match g.create_texture(&name, w, h, &rgba) {
-            Ok(rt) => {
-                entry.pending_diffuse = Some(rt);
-            }
-            Err(e) => {
-                viper::log!("body_packs: warning: fast injury texture upload '{}' failed: {e}", name);
-            }
-        }
-    }
-
     /// Re-grades and re-uploads every cached pack's diffuse texture using the active
-    /// `AB_LINEAR_DIFFUSE` + `SKIN_TONE_PRESET` + skin decals/tattoos settings.
+    /// `AB_LINEAR_DIFFUSE` + `SKIN_TONE_PRESET` settings. If a diffuse upload is already decoding
+    /// on RAGE9's background worker thread, marks `diffuse_dirty = true` instead of freeing the
+    /// in-flight DDS buffer!
     pub fn rebuild_diffuse_for_skin_tone(&mut self, g: &Game<'_>) {
         let now_ms = g.now_ms();
         self.tick_pending_textures(g, now_ms);
+        let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
+        let tone = current_skin_tone();
         for entry in &mut self.cache {
-            let decals: Vec<crate::skin_decals::InjuryDecal> = self
-                .slots
-                .iter()
-                .flatten()
-                .find(|s| s.pack_folder == entry.folder_name)
-                .map(|s| s.injury_state.decals().to_vec())
-                .unwrap_or_default();
-            Self::reupload_pack_diffuse_with_overlays(g, entry, &decals);
-        }
-    }
-
-    /// Fast `< 0.5 ms` transparent `1024x1024` decal overlay upload for `Vanilla Skin (Hybrid)`
-    /// (blood splatters, bruises, scrapes + custom PNG tattoos; rate-limited to once per 400 ms).
-    fn reupload_hybrid_decal_overlay(
-        g: &Game<'_>,
-        entry: &mut LoadedPackAssets,
-        decals: &[crate::skin_decals::InjuryDecal],
-        now_ms: u64,
-        force: bool,
-    ) {
-        if !force
-            && (entry.pending_decal_overlay.is_some()
-                || (entry.last_decal_overlay_upload_ms != 0
-                    && now_ms.saturating_sub(entry.last_decal_overlay_upload_ms) < 400))
-        {
-            entry.decal_overlay_dirty = true;
-            return;
-        }
-        if entry.pending_decal_overlay.is_some() {
-            entry.decal_overlay_dirty = true;
-            return;
-        }
-        entry.decal_overlay_dirty = false;
-        entry.last_decal_overlay_upload_ms = now_ms;
-        let linear = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
-        let dim = crate::skin_decals::HYBRID_DECAL_OVERLAY_DIM;
-        let (rgba, has_pixels) = crate::skin_decals::build_transparent_decal_overlay_rgba(
-            dim,
-            crate::skin_decals::custom_tattoos_enabled(),
-            &entry.tattoos,
-            crate::skin_decals::dynamic_injuries_enabled(),
-            decals,
-            linear,
-        );
-        entry.decal_overlay_has_pixels = has_pixels;
-        if !has_pixels {
-            return;
-        }
-        entry.decal_overlay_gen = entry.decal_overlay_gen.wrapping_add(1);
-        let name = format!("mr_bp_{}_ov{}", entry.folder_name, entry.decal_overlay_gen);
-        match g.create_texture(&name, dim, dim, &rgba) {
-            Ok(rt) => {
-                entry.pending_decal_overlay = Some(rt);
+            let Some((w, h, ref raw)) = entry.raw_diffuse_srgb else {
+                continue;
+            };
+            if entry.pending_diffuse.is_some() {
+                entry.diffuse_dirty = true;
+                continue;
             }
-            Err(e) => {
-                viper::log!("body_packs: warning: hybrid decal overlay upload '{}' failed: {e}", name);
+            entry.diffuse_dirty = false;
+            let mut rgba = raw.clone();
+            if linear_diffuse {
+                decode_srgb_rgba_in_place(&mut rgba);
+            }
+            apply_skin_tone_to_linear_rgba(&mut rgba, tone);
+            entry.diffuse_gen = entry.diffuse_gen.wrapping_add(1);
+            let name = format!("mr_bp_{}_d{}", entry.folder_name, entry.diffuse_gen);
+            match g.create_texture(&name, w, h, &rgba) {
+                Ok(rt) => {
+                    entry.pending_diffuse = Some(rt);
+                }
+                Err(e) => {
+                    viper::log!("body_packs: warning: diffuse texture re-upload '{}' failed: {e}", name);
+                }
             }
         }
-    }
-
-    /// Clears all dynamic injuries on every active Body Pack ped and re-composites immediately.
-    pub fn clear_all_injuries(&mut self, g: &Game<'_>) -> usize {
-        let mut cleared = 0usize;
-        for slot in self.slots.iter_mut().flatten() {
-            if slot.injury_state.clear() {
-                cleared += 1;
-            }
-        }
-        if cleared > 0 {
-            let now_ms = g.now_ms();
-            for entry in &mut self.cache {
-                Self::reupload_hybrid_decal_overlay(g, entry, &[], now_ms, true);
-            }
-            self.rebuild_diffuse_for_skin_tone(g);
-        }
-        cleared
-    }
-
-    /// Hot-reloads all `.png` tattoo overlays from `mods\body_packs\tattoos\` and active pack
-    /// `tattoos\` folders and triggers an async re-composite.
-    pub fn reload_tattoo_overlays(&mut self, g: &Game<'_>) -> usize {
-        let mut total = 0usize;
-        let now_ms = g.now_ms();
-        for entry in &mut self.cache {
-            entry.tattoos = load_tattoo_overlays_for_pack(&entry.source_dir);
-            total = total.max(entry.tattoos.len());
-            let decals: Vec<crate::skin_decals::InjuryDecal> = self
-                .slots
-                .iter()
-                .flatten()
-                .find(|s| s.pack_folder == entry.folder_name)
-                .map(|s| s.injury_state.decals().to_vec())
-                .unwrap_or_default();
-            Self::reupload_hybrid_decal_overlay(g, entry, &decals, now_ms, true);
-        }
-        crate::skin_decals::bump_skin_effects_gen();
-        self.rebuild_diffuse_for_skin_tone(g);
-        total
-    }
-
-    /// Returns `(active_injury_decals, loaded_tattoo_pngs)` for the in-game menu badge.
-    pub fn skin_effects_counts(&self) -> (usize, usize) {
-        let inj: usize = self
-            .slots
-            .iter()
-            .flatten()
-            .map(|s| s.injury_state.decals().len())
-            .sum();
-        let tat: usize = self
-            .cache
-            .iter()
-            .map(|c| c.tattoos.len())
-            .max()
-            .unwrap_or(0);
-        (inj, tat)
     }
 
     fn ensure_debug_uv_tex(&mut self, g: &Game<'_>) -> Option<RuntimeTexture> {
@@ -14615,38 +14061,19 @@ impl BodyPackManager {
             g.create_texture(name, 4, 4, &v).ok()
         };
 
-        let tattoos = load_tattoo_overlays_for_pack(&pack.source_dir);
-        if !tattoos.is_empty() {
-            viper::log!(
-                "body_packs: loaded {} custom tattoo PNG overlay(s) for '{}'",
-                tattoos.len(),
-                pack.folder_name,
-            );
-        }
         let mut pbr_count = 0u8;
         let ext_diffuse = pack.load_texture_rgba(pack.manifest.textures.diffuse.as_deref());
         let linear_diffuse = AB_LINEAR_DIFFUSE.load(core::sync::atomic::Ordering::Relaxed);
         let tone = current_skin_tone();
         let mut raw_diffuse_srgb: Option<(u32, u32, Vec<u8>)> = None;
-        let mut graded_base_diffuse: Option<(u32, u32, Vec<u8>)> = None;
         let tex_diffuse = if let Some((w, h, mut rgba)) = ext_diffuse {
             let raised = force_opaque_rgba8_alpha(&mut rgba);
             let (feathered, bled) = feather_neck_collar_diffuse_uv(&asset, w, h, &mut rgba);
             raw_diffuse_srgb = Some((w, h, rgba.clone()));
-            crate::skin_decals::composite_skin_overlays_srgb(
-                w,
-                h,
-                &mut rgba,
-                crate::skin_decals::custom_tattoos_enabled(),
-                &tattoos,
-                false,
-                &[],
-            );
             if linear_diffuse {
                 decode_srgb_rgba_in_place(&mut rgba);
             }
             apply_skin_tone_to_linear_rgba(&mut rgba, tone);
-            graded_base_diffuse = Some((w, h, rgba.clone()));
             viper::log!(
                 "body_packs: decoded external diffuse {w}x{h} for '{}' (alpha_raised={raised}, neck_feather={feathered}px/bleed={bled}px, linear_srgb={linear_diffuse}, skin_tone={})",
                 pack.folder_name,
@@ -14661,20 +14088,10 @@ impl BodyPackManager {
                 let raised = force_opaque_rgba8_alpha(&mut rgba);
                 let (feathered, bled) = feather_neck_collar_diffuse_uv(&asset, w, h, &mut rgba);
                 raw_diffuse_srgb = Some((w, h, rgba.clone()));
-                crate::skin_decals::composite_skin_overlays_srgb(
-                    w,
-                    h,
-                    &mut rgba,
-                    crate::skin_decals::custom_tattoos_enabled(),
-                    &tattoos,
-                    false,
-                    &[],
-                );
                 if linear_diffuse {
                     decode_srgb_rgba_in_place(&mut rgba);
                 }
                 apply_skin_tone_to_linear_rgba(&mut rgba, tone);
-                graded_base_diffuse = Some((w, h, rgba.clone()));
                 viper::log!(
                     "body_packs: built embedded GLB atlas {w}x{h} ({} materials, {} decoded, alpha_raised={raised}, neck_feather={feathered}px/bleed={bled}px, linear_srgb={linear_diffuse}, skin_tone={}) for '{}'",
                     atlas.material_count,
@@ -14748,26 +14165,6 @@ impl BodyPackManager {
             );
         }
 
-        let (tex_decal_overlay, decal_overlay_has_pixels) = if crate::skin_decals::custom_tattoos_enabled() && !tattoos.is_empty() {
-            let dim = crate::skin_decals::HYBRID_DECAL_OVERLAY_DIM;
-            let (ov_rgba, any) = crate::skin_decals::build_transparent_decal_overlay_rgba(
-                dim,
-                true,
-                &tattoos,
-                false,
-                &[],
-                linear_diffuse,
-            );
-            if any {
-                let name = format!("mr_bp_{}_ov0", pack.folder_name);
-                (g.create_texture(&name, dim, dim, &ov_rgba).ok(), true)
-            } else {
-                (None, false)
-            }
-        } else {
-            (None, false)
-        };
-
         self.cache.push(LoadedPackAssets {
             folder_name: pack.folder_name,
             source_dir: pack.source_dir,
@@ -14778,16 +14175,7 @@ impl BodyPackManager {
             vmsk_raw_bits,
             custom_mask_hash: 0,
             raw_diffuse_srgb,
-            graded_base_diffuse,
-            tattoos,
-            last_injury_upload_ms: 0,
             diffuse_gen: 0,
-            tex_decal_overlay,
-            pending_decal_overlay: None,
-            decal_overlay_dirty: false,
-            decal_overlay_has_pixels,
-            decal_overlay_gen: 0,
-            last_decal_overlay_upload_ms: 0,
             raw_spec_rgba,
             spec_gen: 0,
             tex_diffuse,
@@ -14849,11 +14237,6 @@ impl BodyPackManager {
             neck_hex: pack.manifest.neck_match_hex.clone(),
             swap: None,
             watchdog: WatchdogState::default(),
-            injury_state: crate::skin_decals::PedInjuryState::new(
-                (pinned_npc_addr as u64) ^ (g.now_ms().wrapping_mul(0x9E37_79B9)),
-            ),
-            last_injury_tick_ms: g.now_ms(),
-            applied_skin_effects_gen: crate::skin_decals::skin_effects_gen(),
         };
 
         let now_ms = g.now_ms();
@@ -15121,54 +14504,6 @@ impl BodyPackManager {
                 // bound (never touch freed/recycled `grmShaderGroup*`s after an outfit rebuild!).
                 if sw.is_same_render_data(cur_dh) {
                     tick_swap_textures(g, &ped, sw, &mut self.cache[ci], dbg_uv, outfit_unchanged);
-                    // Dynamic skin injuries & custom tattoo overlay compositor (0 ms steady-state).
-                    let dt_ms = now_ms.saturating_sub(slot.last_injury_tick_ms);
-                    let fx_gen = crate::skin_decals::skin_effects_gen();
-                    let fx_changed = fx_gen != slot.applied_skin_effects_gen;
-                    if dt_ms >= 200 || fx_changed {
-                        let dt_s = (dt_ms as f32) * 0.001;
-                        slot.last_injury_tick_ms = now_ms;
-                        let hp = ped.health().unwrap_or(200);
-                        let max_hp = ped.max_health().unwrap_or(200);
-                        let in_water = ped.entity().position().is_ok_and(|p| p.z <= 0.35);
-                        let inj_changed = slot.injury_state.observe_health_and_water(
-                            hp,
-                            max_hp,
-                            in_water,
-                            dt_s,
-                            crate::skin_decals::injury_intensity(),
-                        );
-                        if inj_changed || fx_changed || self.cache[ci].decal_overlay_dirty {
-                            slot.applied_skin_effects_gen = fx_gen;
-                            let is_vam_skin = crate::vanilla_skin::current_skin_mode()
-                                == crate::vanilla_skin::SkinMode::Vam;
-                            if is_vam_skin && !sw.vam_tex_hosts.is_empty() {
-                                if fx_changed {
-                                    Self::reupload_pack_diffuse_with_overlays(
-                                        g,
-                                        &mut self.cache[ci],
-                                        slot.injury_state.decals(),
-                                    );
-                                } else if inj_changed {
-                                    Self::reupload_pack_diffuse_fast_injuries(
-                                        g,
-                                        &mut self.cache[ci],
-                                        slot.injury_state.decals(),
-                                        now_ms,
-                                    );
-                                }
-                            } else {
-                                Self::reupload_hybrid_decal_overlay(
-                                    g,
-                                    &mut self.cache[ci],
-                                    slot.injury_state.decals(),
-                                    now_ms,
-                                    fx_changed,
-                                );
-                            }
-                        }
-                    }
-                    sw.sync_hybrid_decal_overlay(g, &self.cache[ci]);
                 }
             }
 
@@ -17274,7 +16609,7 @@ mod tests {
             ],
             cloth_entries: vec![],
             orig_comps,
-            pack_mat_targets: vec![(0xdead, 1, false), (0xdead, 2, true), (0xdead, 3, false)],
+            pack_mat_targets: vec![(0xdead, 1, 0), (0xdead, 2, ped_tex::PACK_MAT_FLAG_BORROW), (0xdead, 3, 0)],
         };
 
         // Case 1: First gunshot reallocates every `rmcDrawable*` pointer at the same indices.
@@ -17309,7 +16644,7 @@ mod tests {
         assert_eq!(plan2.new_mat_lender_comp, Some(1));
         assert_eq!(plan2.new_host_entries.iter().map(|h| h.comp_idx).collect::<Vec<_>>(), vec![2, 3, 4]);
         assert_eq!(plan2.new_host_entries[1].donor_comp, Some(2));
-        assert_eq!(plan2.new_pack_mat_targets, vec![(0xdead, 2, false), (0xdead, 3, true), (0xdead, 4, false)]);
+        assert_eq!(plan2.new_pack_mat_targets, vec![(0xdead, 2, 0), (0xdead, 3, ped_tex::PACK_MAT_FLAG_BORROW), (0xdead, 4, 0)]);
         assert!(plan2.new_keep.contains(&0));
 
         // Case 3: Player equips a real new shirt (`vert_count=4200, pal_count=28`) -> MUST decline!

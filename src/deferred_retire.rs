@@ -188,9 +188,6 @@ fn finish_host_drawable(c: ClonedHostDrawable) {
         if c.new_md_sga != 0 {
             let _ = sga_flush::deferred_delete_sga_buffer(c.new_md_sga);
         }
-        if c.new_vb_ov_sga != 0 {
-            let _ = sga_flush::deferred_delete_sga_buffer(c.new_vb_ov_sga);
-        }
     }
     drop(c);
 }

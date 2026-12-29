@@ -4268,7 +4268,6 @@ impl EnhancedAvatarSwap {
                     sym_lo,
                     sym_hi,
                     None,
-                    None,
                 )
             } else {
                 None

@@ -478,77 +478,6 @@ impl ClonedEmissiveShaderGroup {
         Some(Self::from_template_bytes(&bytes, em_sh, slot_count))
     }
 
-    /// Builds a private cloned `grmShaderGroup` from `template` preserving `orig_shaders` at
-    /// indices `0..orig_shaders.len()` verbatim and appending `extra_sh` at `orig_shaders.len()`.
-    pub fn from_template_appending_shader(
-        template: &[u8; 0x80],
-        orig_shaders: &[usize],
-        extra_sh: usize,
-    ) -> Option<(Self, u16)> {
-        if orig_shaders.is_empty() || orig_shaders.len() >= Self::MAX_SLOTS {
-            return None;
-        }
-        let mut shaders = alloc::vec::Vec::with_capacity(orig_shaders.len() + 1);
-        shaders.extend_from_slice(orig_shaders);
-        let extra_idx = shaders.len() as u16;
-        shaders.push(extra_sh);
-        let count = shaders.len();
-        let shaders = shaders.into_boxed_slice();
-        let mut sg = alloc::boxed::Box::new(AlignedSgBuf(*template));
-        let sh_arr_ptr = shaders.as_ptr() as usize;
-        unsafe {
-            core::ptr::write_unaligned(
-                sg.0.as_mut_ptr().add(Self::SG_SHADERS) as *mut usize,
-                sh_arr_ptr,
-            );
-            core::ptr::write_unaligned(
-                sg.0.as_mut_ptr().add(Self::SG_COUNT) as *mut u16,
-                count as u16,
-            );
-            core::ptr::write_unaligned(
-                sg.0.as_mut_ptr().add(Self::SG_COUNT + 2) as *mut u16,
-                count as u16,
-            );
-        }
-        Some((Self { sg, _shaders: shaders }, extra_idx))
-    }
-
-    /// Clones a live `grmShaderGroup*` (`template_sg`), preserving all of its original shader
-    /// pointers (`0..orig_cnt`, e.g. Lucia's untouched `ped_standard_skin`) verbatim and appending
-    /// `extra_sh` (e.g. our alpha-blended decal/tattoo overlay shader) at `orig_cnt`.
-    pub fn build_from_live_appending_shader(
-        template_sg: usize,
-        extra_sh: usize,
-    ) -> Option<(Self, u16)> {
-        if template_sg < 0x1_0000
-            || template_sg >= 0x0000_8000_0000_0000
-            || extra_sh < 0x1_0000
-            || extra_sh >= 0x0000_8000_0000_0000
-            || !crate::live_ptrs::is_readable(template_sg, 0x80)
-        {
-            return None;
-        }
-        let bytes = unsafe { core::ptr::read_unaligned(template_sg as *const [u8; 0x80]) };
-        let orig_arr = usize::from_le_bytes(
-            bytes[Self::SG_SHADERS..Self::SG_SHADERS + 8].try_into().ok()?,
-        );
-        let orig_cnt = u16::from_le_bytes([bytes[Self::SG_COUNT], bytes[Self::SG_COUNT + 1]]) as usize;
-        if orig_cnt == 0
-            || orig_cnt >= Self::MAX_SLOTS
-            || orig_arr < 0x1_0000
-            || orig_arr >= 0x0000_8000_0000_0000
-            || !crate::live_ptrs::is_readable(orig_arr, orig_cnt * 8)
-        {
-            return None;
-        }
-        let mut orig_shaders = alloc::vec::Vec::with_capacity(orig_cnt);
-        for i in 0..orig_cnt {
-            let sp = unsafe { core::ptr::read_unaligned((orig_arr + i * 8) as *const usize) };
-            orig_shaders.push(sp);
-        }
-        Self::from_template_appending_shader(&bytes, &orig_shaders, extra_sh)
-    }
-
     #[inline]
     pub fn sg_ptr(&self) -> usize {
         self.sg.0.as_ptr() as usize
@@ -1043,74 +972,6 @@ pub fn build_ped_emissive_shader(
     Some(sh)
 }
 
-/// Candidate RAGE9 alpha-blended / decal / cutout ped shader effects tried in priority order for
-/// the `Vanilla Skin (Hybrid)` blood/bruise/tattoo overlay pass.
-pub const PED_DECAL_OVERLAY_EFFECTS: [&str; 6] = [
-    "ped_standard_alpha",
-    "ped_alpha",
-    "ped_standard_decal",
-    "ped_decal",
-    "ped_standard_cutout",
-    "ped_hair_cutout_alpha",
-];
-
-/// Instantiates a native RAGE9 alpha-blended / decal / cutout `grmShader*` for rendering
-/// transparent blood splatters, bruises, scrapes, and custom PNG tattoos on a `+0.35 mm` offset
-/// overlay shell over untouched `Vanilla Skin (Hybrid)` hosts.
-///
-/// Returns `(shader_ptr, effect_name, bucket_mask_u32)`.
-pub fn build_ped_decal_overlay_shader(
-    decal_tex: usize,
-    n_bump_tex: Option<usize>,
-    n_zero_tex: Option<usize>,
-) -> Option<(usize, &'static str, u32)> {
-    let v_diff = texture_view_of(Some(decal_tex))?;
-    let v_bump = texture_view_of(n_bump_tex);
-    let v_zero = texture_view_of(n_zero_tex);
-
-    let mut created: Option<(usize, &'static str)> = None;
-    for &name in &PED_DECAL_OVERLAY_EFFECTS {
-        if let Some(sh) = create_shader_from_effect(name) {
-            created = Some((sh, name));
-            break;
-        }
-    }
-    let (sh, eff_name) = created?;
-    let _ = shader_set_texture(sh, HASH_DIFFUSE, v_diff);
-    if let Some(v) = v_bump {
-        let _ = shader_set_texture(sh, HASH_BUMP, v);
-    }
-    if let Some(v) = v_zero {
-        let _ = shader_set_texture(sh, HASH_SPEC, v);
-        let _ = shader_set_texture(sh, viper::native_mesh::HASH_ALT_DIFFUSE, v);
-        let _ = shader_set_texture(sh, HASH_INDEX_PICTURE, v);
-        let _ = shader_set_texture(sh, crate::shader_restore::HASH_DETAIL_BUMP, v);
-        for &h in &crate::shader_restore::HASH_ZERO_OVERLAYS {
-            let _ = shader_set_texture(sh, h, v);
-        }
-    }
-    let _ = shader_set_constant(sh, CLOTH_RIB_VEC4, &[0.0, 0.0, 0.0, 0.0]);
-    for &h in &CLOTH_RIB_SCALARS {
-        let _ = shader_set_constant(sh, h, &[0.0]);
-    }
-    let filled = fill_null_texture_slots(sh, v_zero.unwrap_or(v_diff));
-    let bmask = shader_bucket_mask_u32(sh).unwrap_or(0x02);
-    viper::log!(
-        "model-replacement: skin_decals: instantiated native overlay shader '{}' sh={sh:#x} bmask={bmask:#x} null_filled={filled}",
-        eff_name,
-    );
-    Some((sh, eff_name, bmask))
-}
-
-/// Atomically swaps `HASH_DIFFUSE` on an already-created decal overlay `grmShader*` (1 pointer
-/// write, zero `CPedRenderData` mutation, zero freeze).
-pub fn update_ped_decal_overlay_texture(sh: usize, decal_tex: usize) -> bool {
-    let Some(v_diff) = texture_view_of(Some(decal_tex)) else {
-        return false;
-    };
-    shader_set_texture(sh, HASH_DIFFUSE, v_diff)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,23 +1042,6 @@ mod tests {
     fn grc_texture_view_offset_matches_rage9_layout() {
         assert_eq!(GRC_TEXTURE_VIEW, 40);
         assert_eq!(texture_view_of(None), None);
-    }
-
-    #[test]
-    fn cloned_sg_appending_shader_preserves_original_slots_verbatim() {
-        let tpl = [0u8; 0x80];
-        let orig = [0x1111_0000usize, 0x2222_0000usize];
-        let (sg, extra_idx) =
-            ClonedEmissiveShaderGroup::from_template_appending_shader(&tpl, &orig, 0x9999_0000)
-                .expect("appending shader must succeed");
-        assert_eq!(extra_idx, 2);
-        assert_eq!(sg.shader_count(), 3);
-        let arr_ptr = unsafe {
-            core::ptr::read_unaligned((sg.sg_ptr() + 0x10) as *const usize)
-        };
-        assert_eq!(unsafe { core::ptr::read_unaligned(arr_ptr as *const usize) }, 0x1111_0000);
-        assert_eq!(unsafe { core::ptr::read_unaligned((arr_ptr + 8) as *const usize) }, 0x2222_0000);
-        assert_eq!(unsafe { core::ptr::read_unaligned((arr_ptr + 16) as *const usize) }, 0x9999_0000);
     }
 
     #[test]
