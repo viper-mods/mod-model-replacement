@@ -5192,7 +5192,7 @@ struct InPlaceRebindMeta {
     keep: Vec<usize>,
     /// `(comp_idx, orig_drw, borrowed_donor_comp, update_cloned_sg)` for each cloned body host.
     host_entries: Vec<(usize, usize, Option<usize>, bool)>,
-    pack_mat_targets: Vec<(usize, usize, usize)>,
+    pack_mat_targets: Vec<(usize, usize, bool)>,
 }
 
 struct PedPackSwap {
@@ -5591,7 +5591,7 @@ impl PedPackSwap {
         // 4. Atomically publish updated `ped_tex` hooks (ZERO clear gap!) and capture new `alt_list`s.
         ped_tex::set_owner_pack_sg_drw_entry_map(self.dh, &pack_sg_overrides);
         if let Some(lcomp) = self.mat_lender_comp {
-            ped_tex::set_owner_pack_mat_lender_flags(
+            ped_tex::set_owner_pack_mat_lender(
                 self.dh,
                 self.dh,
                 new_rd,
@@ -5599,7 +5599,7 @@ impl PedPackSwap {
                 &meta.pack_mat_targets,
             );
         } else if !meta.pack_mat_targets.is_empty() {
-            ped_tex::set_owner_pack_mat_lender_flags(
+            ped_tex::set_owner_pack_mat_lender(
                 self.dh,
                 self.dh,
                 new_rd,
@@ -7803,23 +7803,13 @@ fn install_pack_on_ped(
             let off28 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 28 * 4).unwrap_or(0) as usize;
             let off29 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 29 * 4).unwrap_or(0) as usize;
             let off30 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 30 * 4).unwrap_or(0) as usize;
-            let off31 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 31 * 4).unwrap_or(0) as usize;
-            let off33 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 33 * 4).unwrap_or(0) as usize;
             let st4 = tpl.strides[4];
             let fmt4 = tpl.formats[4];
-            let st24 = tpl.strides[24];
-            let fmt24 = tpl.formats[24];
-            let st25 = tpl.strides[25];
-            let fmt25 = tpl.formats[25];
             let st26 = tpl.strides[26];
             let st29 = tpl.strides[29];
             let fmt29 = tpl.formats[29];
             let st30 = tpl.strides[30];
             let fmt30 = tpl.formats[30];
-            let st31 = tpl.strides[31];
-            let fmt31 = tpl.formats[31];
-            let st33 = tpl.strides[33];
-            let fmt33 = tpl.formats[33];
             let vc = (try_read::<u32>(cand.vcl + nm::VCL_VERT_COUNT).unwrap_or(0) >> 10) as usize;
             let vn = vc.min(32768);
             if vn == 0
@@ -7840,12 +7830,6 @@ fn install_pack_on_ped(
             let can_read_uv2 = (st30 == 4 || st30 == 8)
                 && off30 >= 128
                 && readable(cand.gd.vb_gpu_addr, off30 + vn * (st30 as usize));
-            let can_read_uv3 = (st31 == 4 || st31 == 8)
-                && off31 >= 128
-                && readable(cand.gd.vb_gpu_addr, off31 + vn * (st31 as usize));
-            let can_read_c33 = (1..=8).contains(&st33)
-                && off33 >= 128
-                && readable(cand.gd.vb_gpu_addr, off33 + vn * (st33 as usize));
             let axis_sel = tpl.header_u32[27];
             let lo = [
                 f32::from_bits(tpl.header_u32[24]),
@@ -7869,8 +7853,6 @@ fn install_pack_on_ped(
                 }
             };
             let mut samples = Vec::with_capacity(vn);
-            let mut uv3_samples = Vec::with_capacity(if can_read_uv3 { vn } else { 0 });
-            let mut ch33_samples = Vec::with_capacity(if can_read_c33 { vn } else { 0 });
             let mut zone_ids = Vec::with_capacity(vn);
             let mut skirt_cnt = 0usize;
             let mut x_lo = f32::MAX;
@@ -7929,20 +7911,6 @@ fn install_pack_on_ped(
                     v_lo = v_lo.min(uv[1]);
                     v_hi = v_hi.max(uv[1]);
                     samples.push(crate::vanilla_skin::VanillaUvSample { pos: bp, nrm, uv, uv1, uv2 });
-                    if can_read_uv3 {
-                        uv3_samples.push(read_uv_ch(off31, fmt31, st31, vi).unwrap_or(uv));
-                    }
-                    if can_read_c33 {
-                        let mut raw = [0u8; 8];
-                        let s = st33 as usize;
-                        let addr = cand.gd.vb_gpu_addr + off33 + vi * s;
-                        for bi in 0..s {
-                            if let Some(byte) = try_read::<u8>(addr + bi) {
-                                raw[bi] = byte;
-                            }
-                        }
-                        ch33_samples.push(raw);
-                    }
                     let z_id = if can_read_zone {
                         try_read::<[u8; 4]>(cand.gd.vb_gpu_addr + off26 + vi * 4)
                             .map(|b| b[1])
@@ -7982,18 +7950,16 @@ fn install_pack_on_ped(
                 } else {
                     crate::vanilla_skin::WaistWrapFilter::None
                 };
-                let mut grid = crate::vanilla_skin::VanillaSurfaceGrid::build_with_tris_filtered_zones(
+                let grid = crate::vanilla_skin::VanillaSurfaceGrid::build_with_tris_filtered_zones(
                     samples,
                     &zone_ids,
                     vanilla_tris,
                     waist_filter,
                 );
-                grid.set_extra_channels(uv3_samples, ch33_samples);
                 host_diag.push(format!(
-                    "c[{}](v={},t={},asel={},x={:.2}..{:.2},y={:.2}..{:.2},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},uv123={}/{}/{},c33={}/{},c24={}/{},c25={}/{},nrm={},skirt={})",
+                    "c[{}](v={},t={},asel={},x={:.2}..{:.2},y={:.2}..{:.2},z={:.2}..{:.2},f{}/{},sc={:.2},u={:.2}..{:.2},v={:.2}..{:.2},uv12={}/{},nrm={},skirt={})",
                     cand.idx, vn, grid.tri_count(), axis_sel, x_lo, x_hi, y_lo, y_hi, z_lo, z_hi, fmt28, st28, uv_scale, u_lo, u_hi, v_lo, v_hi,
-                    can_read_uv1 as u8, can_read_uv2 as u8, can_read_uv3 as u8,
-                    fmt33, st33, fmt24, st24, fmt25, st25, nrm_ok, skirt_cnt
+                    can_read_uv1 as u8, can_read_uv2 as u8, nrm_ok, skirt_cnt
                 ));
                 total_samples += vn;
                 vanilla_host_z_max[ci] = z_hi;
@@ -9794,39 +9760,6 @@ fn install_pack_on_ped(
                     uv1s,
                     uv2s,
                 );
-                if let Some(dci) = donor_ci {
-                    if let Some(grid) = vanilla_grids.get(dci).and_then(|g| g.as_ref()) {
-                        let mut uv3s_out = Vec::with_capacity(order.len());
-                        let mut ch33s_out = Vec::with_capacity(order.len());
-                        let mut any_uv3 = false;
-                        let mut any_c33 = false;
-                        for &ov in &order {
-                            let vp = pos_bind[ov as usize];
-                            let (u3, c33) = grid.query_nearest_extra(vp);
-                            if let Some(u) = u3 {
-                                any_uv3 = true;
-                                uv3s_out.push(u);
-                            } else {
-                                uv3s_out.push([0.0, 0.0]);
-                            }
-                            if let Some(c) = c33 {
-                                any_c33 = true;
-                                ch33s_out.push(c);
-                            } else {
-                                ch33s_out.push([0u8; 8]);
-                            }
-                        }
-                        let _ = crate::vanilla_skin::patch_vb_extra_ch31_ch33(
-                            &mut vb.bytes,
-                            &vb.channel_offsets,
-                            &tpl.strides,
-                            &tpl.formats,
-                            uv_scale,
-                            if any_uv3 { Some(&uv3s_out) } else { None },
-                            if any_c33 { Some(&ch33s_out) } else { None },
-                        );
-                    }
-                }
             }
             let mut packed = asset.clone();
             packed.positions = p_vs;
@@ -10592,7 +10525,7 @@ fn install_pack_on_ped(
     // `(dh, comp_idx, borrow_lender)`: every swapped host enters `mat_hook` to clear global
     // `0x822F6C34` via `sub_144E2F670(0)`, while `borrow_lender = true` also borrows the lender's
     // uncovered `0xF6C3FF80` material cbuffer!
-    let mut pack_mat_targets: Vec<(usize, usize, usize)> = Vec::new();
+    let mut pack_mat_targets: Vec<(usize, usize, bool)> = Vec::new();
     // `(comp_idx, borrowed_sg, meta_donor_comp_idx)`: records the exact component whose
     // `RD_META_ARRAY[comp]` (`m01` shader/overlay metadata) matches `borrowed_sg`.
     let mut borrowed_sg_for_comp: Vec<(usize, usize, usize)> = Vec::new();
@@ -10670,7 +10603,7 @@ fn install_pack_on_ped(
                         pack_sg_overrides.push(tup);
                     }
                 }
-                pack_mat_targets.push((dh, cand.idx, ped_tex::PACK_MAT_FLAG_BORROW));
+                pack_mat_targets.push((dh, cand.idx, true));
                 if !sgs_all.contains(&l.sg) {
                     sgs_all.push(l.sg);
                 }
@@ -10728,15 +10661,7 @@ fn install_pack_on_ped(
                     pack_sg_overrides.push(tup);
                 }
             }
-            // Always clear `0x822F6C34` (clothing AO/wrinkle cutout mask) on all body hosts,
-            // while preserving `0x2737F80B` (`dh + 0x880`) + `+0x30/+0x38/+0x40` body tattoo
-            // and injury/damage overlay descriptors on `Vanilla Skin (Hybrid)` hosts!
-            let mat_flags = if b.is_vanilla_skin {
-                ped_tex::PACK_MAT_FLAG_PRESERVE_TATTOOS
-            } else {
-                0
-            };
-            pack_mat_targets.push((dh, cand.idx, mat_flags));
+            pack_mat_targets.push((dh, cand.idx, false));
             if let Some(sh_idx) = own_diff_sh {
                 if orig_sh != Some(sh_idx) {
                     if let Some(ci) = cloned_idx {
@@ -10955,9 +10880,9 @@ fn install_pack_on_ped(
                     .iter_mut()
                     .find(|t| t.0 == dh && t.1 == cand.idx)
                 {
-                    slot.2 |= ped_tex::PACK_MAT_FLAG_BORROW;
+                    slot.2 = true;
                 } else {
-                    pack_mat_targets.push((dh, cand.idx, ped_tex::PACK_MAT_FLAG_BORROW));
+                    pack_mat_targets.push((dh, cand.idx, true));
                 }
             }
         }
@@ -10973,9 +10898,9 @@ fn install_pack_on_ped(
     if used_ped_tex_hooks {
         ped_tex::set_owner_pack_sg_drw_entry_map(dh, &pack_sg_overrides);
         if let Some(lcomp) = mat_lender_comp {
-            ped_tex::set_owner_pack_mat_lender_flags(dh, dh, rd_ptr, lcomp, &pack_mat_targets);
+            ped_tex::set_owner_pack_mat_lender(dh, dh, rd_ptr, lcomp, &pack_mat_targets);
         } else if !pack_mat_targets.is_empty() {
-            ped_tex::set_owner_pack_mat_lender_flags(dh, dh, rd_ptr, 0, &pack_mat_targets);
+            ped_tex::set_owner_pack_mat_lender(dh, dh, rd_ptr, 0, &pack_mat_targets);
         } else {
             ped_tex::clear_owner_pack_mat_lender(dh);
         }
