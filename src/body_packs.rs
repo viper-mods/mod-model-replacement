@@ -8529,7 +8529,7 @@ fn install_pack_on_ped(
                 let dci = host_vanilla_donor[uci]?;
                 let ugrid = vanilla_grids.get(dci)?.as_ref()?;
                 let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
-                let (warp, summary) =
+                let (mut warp, summary) =
                     crate::vanilla_skin::detect_upper_torso_landmarks_for_gender_with_uvs(
                         &pos_bind,
                         proj_nrms,
@@ -8538,6 +8538,7 @@ fn install_pack_on_ped(
                         vanilla_host_meta[dci].z_hi,
                         is_male_target,
                     );
+                warp.waist_z = cloned_waist_split.map(|(_, _, wz)| wz);
                 viper::log!(
                     "body_packs: Vanilla Skin landmarks (c[{}], waist_z={}): {}",
                     cands[dci].idx,

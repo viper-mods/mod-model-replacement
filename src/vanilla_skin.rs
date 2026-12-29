@@ -2052,6 +2052,10 @@ impl WaistWrapFilter {
 pub struct SurfaceLandmarkWarp {
     /// `(vam_anchor_pos, delta = van_pos - vam_pos, sigma_m)`
     pub anchors: Vec<([f32; 3], [f32; 3], f32)>,
+    /// Optional waist split Z (`waist_z`): smoothly tapers warp weight to `0.0` at `z <= waist_z`
+    /// over a 3.5 cm band so `comp[8]` (upper torso) meets `comp[6]` (legs) with ZERO UV0/UV1
+    /// discontinuity along the 360° hip seam!
+    pub waist_z: Option<f32>,
 }
 
 impl SurfaceLandmarkWarp {
@@ -2073,6 +2077,16 @@ impl SurfaceLandmarkWarp {
         }
         // Smooth back-only ramp: 0 at n.y >= +0.15 (back), 1 at n.y <= -0.15 (front & curved breast sides).
         let front_w = ((0.15 - n[1]) * (1.0 / 0.30)).clamp(0.0, 1.0);
+        // Smooth waist-seam taper right at the hip split (`z <= waist_z` -> `0.0`, full `1.0`
+        // by `waist_z + 4.5 cm` — well below the navel so navel keeps 100% weight while `comp[8]`
+        // and `comp[6]` meet seamlessly along the 360° hip seam!).
+        let waist_w = match self.waist_z {
+            Some(wz) => ((p[2] - wz) * (1.0 / 0.045)).clamp(0.0, 1.0),
+            None => 1.0,
+        };
+        if waist_w <= 1e-4 {
+            return p;
+        }
         let mut out = p;
         for &(anchor, delta, sigma) in &self.anchors {
             // Lateral midline isolation for left/right breast anchors (`|anchor.x| > 4 cm`).
@@ -2093,7 +2107,7 @@ impl SurfaceLandmarkWarp {
             let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
             let t = d2 * inv_2s2;
             if t < 9.0 {
-                let w = front_w * side_w * fast_exp_neg(t);
+                let w = front_w * side_w * waist_w * fast_exp_neg(t);
                 out[0] += delta[0] * w;
                 out[1] += delta[1] * w;
                 out[2] += delta[2] * w;
@@ -2989,25 +3003,19 @@ impl VanillaSurfaceGrid {
         None
     }
 
-    /// Returns `(nearest_dist2, nearest_uv)` for `p` without normal filtering.
-    pub fn nearest(&self, p: [f32; 3]) -> Option<(f32, [f32; 2])> {
-        self.nearest_with_normal(p, [0.0, 0.0, 0.0])
-    }
-
-    /// Computes chart-consistent, normal-aware exact closest-point barycentric `(uv0, uv1, uv2)`
-    /// for `p` restricted strictly to vanilla triangles/samples within `CHART_UV_TOL` of
-    /// `anchor_uv` (zero Voronoi/nearest-vertex pore & beauty-mark stretching, zero UV seam jump!).
-    pub fn project_in_chart_all_uvs(
+    /// Returns `(nearest_dist2, uv0, uv1, uv2)` for `p` with normal filtering.
+    /// When vanilla triangles are available, queries closest triangle FIRST so centroids near a
+    /// shared-position UV0/UV1 seam vertex always pick the exact triangle on their own side!
+    pub fn nearest_with_normal_all_uvs(
         &self,
         p: [f32; 3],
         query_n: [f32; 3],
-        anchor_uv: [f32; 2],
-    ) -> ([f32; 2], [f32; 2], [f32; 2]) {
+    ) -> Option<(f32, [f32; 2], [f32; 2], [f32; 2])> {
         let c = Self::cell_of(p);
         if !self.tris.is_empty() {
             for min_dot in [0.10f32, -2.0f32] {
                 let mut best_d2 = f32::MAX;
-                let mut best_res = (anchor_uv, anchor_uv, anchor_uv);
+                let mut best_uvs = ([0.0; 2], [0.0; 2], [0.0; 2]);
                 for r in [1i32, 2, 3] {
                     for gx in (c[0] - r)..=(c[0] + r) {
                         for gy in (c[1] - r)..=(c[1] + r) {
@@ -3025,44 +3033,38 @@ impl VanillaSurfaceGrid {
                                             self.samples[t[2] as usize],
                                         );
                                         let (d2, b) = closest_point_barycentric(p, s0.pos, s1.pos, s2.pos);
-                                        if d2 >= best_d2 {
-                                            continue;
+                                        if d2 < best_d2 {
+                                            best_d2 = d2;
+                                            best_uvs = (
+                                                [
+                                                    s0.uv[0] * b[0] + s1.uv[0] * b[1] + s2.uv[0] * b[2],
+                                                    s0.uv[1] * b[0] + s1.uv[1] * b[1] + s2.uv[1] * b[2],
+                                                ],
+                                                [
+                                                    s0.uv1[0] * b[0] + s1.uv1[0] * b[1] + s2.uv1[0] * b[2],
+                                                    s0.uv1[1] * b[0] + s1.uv1[1] * b[1] + s2.uv1[1] * b[2],
+                                                ],
+                                                [
+                                                    s0.uv2[0] * b[0] + s1.uv2[0] * b[1] + s2.uv2[0] * b[2],
+                                                    s0.uv2[1] * b[0] + s1.uv2[1] * b[1] + s2.uv2[1] * b[2],
+                                                ],
+                                            );
                                         }
-                                        let uv0 = [
-                                            s0.uv[0] * b[0] + s1.uv[0] * b[1] + s2.uv[0] * b[2],
-                                            s0.uv[1] * b[0] + s1.uv[1] * b[1] + s2.uv[1] * b[2],
-                                        ];
-                                        if (uv0[0] - anchor_uv[0]).abs() > CHART_UV_TOL
-                                            || (uv0[1] - anchor_uv[1]).abs() > CHART_UV_TOL
-                                        {
-                                            continue;
-                                        }
-                                        let uv1 = [
-                                            s0.uv1[0] * b[0] + s1.uv1[0] * b[1] + s2.uv1[0] * b[2],
-                                            s0.uv1[1] * b[0] + s1.uv1[1] * b[1] + s2.uv1[1] * b[2],
-                                        ];
-                                        let uv2 = [
-                                            s0.uv2[0] * b[0] + s1.uv2[0] * b[1] + s2.uv2[0] * b[2],
-                                            s0.uv2[1] * b[0] + s1.uv2[1] * b[1] + s2.uv2[1] * b[2],
-                                        ];
-                                        best_d2 = d2;
-                                        best_res = (uv0, uv1, uv2);
                                     }
                                 }
                             }
                         }
                     }
                     if best_d2 < f32::MAX {
-                        return best_res;
+                        return Some((best_d2, best_uvs.0, best_uvs.1, best_uvs.2));
                     }
                 }
             }
         }
         for min_dot in [0.10f32, -2.0f32] {
-            let mut top: [(f32, [f32; 2], [f32; 2], [f32; 2]); 3] =
-                [(f32::MAX, anchor_uv, anchor_uv, anchor_uv); 3];
-            let mut found = 0usize;
-            for r in [1i32, 2] {
+            let mut best_d2 = f32::MAX;
+            let mut best_uvs = ([0.0; 2], [0.0; 2], [0.0; 2]);
+            for r in [1i32, 2, 4] {
                 for gx in (c[0] - r)..=(c[0] + r) {
                     for gy in (c[1] - r)..=(c[1] + r) {
                         for gz in (c[2] - r)..=(c[2] + r) {
@@ -3072,57 +3074,193 @@ impl VanillaSurfaceGrid {
                                     if !Self::normal_ok(query_n, s.nrm, min_dot) {
                                         continue;
                                     }
-                                    if (s.uv[0] - anchor_uv[0]).abs() > CHART_UV_TOL
-                                        || (s.uv[1] - anchor_uv[1]).abs() > CHART_UV_TOL
-                                    {
-                                        continue;
-                                    }
                                     let d2 = Self::dist2(p, s.pos);
-                                    if d2 < top[2].0 {
-                                        top[2] = (d2, s.uv, s.uv1, s.uv2);
-                                        if top[2].0 < top[1].0 {
-                                            top.swap(1, 2);
-                                        }
-                                        if top[1].0 < top[0].0 {
-                                            top.swap(0, 1);
-                                        }
-                                        found = (found + 1).min(3);
+                                    if d2 < best_d2 {
+                                        best_d2 = d2;
+                                        best_uvs = (s.uv, s.uv1, s.uv2);
                                     }
                                 }
                             }
                         }
                     }
                 }
-                if found > 0 {
-                    break;
+                if best_d2 < f32::MAX {
+                    return Some((best_d2, best_uvs.0, best_uvs.1, best_uvs.2));
                 }
             }
-            if found > 0 {
-                let mut wsum = 0.0f32;
-                let (mut u0, mut v0) = (0.0f32, 0.0f32);
-                let (mut u1, mut v1) = (0.0f32, 0.0f32);
-                let (mut u2, mut v2) = (0.0f32, 0.0f32);
-                for &(d2, uv0, uv1, uv2) in &top[..found] {
-                    let w = 1.0 / (d2 + 1e-6);
-                    wsum += w;
-                    u0 += uv0[0] * w;
-                    v0 += uv0[1] * w;
-                    u1 += uv1[0] * w;
-                    v1 += uv1[1] * w;
-                    u2 += uv2[0] * w;
-                    v2 += uv2[1] * w;
+            for (si, s) in self.samples.iter().enumerate() {
+                if self.rejected.get(si).copied().unwrap_or(false) {
+                    continue;
                 }
-                if wsum > 0.0 {
-                    return ([u0 / wsum, v0 / wsum], [u1 / wsum, v1 / wsum], [u2 / wsum, v2 / wsum]);
+                if !Self::normal_ok(query_n, s.nrm, min_dot) {
+                    continue;
+                }
+                let d2 = Self::dist2(p, s.pos);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_uvs = (s.uv, s.uv1, s.uv2);
+                }
+            }
+            if best_d2 < f32::MAX {
+                return Some((best_d2, best_uvs.0, best_uvs.1, best_uvs.2));
+            }
+        }
+        None
+    }
+
+    /// Returns `(nearest_dist2, nearest_uv)` for `p` without normal filtering.
+    pub fn nearest(&self, p: [f32; 3]) -> Option<(f32, [f32; 2])> {
+        self.nearest_with_normal(p, [0.0, 0.0, 0.0])
+    }
+
+    /// Computes chart-consistent, normal-aware exact closest-point barycentric `(uv0, uv1, uv2)`
+    /// for `p` restricted strictly to vanilla triangles/samples within `CHART_UV_TOL` of BOTH
+    /// `anchor_uv` (`UV0`) AND `anchor_uv1` (`UV1`, tattoo unwrap!) so lower-body tattoos never
+    /// stretch across `UV1` island seams even when `UV0` is continuous!
+    pub fn project_in_chart_all_uvs(
+        &self,
+        p: [f32; 3],
+        query_n: [f32; 3],
+        anchor_uv: [f32; 2],
+        anchor_uv1: [f32; 2],
+    ) -> ([f32; 2], [f32; 2], [f32; 2]) {
+        let c = Self::cell_of(p);
+        if !self.tris.is_empty() {
+            // Pass 1: enforce BOTH UV0 & UV1 chart continuity; Pass 2: UV0-only fallback.
+            for check_uv1 in [true, false] {
+                for min_dot in [0.10f32, -2.0f32] {
+                    let mut best_d2 = f32::MAX;
+                    let mut best_res = (anchor_uv, anchor_uv1, anchor_uv);
+                    for r in [1i32, 2, 3] {
+                        for gx in (c[0] - r)..=(c[0] + r) {
+                            for gy in (c[1] - r)..=(c[1] + r) {
+                                for gz in (c[2] - r)..=(c[2] + r) {
+                                    if let Some(list) = self.tri_cells.get(&[gx, gy, gz]) {
+                                        for &ti in list {
+                                            let tu = ti as usize;
+                                            if !Self::normal_ok(query_n, self.tri_nrms[tu], min_dot) {
+                                                continue;
+                                            }
+                                            let t = self.tris[tu];
+                                            let (s0, s1, s2) = (
+                                                self.samples[t[0] as usize],
+                                                self.samples[t[1] as usize],
+                                                self.samples[t[2] as usize],
+                                            );
+                                            let (d2, b) = closest_point_barycentric(p, s0.pos, s1.pos, s2.pos);
+                                            if d2 >= best_d2 {
+                                                continue;
+                                            }
+                                            let uv0 = [
+                                                s0.uv[0] * b[0] + s1.uv[0] * b[1] + s2.uv[0] * b[2],
+                                                s0.uv[1] * b[0] + s1.uv[1] * b[1] + s2.uv[1] * b[2],
+                                            ];
+                                            if (uv0[0] - anchor_uv[0]).abs() > CHART_UV_TOL
+                                                || (uv0[1] - anchor_uv[1]).abs() > CHART_UV_TOL
+                                            {
+                                                continue;
+                                            }
+                                            let uv1 = [
+                                                s0.uv1[0] * b[0] + s1.uv1[0] * b[1] + s2.uv1[0] * b[2],
+                                                s0.uv1[1] * b[0] + s1.uv1[1] * b[1] + s2.uv1[1] * b[2],
+                                            ];
+                                            if check_uv1
+                                                && ((uv1[0] - anchor_uv1[0]).abs() > CHART_UV_TOL
+                                                    || (uv1[1] - anchor_uv1[1]).abs() > CHART_UV_TOL)
+                                            {
+                                                continue;
+                                            }
+                                            let uv2 = [
+                                                s0.uv2[0] * b[0] + s1.uv2[0] * b[1] + s2.uv2[0] * b[2],
+                                                s0.uv2[1] * b[0] + s1.uv2[1] * b[1] + s2.uv2[1] * b[2],
+                                            ];
+                                            best_d2 = d2;
+                                            best_res = (uv0, uv1, uv2);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if best_d2 < f32::MAX {
+                            return best_res;
+                        }
+                    }
                 }
             }
         }
-        (anchor_uv, anchor_uv, anchor_uv)
+        for check_uv1 in [true, false] {
+            for min_dot in [0.10f32, -2.0f32] {
+                let mut top: [(f32, [f32; 2], [f32; 2], [f32; 2]); 3] =
+                    [(f32::MAX, anchor_uv, anchor_uv1, anchor_uv); 3];
+                let mut found = 0usize;
+                for r in [1i32, 2] {
+                    for gx in (c[0] - r)..=(c[0] + r) {
+                        for gy in (c[1] - r)..=(c[1] + r) {
+                            for gz in (c[2] - r)..=(c[2] + r) {
+                                if let Some(list) = self.cells.get(&[gx, gy, gz]) {
+                                    for &idx in list {
+                                        let s = self.samples[idx as usize];
+                                        if !Self::normal_ok(query_n, s.nrm, min_dot) {
+                                            continue;
+                                        }
+                                        if (s.uv[0] - anchor_uv[0]).abs() > CHART_UV_TOL
+                                            || (s.uv[1] - anchor_uv[1]).abs() > CHART_UV_TOL
+                                        {
+                                            continue;
+                                        }
+                                        if check_uv1
+                                            && ((s.uv1[0] - anchor_uv1[0]).abs() > CHART_UV_TOL
+                                                || (s.uv1[1] - anchor_uv1[1]).abs() > CHART_UV_TOL)
+                                        {
+                                            continue;
+                                        }
+                                        let d2 = Self::dist2(p, s.pos);
+                                        if d2 < top[2].0 {
+                                            top[2] = (d2, s.uv, s.uv1, s.uv2);
+                                            if top[2].0 < top[1].0 {
+                                                top.swap(1, 2);
+                                            }
+                                            if top[1].0 < top[0].0 {
+                                                top.swap(0, 1);
+                                            }
+                                            found = (found + 1).min(3);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if found > 0 {
+                        break;
+                    }
+                }
+                if found > 0 {
+                    let mut wsum = 0.0f32;
+                    let (mut u0, mut v0) = (0.0f32, 0.0f32);
+                    let (mut u1, mut v1) = (0.0f32, 0.0f32);
+                    let (mut u2, mut v2) = (0.0f32, 0.0f32);
+                    for &(d2, uv0, uv1, uv2) in &top[..found] {
+                        let w = 1.0 / (d2 + 1e-6);
+                        wsum += w;
+                        u0 += uv0[0] * w;
+                        v0 += uv0[1] * w;
+                        u1 += uv1[0] * w;
+                        v1 += uv1[1] * w;
+                        u2 += uv2[0] * w;
+                        v2 += uv2[1] * w;
+                    }
+                    if wsum > 0.0 {
+                        return ([u0 / wsum, v0 / wsum], [u1 / wsum, v1 / wsum], [u2 / wsum, v2 / wsum]);
+                    }
+                }
+            }
+        }
+        (anchor_uv, anchor_uv1, anchor_uv)
     }
 
     /// Computes a chart-consistent, normal-aware IDW-interpolated `UV0` for `p`.
     pub fn project_in_chart(&self, p: [f32; 3], query_n: [f32; 3], anchor_uv: [f32; 2]) -> [f32; 2] {
-        self.project_in_chart_all_uvs(p, query_n, anchor_uv).0
+        self.project_in_chart_all_uvs(p, query_n, anchor_uv, anchor_uv).0
     }
 }
 
@@ -3184,9 +3322,9 @@ pub fn project_tris_onto_vanilla_grid_warped(
     let mut uv1s: Vec<[f32; 2]> = Vec::new();
     let mut uv2s: Vec<[f32; 2]> = Vec::new();
     let mut local_indices: Vec<u32> = Vec::with_capacity(tris.len() * 3);
-    // Maps `orig_v -> list of (local_id, uv)` so shared interior verts stay merged while verts
-    // straddling a vanilla UV seam split cleanly!
-    let mut vert_buckets: BTreeMap<u32, Vec<(u32, [f32; 2])>> = BTreeMap::new();
+    // Maps `orig_v -> list of (local_id, uv0, uv1)` so shared interior verts stay merged while verts
+    // straddling EITHER a vanilla UV0 skin seam OR a UV1 tattoo seam split cleanly!
+    let mut vert_buckets: BTreeMap<u32, Vec<(u32, [f32; 2], [f32; 2])>> = BTreeMap::new();
     let mut seam_splits = 0usize;
 
     let warp_pt = |p: [f32; 3], n: [f32; 3]| -> [f32; 3] {
@@ -3218,20 +3356,24 @@ pub fn project_tris_onto_vanilla_grid_warped(
         } else {
             [0.0; 3]
         };
-        let anchor_uv = grid
-            .nearest_with_normal(centroid, fnrm)
-            .map(|(_, uv)| uv)
-            .unwrap_or([0.5, 0.5]);
+        let (anchor_uv, anchor_uv1) = grid
+            .nearest_with_normal_all_uvs(centroid, fnrm)
+            .map(|(_, uv0, uv1, _)| (uv0, uv1))
+            .unwrap_or(([0.5, 0.5], [0.5, 0.5]));
         let corners = [p0, p1, p2];
         let cnrms = [n0, n1, n2];
         for k in 0..3 {
             let ov = tt[k];
-            let (uv, uv1, uv2) = grid.project_in_chart_all_uvs(corners[k], cnrms[k], anchor_uv);
+            let (uv, uv1, uv2) =
+                grid.project_in_chart_all_uvs(corners[k], cnrms[k], anchor_uv, anchor_uv1);
             let bucket = vert_buckets.entry(ov).or_default();
-            let existing = bucket.iter().find(|&&(_, buv)| {
-                (buv[0] - uv[0]).abs() <= seam_tol && (buv[1] - uv[1]).abs() <= seam_tol
+            let existing = bucket.iter().find(|&&(_, buv, buv1)| {
+                (buv[0] - uv[0]).abs() <= seam_tol
+                    && (buv[1] - uv[1]).abs() <= seam_tol
+                    && (buv1[0] - uv1[0]).abs() <= seam_tol
+                    && (buv1[1] - uv1[1]).abs() <= seam_tol
             });
-            let local_id = if let Some(&(id, _)) = existing {
+            let local_id = if let Some(&(id, _, _)) = existing {
                 id
             } else {
                 if !bucket.is_empty() {
@@ -3242,7 +3384,7 @@ pub fn project_tris_onto_vanilla_grid_warped(
                 uvs.push(uv);
                 uv1s.push(uv1);
                 uv2s.push(uv2);
-                bucket.push((id, uv));
+                bucket.push((id, uv, uv1));
                 id
             };
             local_indices.push(local_id);
@@ -3348,7 +3490,21 @@ pub fn relax_stretched_uvs(
             *edge_cnt.entry(key).or_insert(0) += 1;
             let du = (uvs[i][0] - uvs[j][0]).abs();
             let dv = (uvs[i][1] - uvs[j][1]).abs();
-            if du > SEAM_SPLIT_UV_TOL || dv > SEAM_SPLIT_UV_TOL {
+            let du1 = if i < uv1s.len() && j < uv1s.len() {
+                (uv1s[i][0] - uv1s[j][0]).abs()
+            } else {
+                0.0
+            };
+            let dv1 = if i < uv1s.len() && j < uv1s.len() {
+                (uv1s[i][1] - uv1s[j][1]).abs()
+            } else {
+                0.0
+            };
+            if du > SEAM_SPLIT_UV_TOL
+                || dv > SEAM_SPLIT_UV_TOL
+                || du1 > SEAM_SPLIT_UV_TOL
+                || dv1 > SEAM_SPLIT_UV_TOL
+            {
                 pinned[i] = true;
                 pinned[j] = true;
             }
@@ -3814,7 +3970,7 @@ mod tests {
         assert_eq!(grid.tri_count(), 2);
         // Query interior point (0.03, -0.02, 0.07) — 2cm in front of the vanilla surface!
         // Exact barycentric projection MUST recover (u=0.03, v=0.07), uv1=(0.13, 0.07), uv2=(0.23, 0.07)!
-        let (uv0, uv1, uv2) = grid.project_in_chart_all_uvs([0.03, -0.02, 0.07], [0.0, -1.0, 0.0], [0.05, 0.05]);
+        let (uv0, uv1, uv2) = grid.project_in_chart_all_uvs([0.03, -0.02, 0.07], [0.0, -1.0, 0.0], [0.05, 0.05], [0.15, 0.05]);
         assert!((uv0[0] - 0.03).abs() < 1e-4 && (uv0[1] - 0.07).abs() < 1e-4, "uv0={uv0:?}");
         assert!((uv1[0] - 0.13).abs() < 1e-4 && (uv1[1] - 0.07).abs() < 1e-4, "uv1={uv1:?}");
         assert!((uv2[0] - 0.23).abs() < 1e-4 && (uv2[1] - 0.07).abs() < 1e-4, "uv2={uv2:?}");
@@ -4825,7 +4981,7 @@ mod tests {
         }
 
         // Zero meaningful bleed onto nipple position (±0.10, -0.155, 0.285): navel-only shift < 3 mm!
-        let nav_only = SurfaceLandmarkWarp { anchors: vec![nav_anchor] };
+        let nav_only = SurfaceLandmarkWarp { anchors: vec![nav_anchor], waist_z: Some(-0.03) };
         let nip_pt = [0.10, -0.155, 0.285];
         let shifted = nav_only.apply(nip_pt, [0.0, -1.0, 0.0]);
         assert!(
@@ -4833,5 +4989,46 @@ mod tests {
             "navel warp must decay cleanly before reaching breasts, got Δz={:.1}mm",
             (shifted[2] - nip_pt[2]) * 1000.0
         );
+
+        // At the waist split (`z = -0.03`), warp must taper to exact 0.0 so comp[8] and comp[6]
+        // meet seamlessly with zero hip-seam tattoo/shading discontinuity!
+        let at_waist = [0.0, -0.115, -0.03];
+        assert_eq!(nav_only.apply(at_waist, [0.0, -1.0, 0.0]), at_waist);
+    }
+
+    #[test]
+    fn uv1_seam_splitting_prevents_lower_body_tattoo_stretching_when_uv0_is_continuous() {
+        // Two adjacent vanilla thigh triangles with CONTINUOUS UV0 (0.48..0.52) but a UV1 tattoo
+        // island seam at x = 0.0 (left island uv1.u ~ 0.15, right island uv1.u ~ 0.85).
+        let samples = vec![
+            VanillaUvSample { pos: [-0.05, -0.1, -0.30], nrm: [0.0, -1.0, 0.0], uv: [0.48, 0.50], uv1: [0.12, 0.50], uv2: [0.48, 0.50] },
+            VanillaUvSample { pos: [ 0.00, -0.1, -0.30], nrm: [0.0, -1.0, 0.0], uv: [0.50, 0.50], uv1: [0.16, 0.50], uv2: [0.50, 0.50] },
+            VanillaUvSample { pos: [ 0.00, -0.1, -0.25], nrm: [0.0, -1.0, 0.0], uv: [0.50, 0.55], uv1: [0.16, 0.55], uv2: [0.50, 0.55] },
+            VanillaUvSample { pos: [ 0.00, -0.1, -0.30], nrm: [0.0, -1.0, 0.0], uv: [0.50, 0.50], uv1: [0.84, 0.50], uv2: [0.50, 0.50] },
+            VanillaUvSample { pos: [ 0.05, -0.1, -0.30], nrm: [0.0, -1.0, 0.0], uv: [0.52, 0.50], uv1: [0.88, 0.50], uv2: [0.52, 0.50] },
+            VanillaUvSample { pos: [ 0.00, -0.1, -0.25], nrm: [0.0, -1.0, 0.0], uv: [0.50, 0.55], uv1: [0.84, 0.55], uv2: [0.50, 0.55] },
+        ];
+        let van_tris = vec![[0, 1, 2], [3, 4, 5]];
+        let grid = VanillaSurfaceGrid::build_with_tris(samples, van_tris, false);
+
+        // VaM thigh quad sharing vertices 1 & 2 right on the UV1 seam x = 0.0:
+        let pos = [
+            [-0.04, -0.1, -0.30],
+            [ 0.00, -0.1, -0.30],
+            [ 0.00, -0.1, -0.25],
+            [ 0.04, -0.1, -0.30],
+        ];
+        let nrm = [[0.0, -1.0, 0.0]; 4];
+        let tris = [[0u32, 1, 2], [1, 3, 2]];
+        let proj = project_tris_onto_vanilla_grid_warped(&tris, false, &pos, &nrm, &grid, SEAM_SPLIT_UV_TOL, None);
+        assert!(proj.seam_splits >= 2, "must split shared vertices on UV1 seam even when UV0 is continuous");
+        // Verify neither triangle stretches UV1 across the 0.16 <-> 0.84 seam!
+        for t in proj.local_indices.chunks_exact(3) {
+            let u0 = proj.uv1s[t[0] as usize][0];
+            let u1 = proj.uv1s[t[1] as usize][0];
+            let u2 = proj.uv1s[t[2] as usize][0];
+            let span = u0.max(u1).max(u2) - u0.min(u1).min(u2);
+            assert!(span < 0.25, "UV1 tattoo stretched across seam: [{u0:.2}, {u1:.2}, {u2:.2}]");
+        }
     }
 }

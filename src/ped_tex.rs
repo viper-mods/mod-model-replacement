@@ -594,6 +594,33 @@ pub(crate) const fn mat_hook_target_behavior(
     (borrow, strip_mat_tex, strip_comp_buf)
 }
 
+/// Spinlock serializing the temporary zero -> `orig(...)` -> restore of `*(dh + 0x5C0) + comp * 0x80 + 0x30`
+/// in `mat_hook`. RAGE9 submits shadow & GBuffer draw lists concurrently across render worker threads;
+/// without this lock, a second worker thread entering `mat_hook` while the first is inside `orig`
+/// would read `[0, 0, 0]` as `saved` and permanently wipe the ped's material texture pointers even
+/// after restoring back to the vanilla body!
+static MAT_TEX_LOCK: AtomicBool = AtomicBool::new(false);
+
+struct MatTexLockGuard;
+impl MatTexLockGuard {
+    #[inline]
+    fn acquire() -> Self {
+        while MAT_TEX_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for MatTexLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        MAT_TEX_LOCK.store(false, Ordering::Release);
+    }
+}
+
 /// Test switch `strip_tattoos` (default on): while a custom model or body pack piece draws,
 /// empties the material block's three clothing-contact/overlay texture references (`+0x30/+0x38/+0x40`)
 /// and (unless [`PACK_MAT_FLAG_PRESERVE_COMP_BUF`] is set on a `Vanilla Skin (Hybrid)` host) binds
@@ -1049,8 +1076,19 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
                 };
                 // Always empty the material block's three texture references (`+0x30/+0x38/+0x40`,
                 // clothing-contact AO/dirt/shadow maps) when `strip_mat_tex` is set so legs/hands
-                // never get dark blotches.
-                let mat_tex = if strip_mat_tex { mat_block_textures(use_dh, use_comp) } else { None };
+                // never get dark blotches. Guarded by `MAT_TEX_LOCK` so concurrent RAGE9 render
+                // worker threads can NEVER read `[0, 0, 0]` as `saved` and permanently wipe the
+                // ped's live material textures (even on vanilla body after restore)!
+                let _mat_lock = if strip_mat_tex {
+                    Some(MatTexLockGuard::acquire())
+                } else {
+                    None
+                };
+                let mat_tex = if strip_mat_tex {
+                    mat_block_textures(use_dh, use_comp).filter(|&(_, saved)| saved != [0; 3])
+                } else {
+                    None
+                };
                 if let Some((at, _)) = mat_tex {
                     unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], [0; 3]) };
                 }
@@ -1067,6 +1105,7 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
                 if let Some((at, saved)) = mat_tex {
                     unsafe { core::ptr::write_unaligned(at as *mut [usize; 3], saved) };
                 }
+                drop(_mat_lock);
                 // Always clear RAGE9's global `0x822F6C34` clothing-underneath cutout/AO mask
                 // (`*(dh + 0x5C0) + comp * 0x80 + 0x08`) via `sub_144E2F670(NULL)`.
                 if base != 0 {
