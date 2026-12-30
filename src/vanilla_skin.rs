@@ -255,6 +255,97 @@ pub fn patch_vb_extra_uv_channels(
     (patch_ch(29, uv1s), patch_ch(30, uv2s))
 }
 
+/// Exact Rockstar `ch24.b` (`COLOR0.b`) constant observed across 100% of live GTA VI
+/// `ped_standard_skin` / `ped_standard_head` vertex buffers (`0x10 = 16`, vs `0xFF` in
+/// `build_native_vb`'s default `[255, 255, 255, 255]`).
+pub const RAGE9_SKIN_CH24_B: u8 = 16;
+
+/// Neutral open-skin `ch25.a` (`COLOR1.a`, baked cavity/crease AO) for clothing-free
+/// `Vanilla Skin (Hybrid)` meshes — eliminates BOTH `build_native_vb`'s `[255, 255, 255, 0]`
+/// minimum-cavity darkness AND clothed vanilla ped waistband/shirt AO shadows!
+pub const RAGE9_NUDE_HYBRID_CH25_ALPHA: u8 = 160;
+
+/// Synthesizes a clean, clothing-free Rockstar `ch24` (`COLOR0`, `R8G8B8A8_UNORM`) vertex color
+/// from bind-space position `[x, y, z]` matching live GTA VI `ped_standard_skin` (`comp[10]`/`comp[2]`):
+/// - `r == g`: smooth vertical ground-proximity curve (`43` neck → `58` chest/arms → `55` forearms/hands
+///   → `92` waist/pelvis → `97` shins → `140` ankles → `185` feet), continuous across the waist split
+///   and 100% free of clothed waistband/shirt shadows.
+/// - `b = 16` (`0x10`), `a = 255` (`0xFF`).
+///
+/// Prevents RAGE9's preserved `0x2737F80B` (`dh + 0x880`) dirt/mud/overlay layers from being
+/// over-amplified 5×–16× by `build_native_vb`'s saturated `[255, 255, 255, 255]` default on
+/// forearms, hands, and shins!
+#[inline]
+pub fn synthesize_nude_rage9_ch24(pos_bind: [f32; 3]) -> [u8; 4] {
+    // Anchor knots `(z_m, rg_val)` measured directly from live GTA VI `ped_standard_skin` VBs
+    // (head=29, neck=43, chest=58, waist/pelvis=92, thigh=94, shin=97, ankle=140, foot=185).
+    const KNOTS: [(f32, f32); 7] = [
+        (0.42, 43.0),
+        (0.25, 58.0),
+        (-0.05, 92.0),
+        (-0.45, 94.0),
+        (-0.78, 97.0),
+        (-0.88, 140.0),
+        (-0.96, 185.0),
+    ];
+    let z = pos_bind[2];
+    let mut rg = if !z.is_finite() {
+        60.0
+    } else if z >= KNOTS[0].0 {
+        KNOTS[0].1
+    } else if z <= KNOTS[KNOTS.len() - 1].0 {
+        KNOTS[KNOTS.len() - 1].1
+    } else {
+        let mut v = 60.0;
+        for w in KNOTS.windows(2) {
+            let (z_hi, v_hi) = w[0];
+            let (z_lo, v_lo) = w[1];
+            if z <= z_hi && z >= z_lo {
+                let t = ((z_hi - z) / (z_hi - z_lo).max(1e-5)).clamp(0.0, 1.0);
+                v = v_hi + (v_lo - v_hi) * t;
+                break;
+            }
+        }
+        v
+    };
+    // In A-pose (`z > -0.15`), forearms and hands extend laterally (`|x| > 0.28`) where vanilla
+    // Rockstar `comp[10]` keeps `ch24.rg ≈ 52..55` (never climbing to waist `92` at wrist Z!).
+    let ax = pos_bind[0].abs();
+    if z > -0.20 && ax > 0.26 {
+        let arm_t = ((ax - 0.26) * (1.0 / 0.14)).clamp(0.0, 1.0);
+        rg = rg + (54.0 - rg) * arm_t;
+    }
+    let q = (rg + 0.5).clamp(24.0, 220.0) as u8;
+    [q, q, RAGE9_SKIN_CH24_B, 255]
+}
+
+/// Patches `ch25` (`COLOR1`, `R8G8B8A8_UNORM`) uniformly to `[255, 255, 255, alpha]` in an
+/// already-built RAGE9 SoA vertex buffer so `Vanilla Skin (Hybrid)` carries clean neutral cavity AO
+/// without clothed garment shadows (`ch26` stays `[0, 0, 0, 0]`).
+pub fn patch_vb_ch25_uniform_alpha(
+    vb_bytes: &mut [u8],
+    channel_offsets: &[u32; 52],
+    strides: &[u8; 52],
+    vert_count: usize,
+    alpha: u8,
+) -> usize {
+    let off = channel_offsets[25] as usize;
+    let st = strides[25] as usize;
+    if off < 128 || st != 4 || vert_count == 0 {
+        return 0;
+    }
+    let end = off.saturating_add(vert_count.saturating_mul(4));
+    if end > vb_bytes.len() {
+        return 0;
+    }
+    let px = [255u8, 255, 255, alpha];
+    for i in 0..vert_count {
+        let dst = off + i * 4;
+        vb_bytes[dst..dst + 4].copy_from_slice(&px);
+    }
+    vert_count
+}
+
 /// Header flag bit in `masks.bin` (`VMSK` v1, bytes `6..8`) indicating a male VaM body pack.
 pub const MASK_FLAG_MALE_ANATOMY: u16 = 1 << 2;
 
@@ -5029,6 +5120,42 @@ mod tests {
             let u2 = proj.uv1s[t[2] as usize][0];
             let span = u0.max(u1).max(u2) - u0.min(u1).min(u2);
             assert!(span < 0.25, "UV1 tattoo stretched across seam: [{u0:.2}, {u1:.2}, {u2:.2}]");
+        }
+    }
+
+    #[test]
+    fn synthesize_nude_rage9_ch24_matches_vanilla_ped_skin_curve() {
+        let neck = synthesize_nude_rage9_ch24([0.0, 0.0, 0.43]);
+        let chest = synthesize_nude_rage9_ch24([0.0, -0.10, 0.25]);
+        let hand = synthesize_nude_rage9_ch24([0.55, -0.10, 0.12]);
+        let waist_u = synthesize_nude_rage9_ch24([0.0, -0.10, -0.028]);
+        let waist_l = synthesize_nude_rage9_ch24([0.0, -0.10, -0.030]);
+        let shin = synthesize_nude_rage9_ch24([0.12, -0.05, -0.75]);
+        let foot = synthesize_nude_rage9_ch24([0.14, -0.05, -0.97]);
+        for c in [neck, chest, hand, waist_u, waist_l, shin, foot] {
+            assert_eq!(c[0], c[1], "ch24 R must equal G");
+            assert_eq!(c[2], RAGE9_SKIN_CH24_B, "ch24 B must be exact Rockstar 0x10 (16)");
+            assert_eq!(c[3], 255, "ch24 A must be 255");
+        }
+        assert_eq!(neck[0], 43);
+        assert_eq!(chest[0], 58);
+        assert!((50..=58).contains(&hand[0]), "hand ch24.rg={} should match vanilla ~51..55", hand[0]);
+        assert!((waist_u[0] as i32 - waist_l[0] as i32).abs() <= 1, "waist split must be seamless");
+        assert!((92..=102).contains(&shin[0]), "shin ch24.rg={} should match vanilla ~95..97", shin[0]);
+        assert_eq!(foot[0], 185);
+    }
+
+    #[test]
+    fn patch_vb_ch25_uniform_alpha_writes_clean_open_skin_ao() {
+        let mut vb = vec![0u8; 256];
+        let mut offs = [0u32; 52];
+        let mut strides = [0u8; 52];
+        offs[25] = 144;
+        strides[25] = 4;
+        let written = patch_vb_ch25_uniform_alpha(&mut vb, &offs, &strides, 8, RAGE9_NUDE_HYBRID_CH25_ALPHA);
+        assert_eq!(written, 8);
+        for i in 0..8 {
+            assert_eq!(&vb[144 + i * 4..144 + (i + 1) * 4], &[255, 255, 255, RAGE9_NUDE_HYBRID_CH25_ALPHA]);
         }
     }
 }

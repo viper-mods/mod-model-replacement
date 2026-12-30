@@ -83,6 +83,7 @@ mod tex_atlas;
 mod tex_decode;
 mod clothing_fit;
 mod vanilla_skin;
+mod vanilla_weights;
 
 /// Times one step of the frame callback into phase `$i` (`live_ptrs::PHASE_US`).
 macro_rules! ph {
@@ -107,7 +108,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.5.6";
+pub const MOD_VERSION: &str = "0.5.7-beta.9";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -5860,6 +5861,21 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
             flag.store(b, core::sync::atomic::Ordering::Relaxed);
             body_packs::set_tex_debug(None, None);
         }
+    }
+    if let Some(b) = get_bool("bp_hybrid_nude_cpv") {
+        let prev = body_packs::AB_HYBRID_NUDE_CPV.swap(b, core::sync::atomic::Ordering::Relaxed);
+        if prev != b {
+            s.body_packs.set_skin_mode_and_reapply(vanilla_skin::current_skin_mode());
+        }
+    }
+    if let Some(b) = get_bool("bp_vanilla_joint_weights") {
+        let prev = body_packs::AB_VANILLA_JOINT_WEIGHTS.swap(b, core::sync::atomic::Ordering::Relaxed);
+        if prev != b {
+            s.body_packs.set_skin_mode_and_reapply(vanilla_skin::current_skin_mode());
+        }
+    }
+    if let Some(b) = get_bool("bp_hybrid_preserve_comp_buf") {
+        ped_tex::HYBRID_PRESERVE_COMP_BUF.store(b, core::sync::atomic::Ordering::Relaxed);
     }
     if let Some(raw_mode) = get("bp_skin_mode") {
         let raw_mode = raw_mode.trim().trim_matches('"');

@@ -1841,7 +1841,7 @@ pub(crate) fn filter_skeleton_weights<F: Fn(u32) -> bool>(
 /// Supports 4-bone (`ch16`/`ch20`) and optional 8-bone (`ch17`/`ch21`) RAGE9 SoA layouts,
 /// normalizing the top-4 resolved `(bone_id, weight)` pairs to sum to `1.0`.
 #[allow(clippy::too_many_arguments)]
-fn decode_retail_vert_weights(
+fn decode_retail_vert_weights_8(
     vb_cpu: usize,
     off16: usize,
     st16: u8,
@@ -1853,7 +1853,7 @@ fn decode_retail_vert_weights(
     st21: u8,
     vi: usize,
     pal_bone_ids: &[u32],
-) -> Option<[(u32, f32); 4]> {
+) -> Option<[(u32, f32); 8]> {
     if !plausible(vb_cpu) || pal_bone_ids.is_empty() {
         return None;
     }
@@ -1895,38 +1895,51 @@ fn decode_retail_vert_weights(
     };
     let raw_w0 = read_w4(off16, st16)?;
     let raw_j0 = read_j4(off20, st20)?;
-    let mut acc: Vec<(u32, f32)> = Vec::with_capacity(8);
-    let mut push4 = |rw: [f32; 4], rj: [usize; 4]| {
-        for k in 0..4 {
-            let w = rw[k];
-            if w > 1e-4 && w.is_finite() {
-                if let Some(&bid) = pal_bone_ids.get(rj[k]) {
-                    if bid != 0 {
-                        if let Some(s) = acc.iter_mut().find(|s| s.0 == bid) {
-                            s.1 += w;
-                        } else {
-                            acc.push((bid, w));
-                        }
-                    }
-                }
-            }
-        }
+    let (raw_w1, raw_j1) = if st17 > 0 && st21 > 0 && off17 != 0 && off21 != 0 {
+        (read_w4(off17, st17), read_j4(off21, st21))
+    } else {
+        (None, None)
     };
-    push4(raw_w0, raw_j0);
-    if st17 > 0 && st21 > 0 && off17 != 0 && off21 != 0 {
-        if let (Some(rw1), Some(rj1)) = (read_w4(off17, st17), read_j4(off21, st21)) {
-            push4(rw1, rj1);
-        }
-    }
-    if acc.is_empty() {
-        return None;
-    }
-    acc.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
+    crate::vanilla_weights::combine_retail_vert_weights_8(
+        raw_w0,
+        raw_j0,
+        raw_w1,
+        raw_j1,
+        pal_bone_ids,
+    )
+}
+
+fn decode_retail_vert_weights(
+    vb_cpu: usize,
+    off16: usize,
+    st16: u8,
+    off20: usize,
+    st20: u8,
+    off17: usize,
+    st17: u8,
+    off21: usize,
+    st21: u8,
+    vi: usize,
+    pal_bone_ids: &[u32],
+) -> Option<[(u32, f32); 4]> {
+    let w8 = decode_retail_vert_weights_8(
+        vb_cpu,
+        off16,
+        st16,
+        off20,
+        st20,
+        off17,
+        st17,
+        off21,
+        st21,
+        vi,
+        pal_bone_ids,
+    )?;
     let mut out = [(0u32, 0.0f32); 4];
     let mut sum = 0.0f32;
-    for (k, &(bid, w)) in acc.iter().take(4).enumerate() {
-        out[k] = (bid, w);
-        sum += w;
+    for k in 0..4 {
+        out[k] = w8[k];
+        sum += w8[k].1;
     }
     if sum <= 1e-4 {
         return None;
@@ -4327,6 +4340,8 @@ struct BodyPackBuildKey {
     wear_vanilla_clothing: bool,
     clothing_sig: u64,
     genital_rig_enabled: bool,
+    nude_hybrid_cpv: bool,
+    vanilla_joint_weights_8: bool,
     host_sigs: Vec<HostBuildSig>,
 }
 
@@ -7477,6 +7492,8 @@ fn install_pack_on_ped(
         wear_vanilla_clothing,
         clothing_sig,
         genital_rig_enabled,
+        nude_hybrid_cpv: AB_HYBRID_NUDE_CPV.load(core::sync::atomic::Ordering::Relaxed),
+        vanilla_joint_weights_8: AB_VANILLA_JOINT_WEIGHTS.load(core::sync::atomic::Ordering::Relaxed),
         host_sigs: cands
             .iter()
             .map(|c| {
@@ -7951,7 +7968,7 @@ fn install_pack_on_ped(
                                         }
                                         if !joint_ids.contains(&Some(bid))
                                             && extra_bones_added < 64
-                                            && asset_bone_ids.len() < 250
+                                            && asset_bone_ids.len() < 512
                                         {
                                             if let Some(bi) = skeleton_bone_index(skel, bid) {
                                                 let bi_u = bi as usize;
@@ -8110,6 +8127,7 @@ fn install_pack_on_ped(
         }
     }
 
+    let num_cands = cands.len();
     let assign_groups_priority = |budget: &[usize]| -> Option<Vec<usize>> {
         let mut left = budget.to_vec();
         let mut tri_host = vec![usize::MAX; tri_count];
@@ -8118,7 +8136,7 @@ fn install_pack_on_ped(
 
         for g in order {
             let tris = &groups[g];
-            let mut by_pref: Vec<usize> = (0..cands.len()).filter(|&h| left[h] > 0).collect();
+            let mut by_pref: Vec<usize> = (0..num_cands).filter(|&h| left[h] > 0).collect();
             by_pref.sort_by(|&a, &b| {
                 let ca = group_cost[g][a];
                 let cb = group_cost[g][b];
@@ -9806,6 +9824,267 @@ fn install_pack_on_ped(
             }
         }
     }
+
+    // Live 8-bone Rockstar `BM_*`/`MH_*`/`RB_*` vanilla body weight transfer (one-shot install time,
+    // 0 us/frame runtime cost!): samples the target ped's own vanilla skin components (all 8 lanes
+    // `ch16+ch17`/`ch20+ch21`) and projects them via normal-aware closest-triangle barycentric
+    // interpolation onto shoulders, armpits, deltoids, arms, hips, pelvis, butt, and thighs while
+    // preserving neck_weld, 30-bone hands/fingers, feet/toes, 18-bone genital_rig (`2.5 cm` groin
+    // blend), and VaM's fitted `SEC_*_Breast` secondary-motion share.
+    let mut wsorted8: Vec<([f32; 8], [u16; 8])> = if AB_VANILLA_JOINT_WEIGHTS
+        .load(core::sync::atomic::Ordering::Relaxed)
+    {
+        let mut van_samples: Vec<crate::vanilla_weights::VanillaWeightSample> = Vec::new();
+        let mut van_tris: Vec<[u32; 3]> = Vec::new();
+        for cand in &cands {
+            if !cand.has_skin || cand.stock_pal.is_empty() || !plausible(cand.gd.vb_gpu_addr) {
+                continue;
+            }
+            let Some(tpl) = (unsafe { SoaTemplate::from_live(cand.gd.vdecl, cand.gd.vb) }) else {
+                continue;
+            };
+            let off0 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS).unwrap_or(0) as usize;
+            let off4 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 4 * 4).unwrap_or(0) as usize;
+            let off16 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 16 * 4).unwrap_or(0) as usize;
+            let off17 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 17 * 4).unwrap_or(0) as usize;
+            let off20 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 20 * 4).unwrap_or(0) as usize;
+            let off21 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 21 * 4).unwrap_or(0) as usize;
+            let off26 = try_read::<u32>(cand.vcl + nm::VCL_OFFSETS + 26 * 4).unwrap_or(0) as usize;
+            let st4 = tpl.strides[4];
+            let fmt4 = tpl.formats[4];
+            let st16 = tpl.strides[16];
+            let st17 = tpl.strides[17];
+            let st20 = cand.st20;
+            let st21 = tpl.strides[21];
+            let st26 = tpl.strides[26];
+            let vc = (try_read::<u32>(cand.vcl + nm::VCL_VERT_COUNT).unwrap_or(0) >> 10) as usize;
+            let vn = vc.min(32768);
+            if vn < 16
+                || st16 == 0
+                || st20 == 0
+                || !readable(cand.gd.vb_gpu_addr, off0 + vn * 8)
+                || !readable(cand.gd.vb_gpu_addr, off16 + vn * (st16 as usize))
+                || !readable(cand.gd.vb_gpu_addr, off20 + vn * (st20 as usize))
+            {
+                continue;
+            }
+            let can_nrm = st4 == 4
+                && (fmt4 == 41 || fmt4 == 24)
+                && off4 >= 128
+                && readable(cand.gd.vb_gpu_addr, off4 + vn * 4);
+            let can_zone = st26 == 4
+                && off26 >= 128
+                && readable(cand.gd.vb_gpu_addr, off26 + vn * 4);
+            let has_8 = st17 > 0
+                && st21 > 0
+                && off17 >= 128
+                && off21 >= 128
+                && readable(cand.gd.vb_gpu_addr, off17 + vn * (st17 as usize))
+                && readable(cand.gd.vb_gpu_addr, off21 + vn * (st21 as usize));
+            let axis_sel = tpl.header_u32[27];
+            let lo = [
+                f32::from_bits(tpl.header_u32[24]),
+                f32::from_bits(tpl.header_u32[25]),
+                f32::from_bits(tpl.header_u32[26]),
+            ];
+            let sc = [
+                f32::from_bits(tpl.header_u32[28]),
+                f32::from_bits(tpl.header_u32[29]),
+                f32::from_bits(tpl.header_u32[30]),
+            ];
+
+            let mut local_to_global: Vec<u32> = vec![u32::MAX; vn];
+            for vi in 0..vn {
+                if can_zone {
+                    if let Some(zb) = try_read::<[u8; 4]>(cand.gd.vb_gpu_addr + off26 + vi * 4) {
+                        if zb[1] == crate::vanilla_skin::RAGE9_HIDDEN_WAIST_SKIRT_ZONE {
+                            continue;
+                        }
+                    }
+                }
+                let Some(w0) = try_read::<u32>(cand.gd.vb_gpu_addr + off0 + vi * 8) else {
+                    continue;
+                };
+                let Some(w1) = try_read::<u32>(cand.gd.vb_gpu_addr + off0 + vi * 8 + 4) else {
+                    continue;
+                };
+                let bp = crate::vanilla_skin::decode_rage9_position_bind(w0, w1, lo, sc, axis_sel);
+                if !bp[0].is_finite() || !bp[1].is_finite() || !bp[2].is_finite() {
+                    continue;
+                }
+                let Some(weights) = decode_retail_vert_weights_8(
+                    cand.gd.vb_gpu_addr,
+                    off16,
+                    st16,
+                    off20,
+                    st20,
+                    if has_8 { off17 } else { 0 },
+                    if has_8 { st17 } else { 0 },
+                    if has_8 { off21 } else { 0 },
+                    if has_8 { st21 } else { 0 },
+                    vi,
+                    &cand.stock_pal,
+                ) else {
+                    continue;
+                };
+                let nrm = if can_nrm {
+                    try_read::<u32>(cand.gd.vb_gpu_addr + off4 + vi * 4)
+                        .and_then(|w| decode_packed_normal_frame(w, fmt4))
+                        .unwrap_or([0.0; 3])
+                } else {
+                    [0.0; 3]
+                };
+                let gi = van_samples.len() as u32;
+                local_to_global[vi] = gi;
+                van_samples.push(crate::vanilla_weights::VanillaWeightSample {
+                    pos: bp,
+                    nrm,
+                    weights,
+                });
+            }
+
+            let md_cpu = try_read::<usize>(cand.gd.meshlet_buf + nm::SGA_BUF_CPU_PTR).unwrap_or(0);
+            let md_wcnt = try_read::<u32>(cand.gd.meshlet_buf + nm::SGA_BUF_ELEM_COUNT).unwrap_or(0) as usize;
+            if plausible(md_cpu)
+                && md_wcnt > 0
+                && md_wcnt <= 4_000_000
+                && readable(md_cpu, md_wcnt * 4)
+            {
+                let words = unsafe { core::slice::from_raw_parts(md_cpu as *const u32, md_wcnt) };
+                for t in decode_meshlet_tris(words, vn) {
+                    let g0 = local_to_global[t[0] as usize];
+                    let g1 = local_to_global[t[1] as usize];
+                    let g2 = local_to_global[t[2] as usize];
+                    if g0 != u32::MAX && g1 != u32::MAX && g2 != u32::MAX {
+                        van_tris.push([g0, g1, g2]);
+                    }
+                }
+            }
+        }
+
+        if van_samples.len() >= 16 {
+            let surf = crate::vanilla_weights::VanillaWeightSurface::build(van_samples, van_tris);
+            let mut is_genital_vert = vec![false; pos_bind.len()];
+            const GEN_BITS: u8 = crate::soft_surface::REGION_LABIA_MAJORA
+                | crate::soft_surface::REGION_LABIA_MINORA
+                | crate::soft_surface::REGION_VAGINA_CANAL
+                | crate::soft_surface::REGION_ANUS;
+            for (vi, &sm) in full_soft_masks.iter().enumerate() {
+                if (sm & GEN_BITS) != 0 {
+                    is_genital_vert[vi] = true;
+                }
+            }
+            for (ti, t) in work_indices.chunks_exact(3).enumerate() {
+                if detail_tri_flags.get(ti).copied().unwrap_or(false) {
+                    for &v in t {
+                        if let Some(slot) = is_genital_vert.get_mut(v as usize) {
+                            *slot = true;
+                        }
+                    }
+                }
+            }
+            if is_male_target {
+                for (vi, &(ws, js)) in wsorted.iter().enumerate() {
+                    for k in 0..4 {
+                        if ws[k] > 0.01 {
+                            let bid = asset_bone_ids.get(js[k] as usize).copied().unwrap_or(0);
+                            if is_male_genital_bone_id(bid) {
+                                is_genital_vert[vi] = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let bind_pos_of = |bid: u32| -> Option<[f32; 3]> {
+                let bi = skeleton_bone_index(skel, bid)? as usize;
+                binds.get(bi).copied().flatten()
+            };
+            let lm = crate::vanilla_weights::JointTransferLandmarks {
+                pelvis_z: pelvis_pos_soft[2],
+                neck_z: bind_pos_of(nm::BONE_NECK0).map(|p| p[2]),
+                l_forearm: bind_pos_of(nm::BONE_L_FOREARM),
+                l_hand: bind_pos_of(nm::BONE_L_HAND),
+                r_forearm: bind_pos_of(nm::BONE_R_FOREARM),
+                r_hand: bind_pos_of(nm::BONE_R_HAND),
+                l_foot_z: bind_pos_of(nm::BONE_L_FOOT).map(|p| p[2]),
+                r_foot_z: bind_pos_of(nm::BONE_R_FOOT).map(|p| p[2]),
+                lock_breasts_to_spine: chest_garment_lacks_breast_bones && !is_male_target,
+                is_male_target,
+            };
+            let prev_bones = asset_bone_ids.len();
+            let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
+            let (out8, st) = crate::vanilla_weights::transfer_vanilla_body_weights_8(
+                &pos_bind,
+                proj_nrms,
+                &wsorted,
+                &full_soft_masks,
+                &is_genital_vert,
+                &surf,
+                &lm,
+                &mut asset_bone_ids,
+                512,
+                |bid| skeleton_bone_index(skel, bid).is_some(),
+            );
+            if asset_bone_ids.len() > prev_bones {
+                for &bid in &asset_bone_ids[prev_bones..] {
+                    let bi = skeleton_bone_index(skel, bid).map(|b| b as usize);
+                    joint_ids.push(Some(bid));
+                    targets.push(bi);
+                }
+                for cand in &mut cands {
+                    let (m, _) = map_to_palette(skel, &cand.stock_pal, &targets, &parents, &binds);
+                    let c: Vec<f32> = targets
+                        .iter()
+                        .map(|t| map_to_palette(skel, &cand.stock_pal, core::slice::from_ref(t), &parents, &binds).1)
+                        .collect();
+                    cand.map = m;
+                    cand.cost = c;
+                }
+            }
+            for (vi, &(w8, j8)) in out8.iter().enumerate() {
+                let s4 = (w8[0] + w8[1] + w8[2] + w8[3]).max(1e-5);
+                wsorted[vi] = (
+                    [w8[0] / s4, w8[1] / s4, w8[2] / s4, w8[3] / s4],
+                    [j8[0], j8[1], j8[2], j8[3]],
+                );
+            }
+            viper::log!(
+                "body_packs: vanilla_weights_8: sampled {}v/{}t -> transferred {}/{}v (full={}, 8-bone={}, breast_sec={}, groin_kept={}, +{} live bones)",
+                surf.sample_count(),
+                surf.tri_count(),
+                st.vertices_transferred,
+                pos_bind.len(),
+                st.vertices_full_vanilla,
+                st.vertices_8bone,
+                st.breast_sec_preserved,
+                st.groin_protected,
+                st.extra_bones_added,
+            );
+            out8
+        } else {
+            wsorted
+                .iter()
+                .map(|&(w4, j4)| {
+                    (
+                        [w4[0], w4[1], w4[2], w4[3], 0.0, 0.0, 0.0, 0.0],
+                        [j4[0], j4[1], j4[2], j4[3], j4[0], j4[0], j4[0], j4[0]],
+                    )
+                })
+                .collect()
+        }
+    } else {
+        wsorted
+            .iter()
+            .map(|&(w4, j4)| {
+                (
+                    [w4[0], w4[1], w4[2], w4[3], 0.0, 0.0, 0.0, 0.0],
+                    [j4[0], j4[1], j4[2], j4[3], j4[0], j4[0], j4[0], j4[0]],
+                )
+            })
+            .collect()
+    };
+    let pre_genital_wsorted = if genital_rig_enabled { wsorted.clone() } else { Vec::new() };
     let genital_rig_res = if genital_rig_enabled {
         // Exclude all VaM body bones AND all bones used by any kept non-body component
         // (head, eyes, hair, teeth, accessories, preserved vanilla garments).
@@ -9863,6 +10142,21 @@ fn install_pack_on_ped(
             &mut wsorted,
         );
         let _added = asset_bone_ids.len().saturating_sub(prev_len);
+        // Sync any vertices re-skinned by `genital_rig` back into `wsorted8`, and keep
+        // `joint_ids`/`targets` aligned with the appended spare bones.
+        for &bid in &asset_bone_ids[prev_len..] {
+            joint_ids.push(Some(bid));
+            targets.push(skeleton_bone_index(skel, bid).map(|b| b as usize));
+        }
+        for (vi, (&cur, &prev)) in wsorted.iter().zip(pre_genital_wsorted.iter()).enumerate() {
+            if cur != prev {
+                let (w4, j4) = cur;
+                wsorted8[vi] = (
+                    [w4[0], w4[1], w4[2], w4[3], 0.0, 0.0, 0.0, 0.0],
+                    [j4[0], j4[1], j4[2], j4[3], j4[0], j4[0], j4[0], j4[0]],
+                );
+            }
+        }
         // Appended spare bone indices exceed `cand.cost.len()`, so `cand.cost.get(ji).unwrap_or(100.0)`
         // automatically treats them as missing from stock palettes (`> 0.15`) and places them into
         // unused slots on `comp[4]`/`comp[5]` via `patch_host_palette_in_place`!
@@ -10001,26 +10295,35 @@ fn install_pack_on_ped(
                 continue;
             }
 
-            // Compute TRUE `stock_pal` worst cost and per-part bone set FIRST:
-            // - If this host's untouched native `stock_pal` already covers every bone cleanly
-            //   (`stock_wc <= 0.15m`), keep `part_merged_pal = None` (ZERO `pmap`/`m_BoneIds` writes!).
-            // - Only when a major bone is genuinely missing (`stock_wc > 0.15m`), patch ONLY those
-            //   missing slots IN PLACE via `patch_host_palette_in_place` so every existing stock
-            //   bone keeps its exact original slot index!
+            // Compute TRUE `stock_pal` worst cost and per-part bone set across ALL 8 weight lanes,
+            // clamping distinct bones to `cand.stock_pal.len().min(255)` so `patch_host_palette_in_place`
+            // never overflows `st20=4` u8 palette indices or triggers `PalPlan::NoRoom`!
+            let max_part_pal = if cand.st20 == 4 {
+                cand.stock_pal.len().min(255)
+            } else {
+                cand.stock_pal.len()
+            };
+            let (part_w8, part_needed, pruned_bones) =
+                crate::vanilla_weights::prune_part_weights_to_palette_budget(
+                    &order,
+                    &wsorted8,
+                    &asset_bone_ids,
+                    max_part_pal,
+                );
+            if pruned_bones > 0 {
+                viper::log!(
+                    "body_packs:   comp[{}] pruned {pruned_bones} low-weight tail bone(s) to fit palette budget ({} <= {max_part_pal})",
+                    cand.idx,
+                    part_needed.len(),
+                );
+            }
             let mut stock_wc = 0.0f32;
-            let mut part_needed: Vec<u32> = Vec::new();
             let mut bone_counts: BTreeMap<usize, usize> = BTreeMap::new();
-            for &ov in &order {
-                let (ws, js) = wsorted[ov as usize];
+            for &(ws, js) in &part_w8 {
                 *bone_counts.entry(js[0] as usize).or_insert(0) += 1;
-                for k in 0..4 {
-                    if ws[k] > 0.0 {
+                for k in 0..8 {
+                    if ws[k] > 1e-4 {
                         stock_wc = stock_wc.max(cand.cost.get(js[k] as usize).copied().unwrap_or(100.0));
-                        if let Some(&bid) = asset_bone_ids.get(js[k] as usize) {
-                            if !part_needed.contains(&bid) {
-                                part_needed.push(bid);
-                            }
-                        }
                     }
                 }
             }
@@ -10048,10 +10351,9 @@ fn install_pack_on_ped(
             let part_merged_pal = if !cand.pmaps.is_empty() && cand.pal_writable {
                 // Bones at the stock slots this part's vertices use when it keeps the stock palette.
                 let mut stock_used: Vec<u32> = Vec::new();
-                for &ov in &order {
-                    let (ws, js) = wsorted[ov as usize];
-                    for k in 0..4 {
-                        if ws[k] > 0.0 {
+                for &(ws, js) in &part_w8 {
+                    for k in 0..8 {
+                        if ws[k] > 1e-4 {
                             let slot = cand.map.get(js[k] as usize).copied().unwrap_or(0) as usize;
                             if let Some(&bid) = cand.stock_pal.get(slot) {
                                 if !stock_used.contains(&bid) {
@@ -10102,10 +10404,9 @@ fn install_pack_on_ped(
 
             let eff_pal: &[u32] = part_merged_pal.as_deref().unwrap_or(&cand.stock_pal);
             let mut slot_bones: Vec<(usize, u16)> = Vec::new();
-            for &ov in &order {
-                let (ws, js) = wsorted[ov as usize];
-                for k in 0..4 {
-                    if ws[k] > 0.0 {
+            for &(ws, js) in &part_w8 {
+                for k in 0..8 {
+                    if ws[k] > 1e-4 {
                         let slot = part_joint_map.get(js[k] as usize).copied().unwrap_or(0) as usize;
                         if slot < eff_pal.len() && !slot_bones.iter().any(|&(s, _)| s == slot) {
                             let bi = skeleton_bone_index(skel, eff_pal[slot]).unwrap_or(0) as u16;
@@ -10126,14 +10427,32 @@ fn install_pack_on_ped(
                     .map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0]))
                     .collect()
             };
-            let p_col: Vec<[u8; 4]> = order
+            let use_nude_hybrid_cpv = is_vanilla_part
+                && AB_HYBRID_NUDE_CPV.load(core::sync::atomic::Ordering::Relaxed);
+            let p_col: Vec<[u8; 4]> = if use_nude_hybrid_cpv {
+                order
+                    .iter()
+                    .map(|i| crate::vanilla_skin::synthesize_nude_rage9_ch24(pos_bind[sub(i)]))
+                    .collect()
+            } else {
+                order
+                    .iter()
+                    .map(|i| asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255]))
+                    .collect()
+            };
+            let p_w: Vec<[f32; 4]> = part_w8
                 .iter()
-                .map(|i| asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255]))
+                .map(|&(w8, _)| {
+                    let s4 = (w8[0] + w8[1] + w8[2] + w8[3]).max(1e-5);
+                    [w8[0] / s4, w8[1] / s4, w8[2] / s4, w8[3] / s4]
+                })
                 .collect();
-            let p_w: Vec<[f32; 4]> = order.iter().map(|i| wsorted[sub(i)].0).collect();
-            let p_idx: Vec<[u16; 4]> = order
+            let p_idx: Vec<[u16; 4]> = part_w8
                 .iter()
-                .map(|i| wsorted[sub(i)].1.map(|j| part_joint_map.get(j as usize).copied().unwrap_or(0)))
+                .map(|&(_, j8)| {
+                    [j8[0], j8[1], j8[2], j8[3]]
+                        .map(|j| part_joint_map.get(j as usize).copied().unwrap_or(0))
+                })
                 .collect();
 
             let Some(tpl) = (unsafe { SoaTemplate::from_live(cand.gd.vdecl, cand.gd.vb) }) else {
@@ -10146,6 +10465,21 @@ fn install_pack_on_ped(
                 overflow = true;
                 continue;
             };
+            if tpl.strides[17] == 4 && (tpl.strides[21] == 4 || tpl.strides[21] == 16) {
+                let p_w8_only: Vec<[f32; 8]> = part_w8.iter().map(|&(w8, _)| w8).collect();
+                let p_idx8_only: Vec<[u16; 8]> = part_w8
+                    .iter()
+                    .map(|&(_, j8)| j8.map(|j| part_joint_map.get(j as usize).copied().unwrap_or(0)))
+                    .collect();
+                let _ = crate::vanilla_weights::patch_vb_8_weights(
+                    &mut vb.bytes,
+                    &vb.channel_offsets,
+                    &tpl.strides,
+                    &p_w8_only,
+                    &p_idx8_only,
+                    eff_pal.len(),
+                );
+            }
             if let (Some(uv1s), Some(uv2s)) = (projected_uv1s.as_deref(), projected_uv2s.as_deref()) {
                 let uv_scale = f32::from_bits(tpl.header_u32[31]);
                 let _ = crate::vanilla_skin::patch_vb_extra_uv_channels(
@@ -10156,6 +10490,15 @@ fn install_pack_on_ped(
                     uv_scale,
                     uv1s,
                     uv2s,
+                );
+            }
+            if use_nude_hybrid_cpv {
+                let _ = crate::vanilla_skin::patch_vb_ch25_uniform_alpha(
+                    &mut vb.bytes,
+                    &vb.channel_offsets,
+                    &tpl.strides,
+                    order.len(),
+                    crate::vanilla_skin::RAGE9_NUDE_HYBRID_CH25_ALPHA,
                 );
             }
             let mut packed = asset.clone();
@@ -11349,10 +11692,40 @@ fn install_pack_on_ped(
                     }
                 }
             }
+            let mut buf880_diag = String::new();
+            let buf_ptr = dh_880[0] as usize;
+            let buf_cnt = ((dh_880[1] >> 32) as usize).min(64);
+            let buf_stride = (dh_880[1] & 0xFFFF_FFFF) as usize;
+            if plausible(buf_ptr) && buf_cnt > 0 && (16..=256).contains(&buf_stride) {
+                let mut shown = 0usize;
+                let mut non_zero = 0usize;
+                for ei in 0..buf_cnt {
+                    let ea = buf_ptr + ei * buf_stride;
+                    if !readable(ea, 16) {
+                        break;
+                    }
+                    let w = try_read::<[u32; 4]>(ea).unwrap_or([0; 4]);
+                    if w != [0; 4] {
+                        non_zero += 1;
+                        if shown < 3 {
+                            buf880_diag.push_str(&format!(
+                                " e[{ei}]=({:#x},{:#x},{:#x},{:#x})",
+                                w[0], w[1], w[2], w[3]
+                            ));
+                            shown += 1;
+                        }
+                    }
+                }
+                if non_zero > 0 {
+                    buf880_diag = format!(" nz={non_zero}/{buf_cnt}{buf880_diag}");
+                }
+            }
             viper::log!(
-                "body_packs:   hybrid native tattoo/damage diag: dh+0x880=[{:#x},{:#x}] {}",
+                "body_packs:   hybrid native tattoo/damage diag: dh+0x880=[{:#x},{:#x}]{} nude_cpv={} {}",
                 dh_880[0],
                 dh_880[1],
+                buf880_diag,
+                AB_HYBRID_NUDE_CPV.load(core::sync::atomic::Ordering::Relaxed),
                 mt_diag.join(" ")
             );
         }
@@ -11837,6 +12210,10 @@ use crate::skin_probe::SKIN_ONLY_HASHES;
 ///   without pale double-gamma wash-out!).
 /// - `bp_skin_maps_from_head` (default false): test switch to borrow retail head skin-only slots.
 pub static AB_LINEAR_DIFFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Synthesize clean, clothing-free Rockstar nude `ch24`/`ch25` vertex colors on `Vanilla Skin (Hybrid)`
+/// hosts (default `true`; live-toggleable via `bp_hybrid_nude_cpv` for A/B verification).
+pub static AB_HYBRID_NUDE_CPV: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+pub static AB_VANILLA_JOINT_WEIGHTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 pub static AB_SKIN_MAPS_FROM_HEAD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Linear-space Head-to-Body Skin Tone Match presets (`Body Packs` menu & `bp_skin_tone`).
@@ -16194,6 +16571,8 @@ mod tests {
             wear_vanilla_clothing: true,
             clothing_sig: 0xdead_beef,
             genital_rig_enabled: false,
+            nude_hybrid_cpv: true,
+            vanilla_joint_weights_8: true,
             host_sigs: vec![host_a.clone(), host_b.clone()],
         };
         // Hair/accessory inserted at comp[0] shifts [6,4,5,8] -> [7,5,6,9], but HostBuildSigs stay identical:
@@ -16205,6 +16584,8 @@ mod tests {
             wear_vanilla_clothing: true,
             clothing_sig: 0xdead_beef,
             genital_rig_enabled: false,
+            nude_hybrid_cpv: true,
+            vanilla_joint_weights_8: true,
             host_sigs: vec![host_a.clone(), host_b.clone()],
         };
         assert_eq!(key_before_hair, key_after_hair);
