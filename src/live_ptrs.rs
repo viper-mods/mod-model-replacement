@@ -115,17 +115,33 @@ fn rc_query_flags(addr: usize, len: usize) -> Option<usize> {
     if let Some(flags) = rc_lookup(addr, len) {
         return Some(flags);
     }
-    RC_VQ_CALLS.fetch_add(1, Relaxed);
-    let r = viper_rt::sys::query(addr)?;
-    let rd_ok = r.readable();
-    let wr_ok = r.writable();
-    rc_insert(r.base, r.size, rd_ok, wr_ok);
     let end = addr.checked_add(len)?;
-    if addr >= r.base && end <= r.base.saturating_add(r.size) {
-        Some((rd_ok as usize) | ((wr_ok as usize) << 1))
-    } else {
-        None
+    let mut cur = addr;
+    let mut combined = 3usize;
+    let mut steps = 0usize;
+    while cur < end && steps < 512 {
+        steps += 1;
+        if let Some(flags) = rc_lookup(cur, end - cur) {
+            return Some(combined & flags);
+        }
+        RC_VQ_CALLS.fetch_add(1, Relaxed);
+        let r = viper_rt::sys::query(cur)?;
+        let rd_ok = r.readable();
+        let wr_ok = r.writable();
+        let rend = r.base.saturating_add(r.size);
+        if cur < r.base || rend <= cur {
+            return None;
+        }
+        if steps == 1 || r.size >= 0x10000 {
+            rc_insert(r.base, r.size, rd_ok, wr_ok);
+        }
+        combined &= (rd_ok as usize) | ((wr_ok as usize) << 1);
+        if combined == 0 {
+            return Some(0);
+        }
+        cur = rend;
     }
+    if cur >= end { Some(combined) } else { None }
 }
 
 /// `viper::native_vehicle::is_readable`, counted per call site (accelerated by `ScopedRegionCacheGuard`
@@ -136,7 +152,12 @@ pub(crate) fn is_readable(addr: usize, len: usize) -> bool {
         return addr != 0;
     }
     if RC_ACTIVE.load(Relaxed) {
-        return rc_query_flags(addr, len).is_some_and(|f| (f & 1) != 0);
+        if let Some(f) = rc_query_flags(addr, len) {
+            if (f & 1) != 0 {
+                return true;
+            }
+        }
+        return viper::native_vehicle::is_readable(addr, len);
     }
     CHECKS.fetch_add(1, Relaxed);
     let loc = core::panic::Location::caller();
@@ -161,7 +182,12 @@ pub(crate) fn is_readable_real(addr: usize, len: usize) -> bool {
         return false;
     }
     if RC_ACTIVE.load(Relaxed) {
-        return rc_query_flags(addr, len).is_some_and(|f| (f & 1) != 0);
+        if let Some(f) = rc_query_flags(addr, len) {
+            if (f & 1) != 0 {
+                return true;
+            }
+        }
+        return viper::native_vehicle::is_readable(addr, len);
     }
     viper::native_vehicle::is_readable(addr, len)
 }
