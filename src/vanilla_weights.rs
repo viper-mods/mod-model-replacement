@@ -886,6 +886,166 @@ pub fn distance_to_vertex_subset(
     dists
 }
 
+/// Groups coincident 3D vertices (UV island seams, UDIM boundaries, and geograft perimeters
+/// within `tol`, default `1.5 mm`) into canonical weld groups `(vert_to_group, group_members)`.
+///
+/// Exact coincident duplicates (`<= 0.3 mm`, e.g., DAZ UDIM UV splits) are always welded
+/// unconditionally; near-coincident geograft pairs (`0.3..tol`) are welded whenever their normals
+/// do not face strictly opposite (`dot >= -0.25`), preserving thin two-sided anatomical walls.
+pub fn build_position_weld_groups(
+    pos_bind: &[[f32; 3]],
+    norm_bind: &[[f32; 3]],
+    tol: f32,
+) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let n = pos_bind.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let cell = tol.max(0.001) * (4.0 / 3.0);
+    let inv_cell = 1.0 / cell;
+    let tol2 = tol * tol;
+    let exact2 = 0.0003f32 * 0.0003f32;
+
+    let mut grid: BTreeMap<(i32, i32, i32), Vec<usize>> = BTreeMap::new();
+    for (i, &p) in pos_bind.iter().enumerate() {
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            grid.entry(cell_key(p, inv_cell)).or_default().push(i);
+        }
+    }
+
+    let mut vert_to_group = vec![usize::MAX; n];
+    let mut group_members: Vec<Vec<usize>> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        if vert_to_group[i] != usize::MAX {
+            continue;
+        }
+        let g = group_members.len();
+        vert_to_group[i] = g;
+        let pi = pos_bind[i];
+        if !pi[0].is_finite() || !pi[1].is_finite() || !pi[2].is_finite() {
+            group_members.push(vec![i]);
+            continue;
+        }
+        let ni = norm_bind.get(i).copied().unwrap_or([0.0; 3]);
+        let ni_ok = dot3(ni, ni) > 0.25;
+        let ck = cell_key(pi, inv_cell);
+        let mut members = vec![i];
+
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(bucket) = grid.get(&(ck.0 + dx, ck.1 + dy, ck.2 + dz)) else {
+                        continue;
+                    };
+                    for &j in bucket {
+                        if vert_to_group[j] != usize::MAX {
+                            continue;
+                        }
+                        let d2 = dist2_3(pi, pos_bind[j]);
+                        if d2 > tol2 {
+                            continue;
+                        }
+                        if d2 > exact2 && ni_ok {
+                            let nj = norm_bind.get(j).copied().unwrap_or([0.0; 3]);
+                            if dot3(nj, nj) > 0.25 && dot3(ni, nj) < -0.25 {
+                                continue;
+                            }
+                        }
+                        vert_to_group[j] = g;
+                        members.push(j);
+                    }
+                }
+            }
+        }
+        group_members.push(members);
+    }
+
+    (vert_to_group, group_members)
+}
+
+/// Unifies 8-bone skinning weights across coincident 3D seam vertices (`<= tol`, e.g. `1.5 mm`)
+/// so UV-seam twins and geograft perimeter vertices receive **bit-identical** `(w8, j8)` before
+/// VB patching (`0.000 mm` watertight seams in every pose!).
+pub fn weld_coincident_weights_8(
+    pos_bind: &[[f32; 3]],
+    norm_bind: &[[f32; 3]],
+    wsorted8: &mut [([f32; 8], [u16; 8])],
+    tol: f32,
+) -> usize {
+    let n = pos_bind.len().min(wsorted8.len());
+    if n < 2 {
+        return 0;
+    }
+    let (_, group_members) = build_position_weld_groups(&pos_bind[..n], norm_bind, tol);
+    let mut welded = 0usize;
+    for members in &group_members {
+        if members.len() < 2 {
+            continue;
+        }
+        let first = wsorted8[members[0]];
+        let differs = members[1..].iter().any(|&v| {
+            let cur = wsorted8[v];
+            cur.1 != first.1
+                || (0..8).any(|k| (cur.0[k] - first.0[k]).abs() > 1e-5)
+        });
+        if !differs {
+            continue;
+        }
+        let mut acc: Vec<(u16, f32)> = Vec::with_capacity(16);
+        let scale = 1.0 / (members.len() as f32);
+        for &v in members {
+            let (ws, js) = wsorted8[v];
+            for k in 0..8 {
+                if ws[k] > 1e-4 {
+                    let c = ws[k] * scale;
+                    if let Some(s) = acc.iter_mut().find(|x| x.0 == js[k]) {
+                        s.1 += c;
+                    } else {
+                        acc.push((js[k], c));
+                    }
+                }
+            }
+        }
+        if acc.is_empty() {
+            continue;
+        }
+        acc.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(core::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let take_n = acc.len().min(8);
+        let sum: f32 = acc[..take_n].iter().map(|x| x.1).sum();
+        if sum <= 1e-5 {
+            continue;
+        }
+        let inv = 1.0 / sum;
+        let dom = acc[0].0;
+        let mut w8 = [0.0f32; 8];
+        let mut j8 = [dom; 8];
+        for k in 0..take_n {
+            let wn = acc[k].1 * inv;
+            if wn > 1e-4 {
+                w8[k] = wn;
+                j8[k] = acc[k].0;
+            }
+        }
+        let s2: f32 = w8.iter().sum();
+        if s2 > 1e-5 {
+            let inv2 = 1.0 / s2;
+            for x in &mut w8 {
+                *x *= inv2;
+            }
+        }
+        for &v in members {
+            wsorted8[v] = (w8, j8);
+        }
+        welded += members.len();
+    }
+    welded
+}
+
 /// Crease-preserving 1-ring mesh Laplacian smoothing on transferred 8-bone weights.
 ///
 /// Turns coarse 4–5 cm vanilla-ring weight steps (especially on the lower thigh -> knee taper)
@@ -1128,19 +1288,118 @@ pub fn transfer_vanilla_body_weights_8(
         return (out, stats);
     }
 
-    let neck_ring_dists = if is_neck_ring.iter().any(|&b| b) {
-        distance_to_vertex_subset(pos_bind, is_neck_ring, 0.045)
+    // Fuse coincident 3D seam vertices (DAZ UDIM UV island boundaries, shoulder/thigh/forearm
+    // seams, waist splits, and geograft perimeters within `1.5 mm`) into canonical weld groups so
+    // projection, seed propagation, AND all 6 passes of Laplacian smoothing run on a watertight
+    // welded surface — mathematically guaranteeing bit-identical 8-bone weights on every seam twin!
+    let (vert_to_group, group_members) = build_position_weld_groups(pos_bind, norm_bind, 0.0015);
+    let ng = group_members.len();
+
+    let mut g_pos: Vec<[f32; 3]> = Vec::with_capacity(ng);
+    let mut g_nrm: Vec<[f32; 3]> = Vec::with_capacity(ng);
+    let mut g_arm_share: Vec<f32> = Vec::with_capacity(ng);
+    let mut g_soft_mask: Vec<u8> = Vec::with_capacity(ng);
+    let mut g_is_neck_ring: Vec<bool> = Vec::with_capacity(ng);
+    let mut g_is_genital: Vec<bool> = Vec::with_capacity(ng);
+    let mut g_vam_w4: Vec<([f32; 4], [u16; 4])> = Vec::with_capacity(ng);
+    let mut g_out: Vec<([f32; 8], [u16; 8])> = Vec::with_capacity(ng);
+
+    for members in &group_members {
+        let inv_m = 1.0 / (members.len() as f32);
+        let mut p_acc = [0.0f32; 3];
+        let mut n_acc = [0.0f32; 3];
+        let mut arm_acc = 0.0f32;
+        let mut sm_or = 0u8;
+        let mut neck_any = false;
+        let mut gen_any = false;
+        for &v in members {
+            let p = pos_bind[v];
+            p_acc[0] += p[0];
+            p_acc[1] += p[1];
+            p_acc[2] += p[2];
+            let nm = norm_bind.get(v).copied().unwrap_or([0.0; 3]);
+            n_acc[0] += nm[0];
+            n_acc[1] += nm[1];
+            n_acc[2] += nm[2];
+            arm_acc += vam_arm_shares.get(v).copied().unwrap_or(0.0);
+            sm_or |= soft_masks.get(v).copied().unwrap_or(0);
+            neck_any |= is_neck_ring.get(v).copied().unwrap_or(false);
+            gen_any |= is_genital_vert.get(v).copied().unwrap_or(false);
+        }
+        g_pos.push([p_acc[0] * inv_m, p_acc[1] * inv_m, p_acc[2] * inv_m]);
+        g_nrm.push(norm3(n_acc));
+        g_arm_share.push((arm_acc * inv_m).clamp(0.0, 1.0));
+        g_soft_mask.push(sm_or);
+        g_is_neck_ring.push(neck_any);
+        g_is_genital.push(gen_any);
+
+        // Compute canonical welded VaM top-4 weights for this weld group.
+        let (w4, j4) = if members.len() == 1 {
+            wsorted_vam
+                .get(members[0])
+                .copied()
+                .unwrap_or(([1.0, 0.0, 0.0, 0.0], [0; 4]))
+        } else {
+            let mut acc: Vec<(u16, f32)> = Vec::with_capacity(8);
+            for &v in members {
+                let (vw, vj) = wsorted_vam
+                    .get(v)
+                    .copied()
+                    .unwrap_or(([1.0, 0.0, 0.0, 0.0], [0; 4]));
+                for k in 0..4 {
+                    if vw[k] > 1e-4 {
+                        let c = vw[k] * inv_m;
+                        if let Some(s) = acc.iter_mut().find(|x| x.0 == vj[k]) {
+                            s.1 += c;
+                        } else {
+                            acc.push((vj[k], c));
+                        }
+                    }
+                }
+            }
+            acc.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(core::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let take = acc.len().min(4);
+            let sum: f32 = acc[..take].iter().map(|x| x.1).sum();
+            if sum > 1e-5 {
+                let dom = acc[0].0;
+                let mut rw = [0.0f32; 4];
+                let mut rj = [dom; 4];
+                for k in 0..take {
+                    rw[k] = acc[k].1 / sum;
+                    rj[k] = acc[k].0;
+                }
+                (rw, rj)
+            } else {
+                wsorted_vam
+                    .get(members[0])
+                    .copied()
+                    .unwrap_or(([1.0, 0.0, 0.0, 0.0], [0; 4]))
+            }
+        };
+        g_vam_w4.push((w4, j4));
+        g_out.push((
+            [w4[0], w4[1], w4[2], w4[3], 0.0, 0.0, 0.0, 0.0],
+            [j4[0], j4[1], j4[2], j4[3], j4[0], j4[0], j4[0], j4[0]],
+        ));
+    }
+
+    let neck_ring_dists = if g_is_neck_ring.iter().any(|&b| b) {
+        distance_to_vertex_subset(&g_pos, &g_is_neck_ring, 0.045)
     } else {
-        vec![f32::MAX; n]
+        vec![f32::MAX; ng]
     };
-    let genital_dists = distance_to_vertex_subset(pos_bind, is_genital_vert, 0.030);
+    let genital_dists = distance_to_vertex_subset(&g_pos, &g_is_genital, 0.030);
     let breast_lock_dists = if lm.lock_breasts_to_spine {
-        let breast_seed: Vec<bool> = (0..n)
-            .map(|i| (soft_masks.get(i).copied().unwrap_or(0) & REGION_BREAST_ANY) != 0)
+        let breast_seed: Vec<bool> = (0..ng)
+            .map(|g| (g_soft_mask[g] & REGION_BREAST_ANY) != 0)
             .collect();
-        distance_to_vertex_subset(pos_bind, &breast_seed, 0.030)
+        distance_to_vertex_subset(&g_pos, &breast_seed, 0.030)
     } else {
-        vec![f32::MAX; n]
+        vec![f32::MAX; ng]
     };
 
     // Fast bone_id -> joint index lookup over `asset_bone_ids`.
@@ -1151,35 +1410,32 @@ pub fn transfer_vanilla_body_weights_8(
         }
     }
     let cap = max_global_bones.min(u16::MAX as usize);
-    let mut alphas = vec![0.0f32; n];
+    let mut g_alphas = vec![0.0f32; ng];
 
-    for i in 0..n {
-        let sm = soft_masks.get(i).copied().unwrap_or(0);
-        let nd = neck_ring_dists[i];
-        let gd = genital_dists[i];
-        let bd = breast_lock_dists[i];
-        let alpha = compute_vertex_transfer_alpha(pos_bind[i], lm, sm, nd, gd, bd);
+    for g in 0..ng {
+        let m_cnt = group_members[g].len();
+        let sm = g_soft_mask[g];
+        let nd = neck_ring_dists[g];
+        let gd = genital_dists[g];
+        let bd = breast_lock_dists[g];
+        let alpha = compute_vertex_transfer_alpha(g_pos[g], lm, sm, nd, gd, bd);
         if alpha <= 1e-3 {
-            if gd < 0.025 || is_genital_vert.get(i).copied().unwrap_or(false) {
-                stats.groin_protected += 1;
+            if gd < 0.025 || g_is_genital[g] {
+                stats.groin_protected += m_cnt;
             }
             continue;
         }
-        let nrm = norm_bind.get(i).copied().unwrap_or([0.0; 3]);
-        let q_arm = vam_arm_shares.get(i).copied().unwrap_or(0.0);
-        // Allow slightly larger search radius (10 cm) so curvier VaM busts/glutes/thighs still
-        // match the closest normal- & arm-compatible vanilla surface smoothly.
-        let Some(van_raw) = surface.project_weights(pos_bind[i], nrm, q_arm, lm.pelvis_z, 0.10)
-        else {
+        let nrm = g_nrm[g];
+        let q_arm = g_arm_share[g];
+        let Some(van_raw) = surface.project_weights(g_pos[g], nrm, q_arm, lm.pelvis_z, 0.10) else {
             continue;
         };
         let Some(van_w) = filter_skeleton_weights_8(&van_raw, &mut has_live_bone) else {
             continue;
         };
-        alphas[i] = alpha;
+        g_alphas[g] = alpha;
 
-        // Gather VaM's original (bone_id, weight) pairs and extract any `SEC_*_Breast` share.
-        let (vw4, vj4) = wsorted_vam[i];
+        let (vw4, vj4) = g_vam_w4[g];
         let mut vam_sec_breast: Vec<(u32, f32)> = Vec::new();
         let mut vam_sec_sum = 0.0f32;
         if !lm.is_male_target && !lm.lock_breasts_to_spine {
@@ -1196,12 +1452,9 @@ pub fn transfer_vanilla_body_weights_8(
         }
         let preserve_sec = vam_sec_sum > 0.01;
         if preserve_sec {
-            stats.breast_sec_preserved += 1;
+            stats.breast_sec_preserved += m_cnt;
         }
 
-        // Build effective target vanilla weight list: if preserving VaM's fitted `SEC_*_Breast`,
-        // strip any vanilla `SEC_*_Breast` from `van_w`, renormalize the remaining pectoral/torso
-        // `BM_*` base to `(1 - vam_sec_sum)`, and layer VaM's exact `SEC_*_Breast` share on top.
         let mut target_pairs: Vec<(u32, f32)> = Vec::with_capacity(12);
         if preserve_sec {
             let mut base_sum = 0.0f32;
@@ -1237,7 +1490,6 @@ pub fn transfer_vanilla_body_weights_8(
             }
         }
 
-        // Blend `(1 - alpha) * VaM + alpha * target_pairs`, resolving/registering bone IDs.
         let mut merged: Vec<(u16, f32)> = Vec::with_capacity(12);
         let vam_scale = 1.0 - alpha;
         if vam_scale > 1e-4 {
@@ -1311,32 +1563,54 @@ pub fn transfer_vanilla_body_weights_8(
                 *x *= inv2;
             }
         }
-        out[i] = (w8, j8);
-        stats.vertices_transferred += 1;
+        g_out[g] = (w8, j8);
+        stats.vertices_transferred += m_cnt;
         if alpha >= 0.999 {
-            stats.vertices_full_vanilla += 1;
+            stats.vertices_full_vanilla += m_cnt;
         }
         if active_bones > 4 {
-            stats.vertices_8bone += 1;
+            stats.vertices_8bone += m_cnt;
         }
     }
 
-    // 6-pass crease-preserving 1-ring mesh Laplacian smoothing across the VaM mesh topology:
-    // removes coarse vanilla-triangle staircase steps (especially on the lower thigh -> knee
-    // taper) while keeping pinned collars/groin/extremities and sharp armpit creases 100% crisp!
-    stats.vertices_smoothed = smooth_transferred_weights_8(
-        indices,
-        pos_bind,
-        norm_bind,
-        &alphas,
-        vam_arm_shares,
+    // 6-pass crease-preserving 1-ring mesh Laplacian smoothing on the WELDED triangle topology
+    // (`g_indices`): smooths seamlessly ACROSS every DAZ UDIM UV seam & geograft perimeter with
+    // ZERO divergence between coincident seam twins while preserving sharp armpit/groin creases!
+    let g_indices: Vec<u32> = indices
+        .iter()
+        .map(|&v| vert_to_group.get(v as usize).copied().unwrap_or(0) as u32)
+        .collect();
+    let smoothed_groups = smooth_transferred_weights_8(
+        &g_indices,
+        &g_pos,
+        &g_nrm,
+        &g_alphas,
+        &g_arm_share,
         asset_bone_ids,
         lm.pelvis_z,
         !lm.is_male_target && !lm.lock_breasts_to_spine,
-        &mut out,
+        &mut g_out,
         6,
         0.50,
     );
+    stats.vertices_smoothed = if smoothed_groups > 0 {
+        group_members
+            .iter()
+            .enumerate()
+            .filter(|&(g, _)| g_alphas[g] > 1e-3)
+            .map(|(_, m)| m.len())
+            .sum()
+    } else {
+        0
+    };
+
+    // Broadcast each canonical weld group's final 8-bone weights identically to all member verts.
+    for (g, members) in group_members.iter().enumerate() {
+        let wj = g_out[g];
+        for &v in members {
+            out[v] = wj;
+        }
+    }
 
     (out, stats)
 }
@@ -2117,5 +2391,160 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn split_uv_and_geograft_seam_vertices_receive_bit_identical_weights() {
+        const B_TORSO: u32 = 0x5B48_1BCD;
+        const B_SHOULDER: u32 = 0x4371_5704;
+        const B_VAM_PELVIS: u32 = 0x8133_2819;
+
+        // Vanilla surface with strong X gradient across a DAZ Torso/Arms shoulder UV seam at x=0.14.
+        let mut samples = Vec::new();
+        let mut van_tris = Vec::new();
+        for xi in 0..5 {
+            let x = 0.08 + xi as f32 * 0.03; // 0.08 .. 0.20
+            let t = (xi as f32) / 4.0;
+            let mut w = [(0u32, 0.0f32); 8];
+            w[0] = (B_TORSO, 1.0 - t);
+            w[1] = (B_SHOULDER, t);
+            if w[0].1 < w[1].1 {
+                w.swap(0, 1);
+            }
+            for yi in 0..3 {
+                let z = 0.28 + yi as f32 * 0.03;
+                samples.push(VanillaWeightSample {
+                    pos: [x, -0.05, z],
+                    nrm: [0.0, -1.0, 0.0],
+                    weights: w,
+                    arm_share: t * 0.5,
+                });
+            }
+            if xi > 0 {
+                let c0 = (xi - 1) * 3;
+                let c1 = xi * 3;
+                for yi in 0..2 {
+                    van_tris.push([(c0 + yi) as u32, (c1 + yi) as u32, (c0 + yi + 1) as u32]);
+                    van_tris.push([(c1 + yi) as u32, (c1 + yi + 1) as u32, (c0 + yi + 1) as u32]);
+                }
+            }
+        }
+        let surf = VanillaWeightSurface::build(samples, van_tris);
+
+        // Two separate UV-island halves (Left = Torso `x = 0.08..0.14`, Right = Arms `x = 0.14..0.20`)
+        // sharing DUPLICATE unshared vertex indices along the seam at `x = 0.14`, PLUS a near-
+        // coincident `0.4 mm` geograft perimeter pair where only one twin has `is_genital = true`!
+        let mut pos_bind = Vec::new();
+        let mut norm_bind = Vec::new();
+        let mut indices = Vec::new();
+        // Left UV island: 3 cols (x=0.08, 0.11, 0.14) x 3 rows (z=0.28, 0.31, 0.34) -> verts 0..9
+        for ci in 0..3 {
+            let x = 0.08 + ci as f32 * 0.03;
+            for ri in 0..3 {
+                let z = 0.28 + ri as f32 * 0.03;
+                pos_bind.push([x, -0.05, z]);
+                norm_bind.push([0.05, -0.998, 0.0]); // slightly split normal on side A
+            }
+            if ci > 0 {
+                let c0 = (ci - 1) * 3;
+                let c1 = ci * 3;
+                for ri in 0..2 {
+                    indices.extend_from_slice(&[(c0 + ri) as u32, (c1 + ri) as u32, (c0 + ri + 1) as u32]);
+                    indices.extend_from_slice(&[(c1 + ri) as u32, (c1 + ri + 1) as u32, (c0 + ri + 1) as u32]);
+                }
+            }
+        }
+        // Right UV island: 3 cols (x=0.14, 0.17, 0.20) x 3 rows -> verts 9..18 (seam twins at 6..9 vs 9..12!)
+        let right_base = pos_bind.len();
+        for ci in 0..3 {
+            let x = 0.14 + ci as f32 * 0.03;
+            for ri in 0..3 {
+                let z = 0.28 + ri as f32 * 0.03;
+                pos_bind.push([x, -0.05, z]);
+                norm_bind.push([-0.05, -0.998, 0.0]); // slightly split normal on side B
+            }
+            if ci > 0 {
+                let c0 = right_base + (ci - 1) * 3;
+                let c1 = right_base + ci * 3;
+                for ri in 0..2 {
+                    indices.extend_from_slice(&[(c0 + ri) as u32, (c1 + ri) as u32, (c0 + ri + 1) as u32]);
+                    indices.extend_from_slice(&[(c1 + ri) as u32, (c1 + ri + 1) as u32, (c0 + ri + 1) as u32]);
+                }
+            }
+        }
+        // Near-coincident geograft perimeter pair (0.4 mm apart): v18 (geograft=true) & v19 (geograft=false).
+        pos_bind.push([0.11, -0.05, 0.31]);
+        norm_bind.push([0.0, -1.0, 0.0]);
+        pos_bind.push([0.1104, -0.05, 0.31]);
+        norm_bind.push([0.0, -1.0, 0.0]);
+
+        let nv = pos_bind.len();
+        let wsorted_vam = vec![([1.0, 0.0, 0.0, 0.0], [0, 0, 0, 0]); nv];
+        let vam_arm_shares: Vec<f32> = pos_bind
+            .iter()
+            .map(|p| ((p[0] - 0.08) / 0.12).clamp(0.0, 1.0) * 0.5)
+            .collect();
+        let soft_masks = vec![0u8; nv];
+        let is_neck_ring = vec![false; nv];
+        let mut is_genital = vec![false; nv];
+        is_genital[18] = true; // ONLY one twin marked genital — weld group MUST protect BOTH!
+        let lm = default_lm();
+        let mut bone_ids = vec![B_VAM_PELVIS];
+
+        let (out, _) = transfer_vanilla_body_weights_8(
+            &pos_bind,
+            &norm_bind,
+            &indices,
+            &wsorted_vam,
+            &vam_arm_shares,
+            &soft_masks,
+            &is_neck_ring,
+            &is_genital,
+            &surf,
+            &lm,
+            &mut bone_ids,
+            512,
+            |_| true,
+        );
+
+        // Every UV seam twin pair (6 vs 9, 7 vs 10, 8 vs 11) MUST be BIT-IDENTICAL after 6-pass Laplacian!
+        for ri in 0..3 {
+            let vl = 6 + ri;
+            let vr = 9 + ri;
+            assert_eq!(out[vl], out[vr], "UV seam row {ri} diverged: {:?} vs {:?}", out[vl], out[vr]);
+        }
+        // Geograft perimeter pair (18 vs 19, 0.4 mm apart) MUST both stay pinned & BIT-IDENTICAL!
+        assert_eq!(out[18], out[19], "geograft perimeter twins diverged!");
+        assert_eq!(bone_ids[out[18].1[0] as usize], B_VAM_PELVIS);
+    }
+
+    #[test]
+    fn weld_coincident_weights_8_unifies_seam_twins_without_gluing_opposite_walls() {
+        let pos_bind = vec![
+            [0.10, -0.05, 0.20],  // v0: UV seam twin A
+            [0.10, -0.05, 0.20],  // v1: UV seam twin B (exact coincident)
+            [0.01, -0.02, -0.10], // v2: thin wall outer (+X)
+            [0.0108, -0.02, -0.10], // v3: thin wall inner (-X, 0.8 mm apart, opposite normal!)
+        ];
+        let norm_bind = vec![
+            [0.0, -1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+        ];
+        let mut w8 = vec![
+            ([0.8, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0, 1, 0, 0, 0, 0, 0, 0]),
+            ([0.2, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0, 1, 0, 0, 0, 0, 0, 0]),
+            ([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [2; 8]),
+            ([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [3; 8]),
+        ];
+        let welded = weld_coincident_weights_8(&pos_bind, &norm_bind, &mut w8, 0.0015);
+        assert_eq!(welded, 2);
+        // Seam twins unified to bit-identical 50/50 weights.
+        assert_eq!(w8[0], w8[1]);
+        assert!((w8[0].0[0] - 0.5).abs() < 1e-5 && (w8[0].0[1] - 0.5).abs() < 1e-5);
+        // Opposite-facing thin wall vertices stay separate!
+        assert_eq!(w8[2].1[0], 2);
+        assert_eq!(w8[3].1[0], 3);
     }
 }

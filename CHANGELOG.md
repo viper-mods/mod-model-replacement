@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.5.7-beta.11
+
+- **Fixed: Split DAZ UDIM UV seams & geograft perimeter cracks across shoulders, forearms, hips/thighs, and groin (`src/vanilla_weights.rs`, `src/body_packs.rs`).** Fuses all coincident 3D seam vertices (`<= 1.5 mm`, normal-guarded for thin walls) into canonical spatial weld groups before weight projection, `is_neck_ring`/`is_genital_vert` seed propagation, and 6-pass crease-preserving Laplacian smoothing (operating on the welded mesh topology so smoothing flows continuously across every UV island and geograft boundary!), then broadcasts bit-identical 8-bone weights back to all seam twins + runs a post-`genital_rig` safety weld (`weld_coincident_weights_8`). Preserves all `v0.5.7-beta.10` joint fixes (arms-up shoulders, hips/butt, clavicle/upper-back, rest-pose armpit, knee/thigh taper) and full `v0.5.6` performance.
+
 ## v0.5.7-beta.10
 
 - **Fixed: Clavicle / upper-back boxy indentation when raising arms (`src/vanilla_weights.rs`, `src/body_packs.rs`).** Replaced the hard rectangular `|x| < 0.11, z >= neck_z - 0.05` neck-weld exclusion box with an isotropic `4..32 mm` 3D C1 halo strictly around the actual snapped neck collar ring (and smooth 2D radial+vertical fallback), giving the entire clavicle, trapezius, scapula, and upper back continuous 8-bone Rockstar `BM_*`/`MH_*` coverage with zero cliffs.

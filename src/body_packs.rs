@@ -10256,6 +10256,14 @@ fn install_pack_on_ped(
                 );
             }
         }
+        // Final safety weld across coincident 3D seam twins (1.5 mm) so any vertex touched on a
+        // geograft perimeter shares bit-identical 8-bone weights across both sides of the seam.
+        let _ = crate::vanilla_weights::weld_coincident_weights_8(
+            &pos_bind,
+            &nvs,
+            &mut wsorted8,
+            0.0015,
+        );
         // Appended spare bone indices exceed `cand.cost.len()`, so `cand.cost.get(ji).unwrap_or(100.0)`
         // automatically treats them as missing from stock palettes (`> 0.15`) and places them into
         // unused slots on `comp[4]`/`comp[5]` via `patch_host_palette_in_place`!
