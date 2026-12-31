@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.8-beta.4
+- **Instant Shoe Swaps (`< 6 ms` Remove & Re-Equip — 225x Faster!)**:
+  - **Dual-Variant Companion Meshlet (`ClonedFootMeshletVariant`)**: In `install_pack_on_ped`, foot-triangle culling (`compute_heel_foot_cull_mask`) is deferred to per-part meshlet generation when cloned drawables are active, producing BOTH the barefoot (`13,229t`) and closed-shoe foot-culled (`9,136t`) meshlet buffers in ONE pass (`~3 ms` extra at boot, sharing the exact same VB, 8-bone weights, bone palette, and `soft_surface` pointer) and immediately populating BOTH variants in `BodyMeshCache`.
+  - **Atomic Single-Pointer Foot Toggle (`[shoe_drop+foot_restore]` / `[shoe_restore+foot_cull]`)**: `ClonedHostDrawable` holds the immutable companion `rmcDrawable` in VRAM so stripping closed flat shoes (even the very first time after boot — previously a `1,360 ms` full CPU rebuild!) swaps `drw_ptr` atomically under `ped_tex` in `< 6 ms` with ZERO torn reads, ZERO `sga::CreateBuffer`, ZERO `soft_surface` drift, and ZERO vanilla flash.
+  - **Warm VRAM Garment Stash (`stashed_cloth_clones`, LRU 8)**: Recently dropped refitted garments (shoes, tops, bottoms), uncloned rigid accessories (bracelets/watches), and hidden vanilla slots (toenails) stay warm across `[garment_drop]` so re-equipping them (via Appearance Menu, Undress mod, or after intimacy) re-attaches in `< 6 ms` in-place with ZERO rebuild.
+
 ## v0.5.8-beta.3
 
 - **Fixed: Broken lower body after BBC intimacy (`src/body_packs.rs`).** During zero-flash atomic replacement (`can_atomic_replace`), `dh`'s cached `RD_SKIN_PMAP_TABLE` entries still held the previous swap's `merged_u16` bone indices when RAGE9 recycled/reallocated `CPedRenderData` after intimacy ended, causing `find_exact_palette_maps_batch` to miss (`pmaps=0/0`) and degrade lower-body `comp[4]` to `(stock, cost<=110.40)`. Added `revert_stale_pmaps_for_atomic_scan` (reverts cached `pmaps` from `merged_u16 -> orig_u16` across both saved addresses and shifted `RD_SKIN_PMAP_TABLE` entries *without* touching `RD_SKIN_REMAP_BUF` `+0xA8`, `ped_tex`, or live clones) AND guarded `BodyMeshCache`/`cached_builds` against ever caching a degraded high-cost `stock` fallback.

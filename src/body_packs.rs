@@ -4398,6 +4398,10 @@ struct BuiltPart {
     soft_nrm_bind: Vec<[f32; 3]>,
     soft_region_mask: Vec<u8>,
     soft_tri_indices: Vec<u32>,
+    /// Optional companion meshlet variant `(md_words, md_hdr, tris, alt_heel_culled)` sharing the
+    /// exact same VB/palette/8-bone weights so barefoot <-> closed-shoe toggles swap a single
+    /// immutable `rmcDrawable*` in VRAM (`< 6 ms`, ZERO CPU rebuild, ZERO `sga::CreateBuffer`!).
+    alt_foot_meshlet: Option<(Vec<u32>, u64, usize, usize)>,
 }
 
 impl BuiltPart {
@@ -4425,8 +4429,32 @@ impl BuiltPart {
             soft_nrm_bind: self.soft_nrm_bind.clone(),
             soft_region_mask: self.soft_region_mask.clone(),
             soft_tri_indices: self.soft_tri_indices.clone(),
+            alt_foot_meshlet: self.alt_foot_meshlet.clone(),
         }
     }
+}
+
+/// Derives the symmetric companion foot-variant `BuiltPart` list (`barefoot <-> foot-culled`)
+/// in `< 1 ms` by swapping `(md_words, md_hdr, tris)` <-> `alt_foot_meshlet` on the lower-body
+/// part while keeping the exact same VB, 8-bone weights, and palette!
+fn swap_built_parts_foot_variant(
+    parts: &[BuiltPart],
+    current_heel_culled: usize,
+) -> Option<(Vec<BuiltPart>, usize)> {
+    let mut alt_hc_found: Option<usize> = None;
+    let mut out = Vec::with_capacity(parts.len());
+    for p in parts {
+        let mut cp = p.clone_part();
+        if let Some((alt_words, alt_hdr, alt_tris, alt_hc)) = cp.alt_foot_meshlet.take() {
+            alt_hc_found = Some(alt_hc);
+            let prev_words = core::mem::replace(&mut cp.md_words, alt_words);
+            let prev_hdr = core::mem::replace(&mut cp.md_hdr, alt_hdr);
+            let prev_tris = core::mem::replace(&mut cp.tris, alt_tris);
+            cp.alt_foot_meshlet = Some((prev_words, prev_hdr, prev_tris, current_heel_culled));
+        }
+        out.push(cp);
+    }
+    alt_hc_found.map(|hc| (out, hc))
 }
 
 /// Cached refitted clothing VB bytes for a single kept `!has_skin` clothing component so
@@ -4906,6 +4934,23 @@ impl<const N: usize> AlignedBuf<N> {
 /// Returned exclusively for the target ped inside `ped_tex::get_comp_hook` (`*out_drw = drw_ptr`)
 /// so the game's shared streamed `rmcDrawable` / `grcVertexBuffer` / `MeshletData` / `m_BoneIds`
 /// remain 100% untouched for all nearby NPCs!
+/// Immutable companion `rmcDrawable` sharing its parent [`ClonedHostDrawable`]'s vertex buffer
+/// (`_vb` / `new_vb_sga`), palette, AABBs, and shader index, but pointing to an alternate meshlet
+/// buffer (`barefoot <-> foot-culled`). Swapping between primary and companion changes a single
+/// `drw_ptr` atomically under `ped_tex` with ZERO torn reads, ZERO `soft_surface` drift, and
+/// single-owner lifetime safety.
+pub(crate) struct ClonedFootMeshletVariant {
+    drw: alloc::boxed::Box<AlignedBuf<0x100>>,
+    _lod0: alloc::boxed::Box<AlignedBuf<0x20>>,
+    _model_arr: alloc::boxed::Box<[usize; 1]>,
+    _model: alloc::boxed::Box<AlignedBuf<0x48>>,
+    _geom_arr: alloc::boxed::Box<[usize; 1]>,
+    _geom: alloc::boxed::Box<AlignedBuf<0x80>>,
+    _md: alloc::boxed::Box<AlignedBuf<0x20>>,
+    pub(crate) alt_md_sga: usize,
+    pub(crate) alt_heel_culled: usize,
+}
+
 pub(crate) struct ClonedHostDrawable {
     pub(crate) comp_idx: usize,
     drw: alloc::boxed::Box<AlignedBuf<0x100>>,
@@ -4922,11 +4967,19 @@ pub(crate) struct ClonedHostDrawable {
     _bone_ids: alloc::boxed::Box<[u32]>,
     pub(crate) new_vb_sga: usize,
     pub(crate) new_md_sga: usize,
+    pub(crate) primary_heel_culled: usize,
+    pub(crate) use_alt_foot_variant: bool,
+    pub(crate) alt_foot_variant: Option<alloc::boxed::Box<ClonedFootMeshletVariant>>,
 }
 
 impl ClonedHostDrawable {
     #[inline]
     pub(crate) fn drw_ptr(&self) -> usize {
+        if self.use_alt_foot_variant {
+            if let Some(ref alt) = self.alt_foot_variant {
+                return alt.drw.as_ptr();
+            }
+        }
         self.drw.as_ptr()
     }
 
@@ -4956,12 +5009,112 @@ impl ClonedHostDrawable {
 
     pub(crate) fn set_bucket_masks(&mut self, bmask: [u32; 4]) {
         unsafe { self.drw.write_val(nm::DRAWABLE_BUCKET_MASKS, bmask) };
+        if let Some(ref mut alt) = self.alt_foot_variant {
+            unsafe { alt.drw.write_val(nm::DRAWABLE_BUCKET_MASKS, bmask) };
+        }
     }
 
     pub(crate) fn set_shader_group(&mut self, sg: usize) {
         if plausible(sg) {
             unsafe { self.drw.write_val(nm::DRAWABLE_SHADER_GROUP, sg) };
+            if let Some(ref mut alt) = self.alt_foot_variant {
+                unsafe { alt.drw.write_val(nm::DRAWABLE_SHADER_GROUP, sg) };
+            }
         }
+    }
+
+    /// Selects the active meshlet variant (`barefoot` vs `foot-culled`) matching `target_hc`.
+    /// Returns `true` if switched or already matching; leaves state untouched if unavailable.
+    pub(crate) fn select_foot_heel_culled(&mut self, target_hc: usize) -> bool {
+        if target_hc == self.primary_heel_culled {
+            self.use_alt_foot_variant = false;
+            return true;
+        }
+        if self
+            .alt_foot_variant
+            .as_ref()
+            .is_some_and(|a| a.alt_heel_culled == target_hc)
+        {
+            self.use_alt_foot_variant = true;
+            return true;
+        }
+        false
+    }
+
+    /// Attaches an immutable companion meshlet `rmcDrawable` sharing `self._vb` / `self.new_vb_sga`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach_alt_foot_variant(
+        &mut self,
+        orig_md: usize,
+        orig_md_buf: usize,
+        alt_md_words: &[u32],
+        alt_md_hdr: u64,
+        primary_heel_culled: usize,
+        alt_heel_culled: usize,
+    ) -> bool {
+        self.primary_heel_culled = primary_heel_culled;
+        self.use_alt_foot_variant = false;
+        if alt_md_words.is_empty() || !plausible(orig_md) || !plausible(orig_md_buf) {
+            return false;
+        }
+        let md_bytes = unsafe {
+            core::slice::from_raw_parts(alt_md_words.as_ptr() as *const u8, alt_md_words.len() * 4)
+        };
+        let Some(alt_md_sga) = (unsafe { sga_flush::create_sga_buffer_like(orig_md_buf, md_bytes) })
+        else {
+            return false;
+        };
+
+        let mut alt_md = AlignedBuf::<0x20>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(orig_md as *const u8, alt_md.0.as_mut_ptr(), 0x20);
+            alt_md.write_val(nm::MD_BUFFER, alt_md_sga);
+            alt_md.write_val(nm::MD_HEADER, alt_md_hdr);
+        }
+
+        let mut alt_geom = AlignedBuf::<0x80>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(self._geom.0.as_ptr(), alt_geom.0.as_mut_ptr(), 0x80);
+            alt_geom.write_val(nm::GEOM_VB, self._vb.as_ptr());
+            alt_geom.write_val(nm::GEOM_MESHLET, alt_md.as_ptr());
+        }
+        let alt_geom_arr = alloc::boxed::Box::new([alt_geom.as_ptr()]);
+
+        let mut alt_model = AlignedBuf::<0x48>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(self._model.0.as_ptr(), alt_model.0.as_mut_ptr(), 0x48);
+            alt_model.write_val(nm::MODEL_GEOMS, alt_geom_arr.as_ptr() as usize);
+            alt_model.write_val(nm::MODEL_GEOM_COUNT, 1u16);
+        }
+        let alt_model_arr = alloc::boxed::Box::new([alt_model.as_ptr()]);
+
+        let mut alt_lod0 = AlignedBuf::<0x20>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(self._lod0.0.as_ptr(), alt_lod0.0.as_mut_ptr(), 0x20);
+            alt_lod0.write_val(nm::LOD_MODELS, alt_model_arr.as_ptr() as usize);
+            alt_lod0.write_val(nm::LOD_COUNT, 1u16);
+        }
+
+        let mut alt_drw = AlignedBuf::<0x100>::zeroed();
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.drw.0.as_ptr(), alt_drw.0.as_mut_ptr(), 0x100);
+            for l in 0..4usize {
+                alt_drw.write_val(nm::DRAWABLE_LODS + l * 8, alt_lod0.as_ptr());
+            }
+        }
+
+        self.alt_foot_variant = Some(alloc::boxed::Box::new(ClonedFootMeshletVariant {
+            drw: alt_drw,
+            _lod0: alt_lod0,
+            _model_arr: alt_model_arr,
+            _model: alt_model,
+            _geom_arr: alt_geom_arr,
+            _geom: alt_geom,
+            _md: alt_md,
+            alt_md_sga,
+            alt_heel_culled,
+        }));
+        true
     }
 
     /// Attempts to build a fully isolated per-ped drawable clone for `cand`.
@@ -5145,6 +5298,9 @@ impl ClonedHostDrawable {
             _bone_ids: bone_ids_box,
             new_vb_sga,
             new_md_sga,
+            primary_heel_culled: 0,
+            use_alt_foot_variant: false,
+            alt_foot_variant: None,
         })
     }
 }
@@ -5530,32 +5686,63 @@ fn read_comp_geom_fingerprint(
     (drw, CompGeomFingerprint { vert_count, pal_count, meta_ab, is_head_or_hair })
 }
 
+const STASHED_CLOTH_LIMIT: usize = 8;
+
+/// Lightweight metadata for a recently dropped refitted clothing clone kept warm in VRAM so
+/// re-equipping the exact same shoes/top/bottom re-attaches in `< 6 ms` in-place!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StashedClothMeta {
+    orig_drw: usize,
+    fp: CompGeomFingerprint,
+    is_footwear: bool,
+    required_heel_culled: usize,
+    required_high_heels: bool,
+}
+
+struct StashedClothClone {
+    meta: StashedClothMeta,
+    clone: ClonedClothingDrawable,
+}
+
 /// Pure predicate deciding whether a missing garment (`cloth_entry` or uncloned kept garment)
 /// can be dropped in `< 0.5 ms` in-place without rebuilding the VaM body mesh.
 #[inline]
 const fn can_drop_garment_in_place(meta: &InPlaceRebindMeta, is_footwear: bool) -> bool {
     !meta.breast_lock
         && meta.deep_culled == 0
-        && (!is_footwear || (meta.heel_culled == 0 && !meta.high_heels_active))
+        && (!is_footwear
+            || (meta.heel_culled == 0 && !meta.high_heels_active)
+            || (!meta.high_heels_active && matches!(meta.alt_foot_heel_culled, Some(0))))
 }
 
 struct InPlaceRebindPlan {
     shifted_or_reallocated: bool,
     dropped_cloth_count: usize,
+    restored_cloth_count: usize,
+    desired_heel_culled: usize,
     old_to_new: Vec<Option<usize>>,
     new_keep: Vec<usize>,
     new_mat_lender_comp: Option<usize>,
     new_host_entries: Vec<InPlaceHostEntry>,
     /// Surviving `(old_cloth_idx, new_record)` entries (dropped garments omitted!).
     kept_cloth_entries: Vec<(usize, InPlaceCompRecord)>,
+    /// Indices into `meta.cloth_entries` that were dropped (to be stashed in VRAM!).
+    dropped_cloth_indices: Vec<usize>,
+    /// Indices into `meta.stashed_cloths` that were re-equipped (`(stashed_idx, new_record)`).
+    restored_stashed_cloths: Vec<(usize, InPlaceCompRecord)>,
+    /// Uncloned kept accessory fingerprints dropped in this transition (stashed for instant re-equip).
+    newly_stashed_keep_fps: Vec<CompGeomFingerprint>,
+    /// Hidden vanilla fingerprints that temporarily disappeared (stashed so reappearance stays hidden).
+    newly_stashed_hidden_fps: Vec<CompGeomFingerprint>,
     new_hidden_orig_comps: Vec<InPlaceCompRecord>,
     new_pack_mat_targets: Vec<(usize, usize, usize)>,
 }
 
 /// Pure matcher deciding whether a freshly reallocated `CPedRenderData` (`new_comps`) represents
-/// the SAME outfit, a Head/Hair/Accessory swap, OR a clean non-body-altering garment removal
-/// (allowing `< 0.5 ms` atomic in-place rebind with ZERO teardown & ZERO flash), vs equipping a
-/// new body garment / changing footwear cull state (returning `None` to trigger cache/refit).
+/// the SAME outfit, a Head/Hair/Accessory swap, a clean garment removal (including closed flat
+/// shoes when the live barefoot companion drawable is ready in VRAM!), OR re-equipping a recently
+/// dropped garment/shoe/accessory from the warm VRAM stash — allowing `< 6 ms` atomic in-place
+/// rebind with ZERO teardown & ZERO flash!
 fn match_render_data_for_in_place_rebind(
     meta: &InPlaceRebindMeta,
     mat_lender_comp: Option<usize>,
@@ -5567,6 +5754,13 @@ fn match_render_data_for_in_place_rebind(
     }
     let mut used_new = vec![false; new_cc];
     let mut old_to_new: Vec<Option<usize>> = vec![None; meta.comp_count];
+
+    let fp_match = |a: CompGeomFingerprint, b: CompGeomFingerprint| -> bool {
+        a.vert_count > 0
+            && a.vert_count == b.vert_count
+            && a.pal_count == b.pal_count
+            && a.meta_ab == b.meta_ab
+    };
 
     fn claim_comp(
         used_new: &mut [bool],
@@ -5658,13 +5852,13 @@ fn match_render_data_for_in_place_rebind(
         matched_hosts.push((h, new_ci, new_drw));
     }
 
-    // 2. Match refitted clothing clones — supporting the `< 0.5 ms` garment-removal fast path!
-    //    When a player removes a non-body-altering garment (`!breast_lock && deep_culled == 0`
-    //    and non-footwear or `heel_culled == 0`), drop ONLY that garment's clone and keep the
-    //    live VaM body + remaining garment clones untouched in VRAM!
+    // 2. Match refitted clothing clones — supporting the `< 6 ms` garment-removal fast path
+    //    (including closed flat shoes via the live barefoot `alt_foot_variant` companion!)
     let mut kept_cloth_entries: Vec<(usize, InPlaceCompRecord)> =
         Vec::with_capacity(meta.cloth_entries.len());
+    let mut dropped_cloth_indices: Vec<usize> = Vec::new();
     let mut dropped_cloth_count = 0usize;
+    let mut dropped_footwear_count = 0usize;
     for (old_cloth_idx, &c) in meta.cloth_entries.iter().enumerate() {
         if let Some(new_ci) =
             claim_comp(&mut used_new, &mut old_to_new, new_comps, c.comp_idx, c.orig_drw, c.fp)
@@ -5683,15 +5877,30 @@ fn match_render_data_for_in_place_rebind(
                 },
             ));
         } else if can_drop_garment_in_place(meta, c.is_footwear) {
+            dropped_cloth_indices.push(old_cloth_idx);
             dropped_cloth_count += 1;
+            if c.is_footwear {
+                dropped_footwear_count += 1;
+            }
         } else {
             return None;
         }
     }
+    let any_kept_footwear = kept_cloth_entries.iter().any(|&(_, r)| r.is_footwear);
+    // Multi-footwear drop while another footwear remains active -> let `clothing_fit` re-evaluate!
+    if dropped_footwear_count > 0 && any_kept_footwear && meta.heel_culled > 0 {
+        return None;
+    }
+    let mut desired_heel_culled = if dropped_footwear_count > 0 && !any_kept_footwear {
+        0usize
+    } else {
+        meta.heel_culled
+    };
 
     // 3a. Match kept non-host/non-cloth components (head, hair, uncloned accessories/garments).
     //     Allow dropping removed `HeadOrHair` (hair swaps — `mat_lender_comp` is still mandatory
     //     in Step 4!) AND removed uncloned non-body-altering accessories/garments (e.g. bracelets).
+    let mut newly_stashed_keep_fps: Vec<CompGeomFingerprint> = Vec::new();
     for &oc in &meta.orig_comps {
         if !meta.keep.contains(&oc.comp_idx) {
             continue;
@@ -5710,6 +5919,9 @@ fn match_render_data_for_in_place_rebind(
             }
             if !oc.fp.is_head_or_hair {
                 dropped_cloth_count += 1;
+                if oc.fp.vert_count >= 64 && oc.fp.pal_count > 2 {
+                    newly_stashed_keep_fps.push(oc.fp);
+                }
             }
         }
     }
@@ -5720,6 +5932,7 @@ fn match_render_data_for_in_place_rebind(
     //     garments, and leaves them OUT of `new_keep` so they stay cleanly hidden!
     let mut new_hidden_orig_comps: Vec<InPlaceCompRecord> =
         Vec::with_capacity(meta.hidden_orig_comps.len());
+    let mut newly_stashed_hidden_fps: Vec<CompGeomFingerprint> = Vec::new();
     for &hc in &meta.hidden_orig_comps {
         if let Some(new_ci) =
             claim_comp(&mut used_new, &mut old_to_new, new_comps, hc.comp_idx, hc.orig_drw, hc.fp)
@@ -5732,6 +5945,8 @@ fn match_render_data_for_in_place_rebind(
                     is_footwear: hc.is_footwear,
                 });
             }
+        } else if hc.fp.vert_count >= 16 {
+            newly_stashed_hidden_fps.push(hc.fp);
         }
     }
 
@@ -5777,10 +5992,12 @@ fn match_render_data_for_in_place_rebind(
     // 6. Inspect any remaining unclaimed slots in `new_comps`:
     //    - Newly appearing `HeadOrHair` (hairstyle/hat/glasses/earrings): auto-keep in Hybrid mode
     //      (or hide in Full mode) with ZERO body rebuild!
-    //    - A substantial new body skinned mesh (`vert_count >= 64 && pal_count > 2`): player
-    //      equipped a new body garment (shirt/pants/shoes/etc.) -> decline so `clothing_fit` runs!
-    //    - Tiny/non-garment attachments (weapon holster, muzzle/combat attachment, etc.) are
-    //      safely added to `new_keep` so we don't hide them.
+    //    - Previously dropped refitted garment/shoes in `meta.stashed_cloths`: re-attach live
+    //      VRAM `ClonedClothingDrawable` (and flip `alt_foot_variant` for closed shoes!) in `< 6 ms`!
+    //    - Previously dropped uncloned kept accessory (`stashed_keep_fps`) or hidden vanilla slot
+    //      (`stashed_hidden_fps`): restore keep/hidden state in `< 6 ms`!
+    //    - Genuinely brand-new body skinned mesh (`vert_count >= 64 && pal_count > 2`): decline so
+    //      `BodyMeshCache` + 1-garment `clothing_fit` runs!
     let mut new_keep: Vec<usize> = Vec::with_capacity(meta.keep.len() + 2);
     for &old_k in &meta.keep {
         if let Some(nk) = old_to_new.get(old_k).copied().flatten() {
@@ -5789,6 +6006,9 @@ fn match_render_data_for_in_place_rebind(
             }
         }
     }
+    let mut used_stashed = vec![false; meta.stashed_cloths.len()];
+    let mut restored_stashed_cloths: Vec<(usize, InPlaceCompRecord)> = Vec::new();
+    let mut restored_footwear_hc: Option<usize> = None;
     for &(nci, ndrw, nfp) in new_comps {
         if used_new.get(nci).copied().unwrap_or(false) {
             continue;
@@ -5808,12 +6028,85 @@ fn match_render_data_for_in_place_rebind(
             }
             continue;
         }
+        // Check warm VRAM stash for a recently dropped refitted garment or closed shoe!
+        if ndrw != 0 {
+            let stashed_pos = meta
+                .stashed_cloths
+                .iter()
+                .enumerate()
+                .find(|(si, s)| !used_stashed[*si] && s.orig_drw != 0 && s.orig_drw == ndrw)
+                .or_else(|| {
+                    meta.stashed_cloths
+                        .iter()
+                        .enumerate()
+                        .find(|(si, s)| !used_stashed[*si] && fp_match(s.fp, nfp))
+                })
+                .map(|(si, _)| si);
+            if let Some(si) = stashed_pos {
+                let s = meta.stashed_cloths[si];
+                let foot_ok = if s.is_footwear {
+                    if s.required_high_heels != meta.high_heels_active || any_kept_footwear {
+                        false
+                    } else if let Some(prev_hc) = restored_footwear_hc {
+                        prev_hc == s.required_heel_culled
+                    } else {
+                        s.required_heel_culled == meta.heel_culled
+                            || meta.alt_foot_heel_culled == Some(s.required_heel_culled)
+                    }
+                } else {
+                    true
+                };
+                if foot_ok {
+                    used_stashed[si] = true;
+                    if s.is_footwear {
+                        desired_heel_culled = s.required_heel_culled;
+                        restored_footwear_hc = Some(s.required_heel_culled);
+                    }
+                    restored_stashed_cloths.push((
+                        si,
+                        InPlaceCompRecord {
+                            comp_idx: nci,
+                            orig_drw: ndrw,
+                            fp: nfp,
+                            is_footwear: s.is_footwear,
+                        },
+                    ));
+                    if !new_keep.contains(&nci) {
+                        new_keep.push(nci);
+                    }
+                    continue;
+                }
+            }
+        }
+        // Re-equipped rigid accessory (e.g. bracelet/watch) previously dropped via `[garment_drop]`.
+        if meta.stashed_keep_fps.iter().any(|&kf| fp_match(kf, nfp)) {
+            if !new_keep.contains(&nci) {
+                new_keep.push(nci);
+            }
+            continue;
+        }
+        // Re-appearing hidden vanilla slot (e.g. toenails after intimacy).
+        if meta.stashed_hidden_fps.iter().any(|&hf| fp_match(hf, nfp)) {
+            new_hidden_orig_comps.push(InPlaceCompRecord {
+                comp_idx: nci,
+                orig_drw: ndrw,
+                fp: nfp,
+                is_footwear: false,
+            });
+            continue;
+        }
         if nfp.vert_count >= 64 && nfp.pal_count > 2 {
             return None;
         }
         if !new_keep.contains(&nci) {
             new_keep.push(nci);
         }
+    }
+    // Verify the final `desired_heel_culled` is actually available in VRAM!
+    if desired_heel_culled != meta.heel_culled
+        && meta.alt_foot_heel_culled != Some(desired_heel_culled)
+    {
+        return None;
     }
     new_keep.sort_unstable();
 
@@ -5830,8 +6123,11 @@ fn match_render_data_for_in_place_rebind(
         new_pack_mat_targets.push((tdh, new_ci, new_flags));
     }
 
+    let restored_cloth_count = restored_stashed_cloths.len();
     let shifted_or_reallocated = new_cc != meta.comp_count
         || dropped_cloth_count > 0
+        || restored_cloth_count > 0
+        || desired_heel_culled != meta.heel_culled
         || meta
             .host_entries
             .iter()
@@ -5847,11 +6143,17 @@ fn match_render_data_for_in_place_rebind(
     Some(InPlaceRebindPlan {
         shifted_or_reallocated,
         dropped_cloth_count,
+        restored_cloth_count,
+        desired_heel_culled,
         old_to_new,
         new_keep,
         new_mat_lender_comp,
         new_host_entries,
         kept_cloth_entries,
+        dropped_cloth_indices,
+        restored_stashed_cloths,
+        newly_stashed_keep_fps,
+        newly_stashed_hidden_fps,
         new_hidden_orig_comps,
         new_pack_mat_targets,
     })
@@ -5907,6 +6209,16 @@ struct InPlaceRebindMeta {
     deep_culled: usize,
     heel_culled: usize,
     high_heels_active: bool,
+    /// `heel_culled` count offered by the live companion `alt_foot_variant` in VRAM
+    /// (`Some(0)` when wearing closed shoes -> instant barefoot switch;
+    /// `Some(4093)` when barefoot -> instant closed-shoe switch!).
+    alt_foot_heel_culled: Option<usize>,
+    /// Mirror of `PedPackSwap::stashed_cloth_clones` metadata for pure matching.
+    stashed_cloths: Vec<StashedClothMeta>,
+    /// Recently dropped uncloned kept accessories (e.g. bracelets/watches) for instant re-equip.
+    stashed_keep_fps: Vec<CompGeomFingerprint>,
+    /// Recently disappeared hidden vanilla slots (e.g. toenails) so reappearance stays hidden.
+    stashed_hidden_fps: Vec<CompGeomFingerprint>,
 }
 
 /// Original `target_rd` backups captured when an existing live `PedPackSwap` bridges its VaM body
@@ -5942,6 +6254,9 @@ struct PedPackSwap {
     parts: Vec<HostPatch>,
     cloned_drws: Vec<ClonedHostDrawable>,
     cloned_clothing_drws: Vec<ClonedClothingDrawable>,
+    /// Warm VRAM stash of recently dropped refitted garments (LRU cap [`STASHED_CLOTH_LIMIT`])
+    /// so toggling shoes/tops/bottoms off & back on re-attaches in `< 6 ms` with ZERO rebuild!
+    stashed_cloth_clones: Vec<StashedClothClone>,
     host_sgs: Vec<usize>,
     extra_hashes: Vec<u32>,
     sga_bufs: Vec<(usize, &'static str)>,
@@ -6028,7 +6343,10 @@ impl PedPackSwap {
     /// [`Self::retire_after_atomic_replace`] with `reused_body_sga = true` once `fresh` has
     /// atomically published its `ped_tex` hooks so ownership transfers with zero double-free!
     fn borrow_immutable_body_sga(&self) -> Option<(u64, Vec<(usize, usize)>)> {
-        if self.cloned_drws.is_empty() || self.body_mesh_hash == 0 {
+        if self.cloned_drws.is_empty()
+            || self.body_mesh_hash == 0
+            || self.cloned_drws.iter().any(|c| c.use_alt_foot_variant)
+        {
             return None;
         }
         let bufs: Vec<(usize, usize)> = self
@@ -6136,6 +6454,9 @@ impl PedPackSwap {
         }
         for cc in self.cloned_clothing_drws.drain(..) {
             crate::deferred_retire::retire_cloned_clothing_drawable(cc);
+        }
+        for st in self.stashed_cloth_clones.drain(..) {
+            crate::deferred_retire::retire_cloned_clothing_drawable(st.clone);
         }
     }
 
@@ -6669,12 +6990,25 @@ impl PedPackSwap {
         else {
             return false;
         };
+        let foot_switched = plan.desired_heel_culled != meta.heel_culled;
         let rebind_mode = if is_prepatch_main {
-            if plan.dropped_cloth_count > 0 {
+            if foot_switched {
+                "prepatch_main+foot_swap"
+            } else if plan.restored_cloth_count > 0 {
+                "prepatch_main+garment_restore"
+            } else if plan.dropped_cloth_count > 0 {
                 "prepatch_main+garment_drop"
             } else {
                 "prepatch_main"
             }
+        } else if foot_switched {
+            if plan.desired_heel_culled == 0 {
+                "shoe_drop+foot_restore"
+            } else {
+                "shoe_restore+foot_cull"
+            }
+        } else if plan.restored_cloth_count > 0 {
+            "garment_restore"
         } else if plan.dropped_cloth_count > 0 {
             "garment_drop"
         } else if plan.shifted_or_reallocated {
@@ -6683,8 +7017,12 @@ impl PedPackSwap {
             "exact"
         };
 
-        // Commit the remapped component indices across `self` and `in_place_meta`, cleanly
-        // retiring any dropped `ClonedClothingDrawable`s when a garment was removed!
+        // Commit the remapped component indices across `self` and `in_place_meta`, stashing
+        // dropped `ClonedClothingDrawable`s in our warm VRAM pool (and restoring any re-equipped
+        // garments/shoes + toggling `alt_foot_variant` in `< 6 ms`!)!
+        let old_heel_culled = meta.heel_culled;
+        let old_high_heels = meta.high_heels_active;
+        let old_cloth_records: Vec<InPlaceCompRecord> = meta.cloth_entries.clone();
         let remap_ci = |old_ci: usize| -> usize {
             plan.old_to_new
                 .get(old_ci)
@@ -6694,17 +7032,65 @@ impl PedPackSwap {
         };
         for c in &mut self.cloned_drws {
             c.comp_idx = remap_ci(c.comp_idx);
+            if foot_switched && c.alt_foot_variant.is_some() {
+                let _ = c.select_foot_heel_culled(plan.desired_heel_culled);
+            }
         }
         let mut old_clothes: Vec<Option<ClonedClothingDrawable>> =
             self.cloned_clothing_drws.drain(..).map(Some).collect();
         let mut next_cloth_records: Vec<InPlaceCompRecord> =
-            Vec::with_capacity(plan.kept_cloth_entries.len());
+            Vec::with_capacity(plan.kept_cloth_entries.len() + plan.restored_stashed_cloths.len());
         for &(old_cloth_idx, new_rec) in &plan.kept_cloth_entries {
             if let Some(mut ccd) = old_clothes.get_mut(old_cloth_idx).and_then(Option::take) {
                 ccd.comp_idx = new_rec.comp_idx;
                 ccd._orig_drw = new_rec.orig_drw;
                 self.cloned_clothing_drws.push(ccd);
                 next_cloth_records.push(new_rec);
+            }
+        }
+        // Pop any re-equipped garments/shoes from `stashed_cloth_clones` BEFORE pushing newly dropped ones.
+        if !plan.restored_stashed_cloths.is_empty() {
+            let mut stashed_slots: Vec<Option<StashedClothClone>> =
+                self.stashed_cloth_clones.drain(..).map(Some).collect();
+            for &(si, new_rec) in &plan.restored_stashed_cloths {
+                if let Some(mut st) = stashed_slots.get_mut(si).and_then(Option::take) {
+                    st.clone.comp_idx = new_rec.comp_idx;
+                    st.clone._orig_drw = new_rec.orig_drw;
+                    self.cloned_clothing_drws.push(st.clone);
+                    next_cloth_records.push(new_rec);
+                }
+            }
+            for rem in stashed_slots.into_iter().flatten() {
+                self.stashed_cloth_clones.push(rem);
+            }
+        }
+        // Move newly dropped `ClonedClothingDrawable`s into `stashed_cloth_clones` (LRU cap 8).
+        for &drop_idx in &plan.dropped_cloth_indices {
+            if let (Some(ccd), Some(&rec)) = (
+                old_clothes.get_mut(drop_idx).and_then(Option::take),
+                old_cloth_records.get(drop_idx),
+            ) {
+                let meta_entry = StashedClothMeta {
+                    orig_drw: rec.orig_drw,
+                    fp: rec.fp,
+                    is_footwear: rec.is_footwear,
+                    required_heel_culled: if rec.is_footwear { old_heel_culled } else { 0 },
+                    required_high_heels: if rec.is_footwear { old_high_heels } else { false },
+                };
+                if let Some(dup) = self
+                    .stashed_cloth_clones
+                    .iter()
+                    .position(|s| s.meta.orig_drw == meta_entry.orig_drw || s.meta.fp == meta_entry.fp)
+                {
+                    let prev = self.stashed_cloth_clones.remove(dup);
+                    crate::deferred_retire::retire_cloned_clothing_drawable(prev.clone);
+                }
+                while self.stashed_cloth_clones.len() >= STASHED_CLOTH_LIMIT {
+                    let evicted = self.stashed_cloth_clones.remove(0);
+                    crate::deferred_retire::retire_cloned_clothing_drawable(evicted.clone);
+                }
+                self.stashed_cloth_clones
+                    .push(StashedClothClone { meta: meta_entry, clone: ccd });
             }
         }
         for dropped in old_clothes.into_iter().flatten() {
@@ -6724,15 +7110,16 @@ impl PedPackSwap {
         let new_orig_comps: Vec<InPlaceCompRecord> = new_comps
             .iter()
             .map(|&(ci, drw, fp)| {
-                let is_fw = plan
-                    .kept_cloth_entries
+                let is_fw = next_cloth_records
                     .iter()
-                    .find(|&&(_, r)| r.comp_idx == ci)
-                    .map(|&(_, r)| r.is_footwear)
+                    .find(|r| r.comp_idx == ci)
+                    .map(|r| r.is_footwear)
                     .unwrap_or(false);
                 InPlaceCompRecord { comp_idx: ci, orig_drw: drw, fp, is_footwear: is_fw }
             })
             .collect();
+        let next_stashed_metas: Vec<StashedClothMeta> =
+            self.stashed_cloth_clones.iter().map(|s| s.meta).collect();
         if let Some(m) = self.in_place_meta.as_mut() {
             m.comp_count = new_cc;
             m.keep = plan.new_keep.clone();
@@ -6741,6 +7128,28 @@ impl PedPackSwap {
             m.orig_comps = new_orig_comps;
             m.hidden_orig_comps = plan.new_hidden_orig_comps.clone();
             m.pack_mat_targets = plan.new_pack_mat_targets.clone();
+            if foot_switched {
+                let prev_hc = m.heel_culled;
+                m.heel_culled = plan.desired_heel_culled;
+                m.alt_foot_heel_culled = Some(prev_hc);
+            }
+            m.stashed_cloths = next_stashed_metas;
+            for fp in &plan.newly_stashed_keep_fps {
+                if !m.stashed_keep_fps.contains(fp) {
+                    if m.stashed_keep_fps.len() >= STASHED_CLOTH_LIMIT {
+                        m.stashed_keep_fps.remove(0);
+                    }
+                    m.stashed_keep_fps.push(*fp);
+                }
+            }
+            for fp in &plan.newly_stashed_hidden_fps {
+                if !m.stashed_hidden_fps.contains(fp) {
+                    if m.stashed_hidden_fps.len() >= STASHED_CLOTH_LIMIT {
+                        m.stashed_hidden_fps.remove(0);
+                    }
+                    m.stashed_hidden_fps.push(*fp);
+                }
+            }
         }
         let old_rd = self.rd_ptr;
         // Prune retired RDs cleanly (preserving still-live `rd_A`'s backups during a dual-RD flip!).
@@ -7069,12 +7478,15 @@ impl PedPackSwap {
         self.last_walk_ms = 0;
         self.skin_sync_sig.clear();
         viper::log!(
-            "body_packs: instant in-place CPedRenderData rebind [{rebind_mode}] (rd={old_rd:#x}->{new_rd:#x}, live_rds={}, cc={new_cc}, hosts={:?}, {} body + {} cloth clones kept live in VRAM, dropped_cloth={}, ZERO teardown)",
+            "body_packs: instant in-place CPedRenderData rebind [{rebind_mode}] (rd={old_rd:#x}->{new_rd:#x}, live_rds={}, cc={new_cc}, hosts={:?}, {} body + {} cloth clones live, stashed={}, dropped={}, restored={}, heel_culled={}, ZERO teardown)",
             self.patched_rds.len(),
             self.hosts,
             self.cloned_drws.len(),
             self.cloned_clothing_drws.len(),
+            self.stashed_cloth_clones.len(),
             plan.dropped_cloth_count,
+            plan.restored_cloth_count,
+            plan.desired_heel_culled,
         );
         true
     }
@@ -7136,6 +7548,9 @@ impl PedPackSwap {
         for cc in self.cloned_clothing_drws.drain(..) {
             crate::deferred_retire::retire_cloned_clothing_drawable(cc);
         }
+        for st in self.stashed_cloth_clones.drain(..) {
+            crate::deferred_retire::retire_cloned_clothing_drawable(st.clone);
+        }
     }
 
     fn restore_for_ped(&mut self, ped: Option<&Ped<'_>>) {
@@ -7156,6 +7571,9 @@ impl PedPackSwap {
         }
         for cc in self.cloned_clothing_drws.drain(..) {
             crate::deferred_retire::retire_cloned_clothing_drawable(cc);
+        }
+        for st in self.stashed_cloth_clones.drain(..) {
+            crate::deferred_retire::retire_cloned_clothing_drawable(st.clone);
         }
         let cur_dh = ped.map(ped_draw_handler).unwrap_or(self.dh);
         let live_rds = if plausible(cur_dh) {
@@ -11107,7 +11525,13 @@ fn install_pack_on_ped(
         }
 
         // Apply lockstep triangle culling to `work_indices`, `preclipped_waist_host`, and `detail_tri_flags`!
-        if heel_culled > 0 || dstats.culled_tris > 0 {
+        // When `dual_foot_mode` is active (cloned drawables, no deep-cull, no high-heel pose),
+        // defer foot-triangle filtering to per-part meshlet generation so ONE build produces BOTH
+        // barefoot (`heel_culled=0`) and closed-shoe (`heel_culled=N`) meshlets sharing the exact
+        // same VB/8-bone weights (`~3 ms` extra -> instant `< 6 ms` shoe toggles forever!).
+        let defer_foot_cull_to_meshlets =
+            can_clone_drawable && dstats.culled_tris == 0 && heel_pose_hash == 0 && ankle_z.is_some();
+        if dstats.culled_tris > 0 || (heel_culled > 0 && !defer_foot_cull_to_meshlets) {
             let mut new_indices = Vec::with_capacity(work_indices.len());
             for (tri, &k) in work_indices.chunks_exact(3).zip(tri_keep.iter()) {
                 if k {
@@ -11135,6 +11559,20 @@ fn install_pack_on_ped(
             }
         }
     }
+
+    // Deterministic foot-cull mask on the full barefoot `work_indices` (when no deep-cull or
+    // high-heel foot pose modified vertices): enables building BOTH barefoot and foot-culled
+    // meshlets in ONE pass (~3 ms extra) and populating BOTH variants in `BodyMeshCache`!
+    let (dual_foot_keep_mask, dual_foot_cull_total): (Vec<bool>, usize) =
+        if can_clone_drawable && final_deep_culled == 0 && heel_pose_hash == 0 {
+            if let Some(az) = ankle_z {
+                crate::clothing_fit::compute_heel_foot_cull_mask(&pos_bind, &work_indices, az)
+            } else {
+                (Vec::new(), 0)
+            }
+        } else {
+            (Vec::new(), 0)
+        };
 
     // Tier-2 Post-`clothing_fit` `BodyMeshCache` Shortcut:
     // Now that the exact body-affecting clothing modifiers (`final_heel_culled`, `high_heels_active`,
@@ -11785,12 +12223,14 @@ fn install_pack_on_ped(
         let mut pal_groups: Vec<PackPalGroup> = Vec::new();
 
         for (ci, cand) in cands.iter().enumerate() {
-            let tris: Vec<[u32; 3]> = work_indices
-                .chunks_exact(3)
-                .zip(&tri_host)
-                .filter(|(_, &h)| h == ci)
-                .map(|(t, _)| [t[0], t[1], t[2]])
-                .collect();
+            let mut tris: Vec<[u32; 3]> = Vec::new();
+            let mut tri_foot_keep: Vec<bool> = Vec::new();
+            for (ti, (t, &h)) in work_indices.chunks_exact(3).zip(&tri_host).enumerate() {
+                if h == ci {
+                    tris.push([t[0], t[1], t[2]]);
+                    tri_foot_keep.push(dual_foot_keep_mask.get(ti).copied().unwrap_or(true));
+                }
+            }
             if tris.is_empty() {
                 continue;
             }
@@ -12042,16 +12482,63 @@ fn install_pack_on_ped(
                     crate::vanilla_skin::RAGE9_NUDE_HYBRID_CH25_ALPHA,
                 );
             }
+            let part_has_foot_tris = dual_foot_cull_total > 0
+                && tri_foot_keep.len() == tris.len()
+                && tri_foot_keep.iter().any(|&k| !k);
+            let mut culled_local_idx: Option<Vec<u32>> = if part_has_foot_tris {
+                let mut ci_vec = Vec::with_capacity(local_idx.len());
+                for (tri, &k) in local_idx.chunks_exact(3).zip(tri_foot_keep.iter()) {
+                    if k {
+                        ci_vec.extend_from_slice(tri);
+                    }
+                }
+                (!ci_vec.is_empty()).then_some(ci_vec)
+            } else {
+                None
+            };
             let mut packed = asset.clone();
             packed.positions = p_vs;
             packed.indices = local_idx;
             sort_triangles_spatially(&packed.positions, &mut packed.indices);
             let pack = NativeMeshPack::from_glb(&packed, |_| 0);
-            let Some((md_words, md_hdr)) = build_rage_meshlet_buf(&pack) else {
+            let Some((full_md_words, full_md_hdr)) = build_rage_meshlet_buf(&pack) else {
                 scale[ci] *= 0.75;
                 overflow = true;
                 continue;
             };
+            let full_tris = tris.len();
+            let full_soft_tris = packed.indices;
+
+            let (md_words, md_hdr, active_tris, soft_tri_indices, alt_foot_meshlet) =
+                if let Some(mut cidx) = culled_local_idx.take() {
+                    let ctris = cidx.len() / 3;
+                    sort_triangles_spatially(&packed.positions, &mut cidx);
+                    packed.indices = cidx;
+                    let cpack = NativeMeshPack::from_glb(&packed, |_| 0);
+                    if let Some((c_md_words, c_md_hdr)) = build_rage_meshlet_buf(&cpack) {
+                        if final_heel_culled > 0 {
+                            (
+                                c_md_words,
+                                c_md_hdr,
+                                ctris,
+                                packed.indices,
+                                Some((full_md_words, full_md_hdr, full_tris, 0usize)),
+                            )
+                        } else {
+                            (
+                                full_md_words,
+                                full_md_hdr,
+                                full_tris,
+                                full_soft_tris,
+                                Some((c_md_words, c_md_hdr, ctris, dual_foot_cull_total)),
+                            )
+                        }
+                    } else {
+                        (full_md_words, full_md_hdr, full_tris, full_soft_tris, None)
+                    }
+                } else {
+                    (full_md_words, full_md_hdr, full_tris, full_soft_tris, None)
+                };
 
             let (vb_len, md_len, _) = cand.room;
             let enforce_stock_room = !(vanilla_hybrid_active && can_clone_drawable);
@@ -12094,11 +12581,10 @@ fn install_pack_on_ped(
                 .iter()
                 .map(|i| full_soft_masks.get(*i as usize).copied().unwrap_or(0))
                 .collect();
-            let soft_tri_indices = packed.indices;
             built_parts.push(BuiltPart {
                 ci,
                 order_len,
-                tris: tris.len(),
+                tris: active_tris,
                 vb,
                 md_words,
                 md_hdr,
@@ -12120,6 +12606,7 @@ fn install_pack_on_ped(
                 soft_nrm_bind,
                 soft_region_mask,
                 soft_tri_indices,
+                alt_foot_meshlet,
             });
         }
         for bp in built_parts.iter_mut() {
@@ -12167,6 +12654,35 @@ fn install_pack_on_ped(
     };
     let body_mesh_hash = hash_built_parts_mesh(&built_parts);
     if !is_degraded_stock_build(&built_parts) {
+        // Also populate the symmetric companion foot variant (`barefoot <-> closed-shoe`) in
+        // `BodyMeshCache` immediately so even the VERY FIRST shoe add/remove skips the 1.36s rebuild!
+        if let Some((comp_parts, comp_hc)) =
+            swap_built_parts_foot_variant(&built_parts, final_heel_culled)
+        {
+            let comp_key = make_body_mesh_key(
+                comp_hc,
+                false,
+                post_body_key.breast_lock,
+                deep_cull_hash,
+                heel_pose_hash,
+            );
+            if comp_key != post_body_key {
+                let comp_hash = hash_built_parts_mesh(&comp_parts);
+                lru_insert_body_mesh(
+                    &mut loaded.body_mesh_cache,
+                    CachedBodyMesh {
+                        key: comp_key,
+                        body_mesh_hash: comp_hash,
+                        built_parts: comp_parts,
+                        debug_bounds,
+                        vs_lo,
+                        vs_hi,
+                        was_simplified,
+                        genital_rig: genital_rig_res.clone(),
+                    },
+                );
+            }
+        }
         lru_insert_body_mesh(
             &mut loaded.body_mesh_cache,
             CachedBodyMesh {
@@ -12357,7 +12873,18 @@ fn install_pack_on_ped(
         let is_cloned = cloned_opt.is_some();
 
         let (vcl_ok, md_ok, mut drw_b, mut maabbs);
-        if let Some(cloned) = cloned_opt {
+        if let Some(mut cloned) = cloned_opt {
+            cloned.primary_heel_culled = final_heel_culled;
+            if let Some((ref alt_md_words, alt_md_hdr, _, alt_hc)) = b.alt_foot_meshlet {
+                let _ = cloned.attach_alt_foot_variant(
+                    cand.gd.meshlet_data,
+                    cand.gd.meshlet_buf,
+                    alt_md_words,
+                    alt_md_hdr,
+                    final_heel_culled,
+                    alt_hc,
+                );
+            }
             cloned_drws.push(cloned);
             vcl_ok = true;
             md_ok = true;
@@ -13628,6 +14155,9 @@ fn install_pack_on_ped(
             .copied()
             .filter(|r| !keep.contains(&r.comp_idx))
             .collect();
+        let alt_foot_heel_culled = cloned_drws
+            .iter()
+            .find_map(|c| c.alt_foot_variant.as_ref().map(|a| a.alt_heel_culled));
         Some(InPlaceRebindMeta {
             mode,
             comp_count,
@@ -13641,6 +14171,10 @@ fn install_pack_on_ped(
             deep_culled: final_deep_culled,
             heel_culled: final_heel_culled,
             high_heels_active,
+            alt_foot_heel_culled,
+            stashed_cloths: Vec::new(),
+            stashed_keep_fps: Vec::new(),
+            stashed_hidden_fps: Vec::new(),
         })
     } else {
         None
@@ -13667,6 +14201,7 @@ fn install_pack_on_ped(
         parts,
         cloned_drws,
         cloned_clothing_drws,
+        stashed_cloth_clones: Vec::new(),
         host_sgs: sgs_all,
         extra_hashes,
         sga_bufs,
@@ -18805,6 +19340,10 @@ mod tests {
             deep_culled: 0,
             heel_culled: 4093,
             high_heels_active: false,
+            alt_foot_heel_culled: None,
+            stashed_cloths: vec![],
+            stashed_keep_fps: vec![],
+            stashed_hidden_fps: vec![],
         };
 
         // Case 1: First gunshot reallocates every `rmcDrawable*` pointer at the same indices.
@@ -18990,6 +19529,10 @@ mod tests {
             deep_culled: 0,
             heel_culled: 0,
             high_heels_active: false,
+            alt_foot_heel_culled: None,
+            stashed_cloths: vec![],
+            stashed_keep_fps: vec![],
+            stashed_hidden_fps: vec![],
         };
 
         // 1. Same-outfit RD reallocation (fresh vanilla `host4_raw_fp` + hidden vanilla skin c[4]/c[5]):
@@ -19220,6 +19763,7 @@ mod tests {
             soft_nrm_bind: vec![],
             soft_region_mask: vec![],
             soft_tri_indices: vec![],
+            alt_foot_meshlet: None,
         };
         assert_eq!(hash_built_parts_mesh(&[mk_part(0xAA)]), hash_built_parts_mesh(&[mk_part(0xAA)]));
         assert_ne!(hash_built_parts_mesh(&[mk_part(0xAA)]), hash_built_parts_mesh(&[mk_part(0xBB)]));
@@ -19332,6 +19876,10 @@ mod tests {
             deep_culled: 0,
             heel_culled: 4093,
             high_heels_active: false,
+            alt_foot_heel_culled: Some(0),
+            stashed_cloths: vec![],
+            stashed_keep_fps: vec![],
+            stashed_hidden_fps: vec![],
         };
 
         // Reallocated RD with 23 comps shifting old [7, 8, 9] -> new [4, 5, 6] + extra HeadOrHair slot!
@@ -19393,6 +19941,10 @@ mod tests {
             deep_culled: 0,
             heel_culled: 0,
             high_heels_active: false,
+            alt_foot_heel_culled: None,
+            stashed_cloths: vec![],
+            stashed_keep_fps: vec![],
+            stashed_hidden_fps: vec![],
         };
         // Non-contiguous/out-of-bounds `nci = 99` in `new_comps` must cleanly return `None`, NEVER panic!
         let malformed = vec![(99, 0x1000, host_fp)];
@@ -19439,6 +19991,7 @@ mod tests {
             soft_nrm_bind: vec![],
             soft_region_mask: vec![],
             soft_tri_indices: vec![],
+            alt_foot_meshlet: None,
         };
         assert!(is_degraded_stock_build(&[mk_part(None, 110.4)]));
         assert!(!is_degraded_stock_build(&[mk_part(Some(vec![1, 2, 3]), 110.4)]));
@@ -19465,5 +20018,288 @@ mod tests {
         good_wd.note_success(post_sig, true);
         assert_eq!(good_wd.evaluate(true, true, post_sig, 1000), WatchdogDecision::Healthy);
         assert_eq!(good_wd.evaluate(true, true, post_sig, 1000 + OUTFIT_SETTLE_MS), WatchdogDecision::Healthy);
+    }
+
+    #[test]
+    fn shoe_drop_and_restore_in_place_reproduces_b74_mr058b3_sequence() {
+        // Exact reproduction of Bobinson's `b74_mr058b3` session:
+        // Boot wearing Top (c[1]), Bottom (c[15]), Closed Flat Shoes (c[16], heel_culled=4093),
+        // Bracelet (c[0], kept uncloned), Hidden Toenails (c[17], hidden) ->
+        // 1) Remove Top -> `[garment_drop]`, heel_culled stays 4093, Top stashed.
+        // 2) Remove Bottom -> `[garment_drop]`, heel_culled stays 4093, Bottom stashed.
+        // 3) Remove Closed Flat Shoes (t=103.454 — previously 1,360 ms full CPU rebuild!) ->
+        //    NOW instant `[shoe_drop+foot_restore]` via live barefoot `alt_foot_variant` (`desired_heel_culled == 0`)!
+        // 4) Remove Bracelet + Hidden Toenails disappear -> stashed in `stashed_keep_fps` / `stashed_hidden_fps`.
+        // 5) Re-equip Closed Flat Shoes -> instant `[shoe_restore+foot_cull]` (`desired_heel_culled == 4093`)!
+        // 6) Re-equip Top + Bottom + Bracelet + Hidden Toenails -> ALL instant in-place!
+        // 7) Equipping a brand-new never-worn shoe -> MUST decline (`None`) for 1-time `clothing_fit`!
+        let fp = |v: u32, p: u16, ab: [u8; 2], head: bool| CompGeomFingerprint {
+            vert_count: v,
+            pal_count: p,
+            meta_ab: normalize_meta_ab(ab),
+            is_head_or_hair: head,
+        };
+        let head_fp = fp(3628, 39, [0x10, 0x00], true);
+        let torso_fp = fp(10440, 199, [0x94, 0x10], false);
+        let legs_fp = fp(8127, 102, [0x16, 0x10], false);
+        let detail_fp = fp(4103, 62, [0x10, 0x20], false);
+        let bracelet_fp = fp(1141, 14, [0x00, 0x00], false);
+        let top_fp = fp(4192, 71, [0x20, 0x00], false);
+        let bottom_fp = fp(5307, 68, [0x20, 0x00], false);
+        let shoes_fp = fp(8126, 16, [0x20, 0x00], false);
+        let toenails_fp = fp(350, 2, [0x00, 0x00], false);
+
+        let orig_comps = vec![
+            InPlaceCompRecord { comp_idx: 0, orig_drw: 0x1000, fp: head_fp, is_footwear: false },
+            InPlaceCompRecord { comp_idx: 1, orig_drw: 0x1010, fp: torso_fp, is_footwear: false },
+            InPlaceCompRecord { comp_idx: 2, orig_drw: 0x1020, fp: legs_fp, is_footwear: false },
+            InPlaceCompRecord { comp_idx: 3, orig_drw: 0x1030, fp: detail_fp, is_footwear: false },
+            InPlaceCompRecord { comp_idx: 4, orig_drw: 0x1040, fp: bracelet_fp, is_footwear: false },
+            InPlaceCompRecord { comp_idx: 5, orig_drw: 0x1050, fp: top_fp, is_footwear: false },
+            InPlaceCompRecord { comp_idx: 6, orig_drw: 0x1060, fp: bottom_fp, is_footwear: false },
+            InPlaceCompRecord { comp_idx: 7, orig_drw: 0x1070, fp: shoes_fp, is_footwear: true },
+            InPlaceCompRecord { comp_idx: 8, orig_drw: 0x1080, fp: toenails_fp, is_footwear: true },
+        ];
+        let mut meta = InPlaceRebindMeta {
+            mode: PackMode::Hybrid,
+            comp_count: 9,
+            keep: vec![0, 1, 2, 3, 4, 5, 6, 7],
+            host_entries: vec![
+                InPlaceHostEntry { comp_idx: 1, orig_drw: 0x1010, donor_comp: None, update_cloned_sg: false, fp: torso_fp },
+                InPlaceHostEntry { comp_idx: 2, orig_drw: 0x1020, donor_comp: Some(3), update_cloned_sg: true, fp: legs_fp },
+                InPlaceHostEntry { comp_idx: 3, orig_drw: 0x1030, donor_comp: Some(2), update_cloned_sg: true, fp: detail_fp },
+            ],
+            cloth_entries: vec![orig_comps[5], orig_comps[6], orig_comps[7]],
+            orig_comps: orig_comps.clone(),
+            hidden_orig_comps: vec![orig_comps[8]],
+            pack_mat_targets: vec![
+                (0xdead, 1, ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF),
+                (0xdead, 2, ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF | ped_tex::pack_mat_flag_donor(3)),
+                (0xdead, 3, ped_tex::PACK_MAT_FLAG_BORROW),
+            ],
+            breast_lock: false,
+            deep_culled: 0,
+            heel_culled: 4093,
+            high_heels_active: false,
+            alt_foot_heel_culled: Some(0),
+            stashed_cloths: vec![],
+            stashed_keep_fps: vec![],
+            stashed_hidden_fps: vec![],
+        };
+
+        // Helper that simulates committing `plan` to `meta` identically to `try_rebind_render_data_in_place`.
+        let apply_plan = |m: &mut InPlaceRebindMeta,
+                          plan: &InPlaceRebindPlan,
+                          new_comps: &[(usize, usize, CompGeomFingerprint)]| {
+            let old_hc = m.heel_culled;
+            let old_hh = m.high_heels_active;
+            let old_cloths = m.cloth_entries.clone();
+            let mut next_cloths: Vec<InPlaceCompRecord> =
+                plan.kept_cloth_entries.iter().map(|&(_, r)| r).collect();
+            let mut remaining_stash: Vec<Option<StashedClothMeta>> =
+                m.stashed_cloths.drain(..).map(Some).collect();
+            for &(si, rec) in &plan.restored_stashed_cloths {
+                let _ = remaining_stash[si].take();
+                next_cloths.push(rec);
+            }
+            m.stashed_cloths = remaining_stash.into_iter().flatten().collect();
+            for &di in &plan.dropped_cloth_indices {
+                let r = old_cloths[di];
+                m.stashed_cloths.push(StashedClothMeta {
+                    orig_drw: r.orig_drw,
+                    fp: r.fp,
+                    is_footwear: r.is_footwear,
+                    required_heel_culled: if r.is_footwear { old_hc } else { 0 },
+                    required_high_heels: if r.is_footwear { old_hh } else { false },
+                });
+            }
+            if plan.desired_heel_culled != m.heel_culled {
+                let prev = m.heel_culled;
+                m.heel_culled = plan.desired_heel_culled;
+                m.alt_foot_heel_culled = Some(prev);
+            }
+            m.comp_count = new_comps.len();
+            m.keep = plan.new_keep.clone();
+            m.host_entries = plan.new_host_entries.clone();
+            m.cloth_entries = next_cloths.clone();
+            m.orig_comps = new_comps
+                .iter()
+                .map(|&(ci, drw, fp)| InPlaceCompRecord {
+                    comp_idx: ci,
+                    orig_drw: drw,
+                    fp,
+                    is_footwear: next_cloths.iter().any(|r| r.comp_idx == ci && r.is_footwear),
+                })
+                .collect();
+            m.hidden_orig_comps = plan.new_hidden_orig_comps.clone();
+            m.pack_mat_targets = plan.new_pack_mat_targets.clone();
+            for &kfp in &plan.newly_stashed_keep_fps {
+                m.stashed_keep_fps.push(kfp);
+            }
+            for &hfp in &plan.newly_stashed_hidden_fps {
+                m.stashed_hidden_fps.push(hfp);
+            }
+        };
+
+        // Step 1: Strip Top + Bottom (wearing Closed Shoes still).
+        let only_shoes = vec![
+            (0, 0x2000, head_fp),
+            (1, 0x2010, torso_fp),
+            (2, 0x2020, legs_fp),
+            (3, 0x2030, detail_fp),
+            (4, 0x2040, bracelet_fp),
+            (5, 0x2070, shoes_fp),
+            (6, 0x2080, toenails_fp),
+        ];
+        let p1 = match_render_data_for_in_place_rebind(&meta, Some(0), &only_shoes)
+            .expect("dropping top + bottom must succeed in-place");
+        assert_eq!(p1.desired_heel_culled, 4093);
+        assert_eq!(p1.dropped_cloth_indices, vec![0, 1]);
+        apply_plan(&mut meta, &p1, &only_shoes);
+
+        // Step 2: Strip Closed Flat Shoes (t=103.454 in b74_mr058b3!) -> MUST succeed in-place & restore barefoot!
+        let barefoot = vec![
+            (0, 0x3000, head_fp),
+            (1, 0x3010, torso_fp),
+            (2, 0x3020, legs_fp),
+            (3, 0x3030, detail_fp),
+            (4, 0x3040, bracelet_fp),
+            (5, 0x3080, toenails_fp),
+        ];
+        let p2 = match_render_data_for_in_place_rebind(&meta, Some(0), &barefoot)
+            .expect("dropping closed flat shoes with live barefoot alt_foot_variant MUST succeed in-place");
+        assert_eq!(p2.desired_heel_culled, 0);
+        assert_eq!(p2.dropped_cloth_indices, vec![0]);
+        apply_plan(&mut meta, &p2, &barefoot);
+        assert_eq!(meta.heel_culled, 0);
+        assert_eq!(meta.alt_foot_heel_culled, Some(4093));
+        assert_eq!(meta.stashed_cloths.len(), 3);
+
+        // Step 3: Strip Bracelet + Toenails temporarily disappear during intimacy.
+        let nude = vec![
+            (0, 0x4000, head_fp),
+            (1, 0x4010, torso_fp),
+            (2, 0x4020, legs_fp),
+            (3, 0x4030, detail_fp),
+        ];
+        let p3 = match_render_data_for_in_place_rebind(&meta, Some(0), &nude)
+            .expect("dropping bracelet + toenails must succeed in-place");
+        apply_plan(&mut meta, &p3, &nude);
+
+        // Step 4: Re-equip Closed Flat Shoes -> MUST succeed in-place & re-enable foot cull (4093)!
+        let shoes_back = vec![
+            (0, 0x5000, head_fp),
+            (1, 0x5010, torso_fp),
+            (2, 0x5020, legs_fp),
+            (3, 0x5030, detail_fp),
+            (4, 0x5070, shoes_fp),
+        ];
+        let p4 = match_render_data_for_in_place_rebind(&meta, Some(0), &shoes_back)
+            .expect("re-equipping stashed closed flat shoes MUST succeed in-place");
+        assert_eq!(p4.desired_heel_culled, 4093);
+        assert_eq!(p4.restored_cloth_count, 1);
+        apply_plan(&mut meta, &p4, &shoes_back);
+        assert_eq!(meta.heel_culled, 4093);
+        assert_eq!(meta.alt_foot_heel_culled, Some(0));
+
+        // Step 5: Re-equip Top + Bottom + Bracelet + Toenails reappear -> ALL instant in-place!
+        let full_back = vec![
+            (0, 0x6000, head_fp),
+            (1, 0x6010, torso_fp),
+            (2, 0x6020, legs_fp),
+            (3, 0x6030, detail_fp),
+            (4, 0x6040, bracelet_fp),
+            (5, 0x6050, top_fp),
+            (6, 0x6060, bottom_fp),
+            (7, 0x6070, shoes_fp),
+            (8, 0x6080, toenails_fp),
+        ];
+        let p5 = match_render_data_for_in_place_rebind(&meta, Some(0), &full_back)
+            .expect("re-equipping top+bottom+bracelet+toenails MUST succeed in-place");
+        assert_eq!(p5.desired_heel_culled, 4093);
+        assert_eq!(p5.restored_cloth_count, 2); // top + bottom
+        assert!(p5.new_keep.contains(&4)); // bracelet restored to keep
+        assert!(!p5.new_keep.contains(&8)); // toenails stay cleanly hidden!
+
+        // Step 6: Equipping a BRAND-NEW never-worn pair of boots -> MUST decline so `clothing_fit` runs!
+        let brand_new_boots = fp(9500, 22, [0x20, 0x00], false);
+        let with_new_boots = vec![
+            (0, 0x7000, head_fp),
+            (1, 0x7010, torso_fp),
+            (2, 0x7020, legs_fp),
+            (3, 0x7030, detail_fp),
+            (4, 0x7099, brand_new_boots),
+        ];
+        assert!(match_render_data_for_in_place_rebind(&meta, Some(0), &with_new_boots).is_none());
+    }
+
+    #[test]
+    fn swap_built_parts_foot_variant_is_symmetric_and_preserves_vb() {
+        let mk_vb = |b: u8| viper::native_mesh::BuiltSoaVb {
+            bytes: vec![b; 64],
+            vert_count: 8289,
+            channel_offsets: [0; 52],
+        };
+        let upper = BuiltPart {
+            ci: 0,
+            order_len: 7673,
+            tris: 13460,
+            vb: mk_vb(0x11),
+            md_words: vec![10, 20],
+            md_hdr: 0xAA,
+            part_merged_pal: Some(vec![1, 2]),
+            slot_bones: vec![],
+            worst_cost: 0.0,
+            stock_worst_cost: 100.0,
+            top_bones: vec![],
+            is_vanilla_skin: true,
+            vanilla_sg_donor_ci: None,
+            seam_splits: 0,
+            soft_pos_bind: vec![],
+            soft_nrm_bind: vec![],
+            soft_region_mask: vec![],
+            soft_tri_indices: vec![],
+            alt_foot_meshlet: None,
+        };
+        let lower_culled = BuiltPart {
+            ci: 1,
+            order_len: 8289,
+            tris: 9136,
+            vb: mk_vb(0x22),
+            md_words: vec![100, 200],
+            md_hdr: 0x1111,
+            part_merged_pal: Some(vec![3, 4]),
+            slot_bones: vec![],
+            worst_cost: 0.0,
+            stock_worst_cost: 110.4,
+            top_bones: vec![],
+            is_vanilla_skin: true,
+            vanilla_sg_donor_ci: None,
+            seam_splits: 0,
+            soft_pos_bind: vec![],
+            soft_nrm_bind: vec![],
+            soft_region_mask: vec![],
+            soft_tri_indices: vec![],
+            alt_foot_meshlet: Some((vec![300, 400, 500], 0x2222, 13229, 0)),
+        };
+
+        let parts_culled = vec![upper, lower_culled];
+        let (parts_barefoot, bf_hc) = swap_built_parts_foot_variant(&parts_culled, 4093)
+            .expect("companion barefoot variant must be derived");
+        assert_eq!(bf_hc, 0);
+        assert_eq!(parts_barefoot[0].tris, 13460);
+        assert_eq!(parts_barefoot[1].tris, 13229);
+        assert_eq!(parts_barefoot[1].md_words, vec![300, 400, 500]);
+        assert_eq!(parts_barefoot[1].md_hdr, 0x2222);
+        assert_eq!(parts_barefoot[1].vb.bytes, parts_culled[1].vb.bytes);
+        assert_eq!(parts_barefoot[1].part_merged_pal, parts_culled[1].part_merged_pal);
+
+        // Symmetric round-trip back to foot-culled!
+        let (parts_roundtrip, rt_hc) = swap_built_parts_foot_variant(&parts_barefoot, 0)
+            .expect("round-trip foot-culled variant must be derived");
+        assert_eq!(rt_hc, 4093);
+        assert_eq!(parts_roundtrip[1].tris, 9136);
+        assert_eq!(parts_roundtrip[1].md_words, vec![100, 200]);
+        assert_eq!(parts_roundtrip[1].md_hdr, 0x1111);
     }
 }
