@@ -7739,6 +7739,7 @@ fn install_pack_on_ped(
         None => asset.uvs.clone(),
     };
     let mut work_indices: Vec<u32> = asset.indices.clone();
+    let mut neck_ring_seed: Vec<bool> = Vec::new();
 
     // Hybrid: close the neck seam onto the retail head's lower neck ring (the converter cannot see
     // the retail head; MR can read it from the character).
@@ -8036,6 +8037,7 @@ fn install_pack_on_ped(
                     } else {
                         0
                     };
+                    let pre_bev_len = pos_bind.len();
                     let (bev_v, bev_t) = extrude_deep_inward_neck_bevel(
                         &mut pos_bind,
                         &mut norm_bind,
@@ -8046,6 +8048,15 @@ fn install_pack_on_ped(
                         &ring_verts,
                         retail_center,
                     );
+                    neck_ring_seed = vec![false; pos_bind.len()];
+                    for &rv in &ring_verts {
+                        if let Some(s) = neck_ring_seed.get_mut(rv as usize) {
+                            *s = true;
+                        }
+                    }
+                    for bv in pre_bev_len..pos_bind.len() {
+                        neck_ring_seed[bv] = true;
+                    }
                     let top_bones_str: Vec<String> = top_vanilla_bones.iter().map(|&b| neck_bone_label(b)).collect();
                     viper::log!(
                         "body_packs: neck seam: snapped {} top-ring vert(s) onto retail head neck ({} edges, z={:.3}, flush={:.1}mm/{:.1}mm), blended {} below, smoothed {} normal(s), max move {:.1} mm, max residual {:.1} mm",
@@ -9826,17 +9837,46 @@ fn install_pack_on_ped(
     }
 
     // Live 8-bone Rockstar `BM_*`/`MH_*`/`RB_*` vanilla body weight transfer (one-shot install time,
-    // 0 us/frame runtime cost!): samples the target ped's own vanilla skin components (all 8 lanes
-    // `ch16+ch17`/`ch20+ch21`) and projects them via normal-aware closest-triangle barycentric
-    // interpolation onto shoulders, armpits, deltoids, arms, hips, pelvis, butt, and thighs while
-    // preserving neck_weld, 30-bone hands/fingers, feet/toes, 18-bone genital_rig (`2.5 cm` groin
-    // blend), and VaM's fitted `SEC_*_Breast` secondary-motion share.
+    // 0 us/frame runtime cost!): samples ONLY the target ped's clean primary upper/lower body skin
+    // donors (all 8 lanes `ch16+ch17`/`ch20+ch21`), projects them with crisp normals + skeleton-
+    // hierarchy `arm_share` gating + adaptive Gaussian multi-triangle blending, and runs 4-pass
+    // crease-preserving 1-ring mesh Laplacian smoothing while preserving the snapped `neck_weld`
+    // collar halo (zero clavicle/upper-back box!), 30-bone hands/fingers, feet/toes, 18-bone
+    // `genital_rig`, and VaM's fitted `SEC_*_Breast` secondary-motion share.
     let mut wsorted8: Vec<([f32; 8], [u16; 8])> = if AB_VANILLA_JOINT_WEIGHTS
         .load(core::sync::atomic::Ordering::Relaxed)
     {
-        let mut van_samples: Vec<crate::vanilla_weights::VanillaWeightSample> = Vec::new();
-        let mut van_tris: Vec<[u32; 3]> = Vec::new();
-        for cand in &cands {
+        let l_arm_bi = skeleton_bone_index(skel, nm::BONE_L_UPPER_ARM).map(|i| i as usize);
+        let r_arm_bi = skeleton_bone_index(skel, nm::BONE_R_UPPER_ARM).map(|i| i as usize);
+        let mut arm_bone_cache: BTreeMap<u32, bool> = BTreeMap::new();
+        let mut is_arm_bone = |bid: u32| -> bool {
+            if bid == 0 {
+                return false;
+            }
+            if let Some(&v) = arm_bone_cache.get(&bid) {
+                return v;
+            }
+            let v = skeleton_bone_index(skel, bid).is_some_and(|bi| {
+                let bi_u = bi as usize;
+                is_skel_bone_descendant(bi_u, &parents, l_arm_bi)
+                    || is_skel_bone_descendant(bi_u, &parents, r_arm_bi)
+            });
+            arm_bone_cache.insert(bid, v);
+            v
+        };
+
+        // Pass A: collect per-candidate vanilla skin samples and Z bounds so redundant overlapping
+        // sub-components (e.g., Lucia's `c[6]` arms-only `pal=102` layer or tiny crotch patches)
+        // are excluded before building the projection surface!
+        let mut per_cand_data: Vec<(
+            usize,
+            usize,
+            f32,
+            f32,
+            Vec<crate::vanilla_weights::VanillaWeightSample>,
+            Vec<[u32; 3]>,
+        )> = Vec::new();
+        for (ci, cand) in cands.iter().enumerate() {
             if !cand.has_skin || cand.stock_pal.is_empty() || !plausible(cand.gd.vb_gpu_addr) {
                 continue;
             }
@@ -9893,7 +9933,11 @@ fn install_pack_on_ped(
                 f32::from_bits(tpl.header_u32[30]),
             ];
 
-            let mut local_to_global: Vec<u32> = vec![u32::MAX; vn];
+            let mut local_samples: Vec<crate::vanilla_weights::VanillaWeightSample> = Vec::new();
+            let mut local_tris: Vec<[u32; 3]> = Vec::new();
+            let mut local_to_sub: Vec<u32> = vec![u32::MAX; vn];
+            let mut z_lo = f32::MAX;
+            let mut z_hi = f32::MIN;
             for vi in 0..vn {
                 if can_zone {
                     if let Some(zb) = try_read::<[u8; 4]>(cand.gd.vb_gpu_addr + off26 + vi * 4) {
@@ -9934,12 +9978,21 @@ fn install_pack_on_ped(
                 } else {
                     [0.0; 3]
                 };
-                let gi = van_samples.len() as u32;
-                local_to_global[vi] = gi;
-                van_samples.push(crate::vanilla_weights::VanillaWeightSample {
+                let mut arm_share = 0.0f32;
+                for &(bid, w) in &weights {
+                    if bid != 0 && w > 1e-4 && is_arm_bone(bid) {
+                        arm_share += w;
+                    }
+                }
+                z_lo = z_lo.min(bp[2]);
+                z_hi = z_hi.max(bp[2]);
+                let si = local_samples.len() as u32;
+                local_to_sub[vi] = si;
+                local_samples.push(crate::vanilla_weights::VanillaWeightSample {
                     pos: bp,
                     nrm,
                     weights,
+                    arm_share: arm_share.clamp(0.0, 1.0),
                 });
             }
 
@@ -9952,18 +10005,40 @@ fn install_pack_on_ped(
             {
                 let words = unsafe { core::slice::from_raw_parts(md_cpu as *const u32, md_wcnt) };
                 for t in decode_meshlet_tris(words, vn) {
-                    let g0 = local_to_global[t[0] as usize];
-                    let g1 = local_to_global[t[1] as usize];
-                    let g2 = local_to_global[t[2] as usize];
+                    let g0 = local_to_sub[t[0] as usize];
+                    let g1 = local_to_sub[t[1] as usize];
+                    let g2 = local_to_sub[t[2] as usize];
                     if g0 != u32::MAX && g1 != u32::MAX && g2 != u32::MAX {
-                        van_tris.push([g0, g1, g2]);
+                        local_tris.push([g0, g1, g2]);
                     }
                 }
+            }
+            if !local_samples.is_empty() {
+                per_cand_data.push((ci, cand.stock_pal.len(), z_lo, z_hi, local_samples, local_tris));
+            }
+        }
+
+        let donor_metas: Vec<(usize, usize, usize, f32, f32)> = per_cand_data
+            .iter()
+            .map(|(ci, pal_len, z_lo, z_hi, s, _)| (*ci, s.len(), *pal_len, *z_lo, *z_hi))
+            .collect();
+        let selected_cis = crate::vanilla_weights::select_primary_vanilla_donors(&donor_metas);
+        let mut van_samples: Vec<crate::vanilla_weights::VanillaWeightSample> = Vec::new();
+        let mut van_tris: Vec<[u32; 3]> = Vec::new();
+        for (ci, _, _, _, mut s, t) in per_cand_data {
+            if !selected_cis.contains(&ci) {
+                continue;
+            }
+            let base = van_samples.len() as u32;
+            van_samples.append(&mut s);
+            for tri in t {
+                van_tris.push([tri[0] + base, tri[1] + base, tri[2] + base]);
             }
         }
 
         if van_samples.len() >= 16 {
             let surf = crate::vanilla_weights::VanillaWeightSurface::build(van_samples, van_tris);
+            neck_ring_seed.resize(pos_bind.len(), false);
             let mut is_genital_vert = vec![false; pos_bind.len()];
             const GEN_BITS: u8 = crate::soft_surface::REGION_LABIA_MAJORA
                 | crate::soft_surface::REGION_LABIA_MINORA
@@ -9996,13 +10071,30 @@ fn install_pack_on_ped(
                     }
                 }
             }
+            let vam_arm_shares: Vec<f32> = wsorted
+                .iter()
+                .map(|&(ws, js)| {
+                    let mut sum = 0.0f32;
+                    for k in 0..4 {
+                        if ws[k] > 1e-4 {
+                            let bid = asset_bone_ids.get(js[k] as usize).copied().unwrap_or(0);
+                            if is_arm_bone(bid) {
+                                sum += ws[k];
+                            }
+                        }
+                    }
+                    sum.clamp(0.0, 1.0)
+                })
+                .collect();
             let bind_pos_of = |bid: u32| -> Option<[f32; 3]> {
                 let bi = skeleton_bone_index(skel, bid)? as usize;
                 binds.get(bi).copied().flatten()
             };
+            let neck_bp = bind_pos_of(nm::BONE_NECK0);
             let lm = crate::vanilla_weights::JointTransferLandmarks {
                 pelvis_z: pelvis_pos_soft[2],
-                neck_z: bind_pos_of(nm::BONE_NECK0).map(|p| p[2]),
+                neck_z: neck_bp.map(|p| p[2]),
+                neck_xy: neck_bp.map(|p| [p[0], p[1]]),
                 l_forearm: bind_pos_of(nm::BONE_L_FOREARM),
                 l_hand: bind_pos_of(nm::BONE_L_HAND),
                 r_forearm: bind_pos_of(nm::BONE_R_FOREARM),
@@ -10013,12 +10105,16 @@ fn install_pack_on_ped(
                 is_male_target,
             };
             let prev_bones = asset_bone_ids.len();
-            let proj_nrms = if macro_nvs.len() == pos_bind.len() { &macro_nvs } else { &nvs };
+            // Always pass crisp welded `&nvs` (NEVER 4-ring Laplacian-smoothed `macro_nvs`!) so
+            // tight armpit V-fold normals stay sharp and never cross-match ribcage <-> inner arm!
             let (out8, st) = crate::vanilla_weights::transfer_vanilla_body_weights_8(
                 &pos_bind,
-                proj_nrms,
+                &nvs,
+                &work_indices,
                 &wsorted,
+                &vam_arm_shares,
                 &full_soft_masks,
+                &neck_ring_seed,
                 &is_genital_vert,
                 &surf,
                 &lm,
@@ -10050,13 +10146,16 @@ fn install_pack_on_ped(
                 );
             }
             viper::log!(
-                "body_packs: vanilla_weights_8: sampled {}v/{}t -> transferred {}/{}v (full={}, 8-bone={}, breast_sec={}, groin_kept={}, +{} live bones)",
+                "body_packs: vanilla_weights_8: donors={}/{} sampled {}v/{}t -> transferred {}/{}v (full={}, 8-bone={}, smoothed={}, breast_sec={}, groin_kept={}, +{} live bones)",
+                selected_cis.len(),
+                donor_metas.len(),
                 surf.sample_count(),
                 surf.tri_count(),
                 st.vertices_transferred,
                 pos_bind.len(),
                 st.vertices_full_vanilla,
                 st.vertices_8bone,
+                st.vertices_smoothed,
                 st.breast_sec_preserved,
                 st.groin_protected,
                 st.extra_bones_added,

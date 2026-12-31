@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.7-beta.10
+
+- **Fixed: Clavicle / upper-back boxy indentation when raising arms (`src/vanilla_weights.rs`, `src/body_packs.rs`).** Replaced the hard rectangular `|x| < 0.11, z >= neck_z - 0.05` neck-weld exclusion box with an isotropic `4..32 mm` 3D C1 halo strictly around the actual snapped neck collar ring (and smooth 2D radial+vertical fallback), giving the entire clavicle, trapezius, scapula, and upper back continuous 8-bone Rockstar `BM_*`/`MH_*` coverage with zero cliffs.
+- **Fixed: Rest-pose armpit gap (`src/vanilla_weights.rs`, `src/body_packs.rs`).** Passes crisp welded vertex normals (instead of 4-ring Laplacian-smoothed `macro_nvs`), samples only non-overlapping primary upper/lower body vanilla skin donors (excluding overlapping arms-only/patch sub-components), and enforces skeleton-hierarchy `arm_share` (`SKEL_L/R_UpperArm` descendant) compatibility + semantic cost gating so ribcage and inner upper-arm vertices never cross-match across the armpit crease at rest while preserving the arms-up shoulder fix 100%.
+- **Fixed: Lower-thigh to knee taper & faceting (`src/vanilla_weights.rs`).** Upgraded vanilla weight projection from single-triangle Voronoi lookup to adaptive Gaussian multi-triangle surface blending (`K = 8`, `sigma = max(2.4 cm, 0.75 * d_min)`) followed by 6 passes of crease-preserving 1-ring mesh Laplacian weight smoothing (`λ = 0.50`, preserving armpit/groin creases, pinned seams, and `SEC_*_Breast` secondary motion) for a smooth C2 thigh-to-knee taper across coarse vanilla leg rings.
+
 ## v0.5.7-beta.9
 
 - **Rebased cleanly onto `v0.5.6` (`fe0fa5b`)**: Eliminates all `v0.5.7-beta.1`–`beta.8` performance regressions (restoring full `v0.5.6` 35+ FPS, `<80 us/frame` upkeep average, and `0/frame` steady-state memory checks — zero per-frame `VirtualQuery` decal scans or widened `MAT_TEX_LOCK` contention).

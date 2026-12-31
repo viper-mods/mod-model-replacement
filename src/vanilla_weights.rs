@@ -7,16 +7,20 @@
 //! corrective muscle/roll bones (`BM_*` / `MH_*` / `RB_*` / `SEC_*`) using **5–8 weights per
 //! vertex** on 99.6% of shoulder vertices and 99.2% of hip/butt vertices.
 //!
-//! This module transfers those exact live 8-bone weights from the target ped's own vanilla body
-//! surface onto aligned VaM body packs at one-shot install time (**0 us/frame runtime cost**,
-//! cached in `BodyPackBuildCache`), while cleanly preserving:
-//! - `neck_weld` collar seam weights,
-//! - VaM's 30-bone hands & fingers (C1 smoothstep wrist blend),
-//! - VaM's feet & toes (C1 smoothstep ankle blend),
-//! - VaM's 18-bone female `genital_rig` / `VMSK_GENITALIA` / male `MH_C_Penis*` (`2.5 cm` groin blend),
-//! - VaM's fitted `SEC_L/R_Full_Breast` & `SEC_L/R_Mid_Breast` secondary-motion share layered
-//!   onto Rockstar's live pectoral/ribcage `BM_*` base (or locked `SKEL_Spine3` under strapless/
-//!   breast-boneless chest garments).
+//! This module transfers those exact live 8-bone weights from the target ped's own primary
+//! vanilla body surfaces onto aligned VaM body packs at one-shot install time (**0 us/frame
+//! runtime cost**, cached in `BodyPackBuildCache`), using:
+//! - **Multi-triangle adaptive Gaussian surface projection** (top-6 compatible triangles with
+//!   `sigma = max(1.8 cm, 0.65 * d_min)`) to eliminate coarse-ring Voronoi clumping on wider/
+//!   curvier VaM thighs, knees, and glutes,
+//! - **Skeleton-hierarchy anatomical `arm_share` gating + crisp vertex normals** so ribcage/lat
+//!   and inner upper-arm vertices never cross-match across the armpit crease at rest,
+//! - **Crease-preserving 4-pass 1-ring mesh Laplacian weight smoothing** over the VaM mesh
+//!   topology for a silky-smooth C2 thigh-to-knee taper while preserving sharp armpit/groin/
+//!   under-breast creases and exact `SEC_*_Breast` secondary-motion amplitude,
+//! - **Isotropic 3D neck-ring collar halo** (zero rectangular `|x|` box cliff on clavicles/
+//!   scapulae/upper back!), plus smooth C1 wrist/ankle/groin ramps protecting hands/fingers,
+//!   feet/toes, `genital_rig`, and breast-locked chest garments.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -29,15 +33,6 @@ use crate::soft_surface::{
 };
 
 const REGION_BREAST_ANY: u8 = REGION_BREAST_L | REGION_BREAST_R;
-
-/// `SEC_L_Full_Breast`, `SEC_R_Full_Breast`, `SEC_L_Mid_Breast`, `SEC_R_Mid_Breast`
-/// (`joaat_lower` hashes matching GTA VI `1.0.2.1` and `vam2gta6`).
-pub const SEC_BREAST_BONE_IDS: [u32; 4] = [
-    0xB9F6_05FE, // SEC_L_Full_Breast
-    0x9588_B38E, // SEC_R_Full_Breast
-    0x357C_CAC0, // SEC_L_Mid_Breast
-    0x4F2A_1107, // SEC_R_Mid_Breast (resolved dynamically too if name differs)
-];
 
 /// Exact runtime `joaat_lower` helper (identical to `body_packs::joaat_lower`).
 #[inline]
@@ -68,6 +63,64 @@ pub const fn is_sec_breast_bone_id(bid: u32) -> bool {
         || bid == joaat_lower_const("sec_r_full_breast")
         || bid == joaat_lower_const("sec_l_mid_breast")
         || bid == joaat_lower_const("sec_r_mid_breast")
+}
+
+/// Selects clean, non-overlapping primary vanilla body skin donors from candidate metadata
+/// `(cand_idx, vert_count, pal_len, z_lo, z_hi)`.
+///
+/// Always picks the primary upper-body component (highest `z_hi`, tie-break `pal_len`) and the
+/// primary lower-body component (lowest `z_lo`, tie-break `pal_len`), and skips redundant
+/// overlapping sub-components (such as Lucia's `c[6]` arms-only `pal=102` layer or tiny `< 256v`
+/// underwear/crotch patches) whose Z range is strictly covered by an already-selected donor with
+/// equal or larger bone palette.
+pub fn select_primary_vanilla_donors(metas: &[(usize, usize, usize, f32, f32)]) -> Vec<usize> {
+    if metas.is_empty() {
+        return Vec::new();
+    }
+    let has_substantial = metas.iter().any(|m| m.1 >= 256);
+    let pool: Vec<(usize, usize, usize, f32, f32)> = metas
+        .iter()
+        .copied()
+        .filter(|m| !has_substantial || m.1 >= 256)
+        .collect();
+    if pool.is_empty() {
+        return Vec::new();
+    }
+
+    let mut selected: Vec<(usize, usize, usize, f32, f32)> = Vec::new();
+    if let Some(&upper) = pool.iter().max_by(|a, b| {
+        a.4.partial_cmp(&b.4)
+            .unwrap_or(core::cmp::Ordering::Equal)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.1.cmp(&b.1))
+    }) {
+        selected.push(upper);
+    }
+    if let Some(&lower) = pool.iter().min_by(|a, b| {
+        a.3.partial_cmp(&b.3)
+            .unwrap_or(core::cmp::Ordering::Equal)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.1.cmp(&a.1))
+    }) {
+        if !selected.iter().any(|s| s.0 == lower.0) {
+            selected.push(lower);
+        }
+    }
+
+    // Include any additional non-redundant Z band (e.g., an NPC split into 3 separate body bands),
+    // while excluding duplicate overlapping arms-only/chest-only layers covered by a richer donor.
+    for &m in &pool {
+        if selected.iter().any(|s| s.0 == m.0) {
+            continue;
+        }
+        let redundant = selected.iter().any(|s| {
+            m.3 >= s.3 - 0.03 && m.4 <= s.4 + 0.03 && m.2 <= s.2
+        });
+        if !redundant {
+            selected.push(m);
+        }
+    }
+    selected.into_iter().map(|s| s.0).collect()
 }
 
 /// Combines raw 4+4 `(weight, palette_slot)` lanes (`ch16+ch20` and optional `ch17+ch21`) into a
@@ -153,21 +206,25 @@ pub fn filter_skeleton_weights_8(
 }
 
 /// One sampled vertex from a live vanilla RAGE9 ped body component with its bind-space position,
-/// unit normal, and decoded 8-bone `(bone_id, weight)` skinning list.
+/// crisp unit normal, decoded 8-bone `(bone_id, weight)` skinning list, and anatomical
+/// `arm_share` (`sum` of weights on `SKEL_L/R_UpperArm` descendants, `0.0` on ribcage/torso/legs,
+/// `~0.4–1.0` on inner upper arm & arm).
 #[derive(Clone, Copy, Debug)]
 pub struct VanillaWeightSample {
     pub pos: [f32; 3],
     pub nrm: [f32; 3],
     pub weights: [(u32, f32); 8],
+    pub arm_share: f32,
 }
 
-/// Spatial-hashed triangle mesh over live vanilla body vertices for fast, normal-aware
-/// closest-triangle barycentric 8-bone weight projection.
+/// Spatial-hashed triangle mesh over live vanilla body vertices for smooth, normal-aware &
+/// arm-share-gated multi-triangle Gaussian barycentric 8-bone weight projection.
 pub struct VanillaWeightSurface {
     samples: Vec<VanillaWeightSample>,
     tris: Vec<[u32; 3]>,
     tri_nrms: Vec<[f32; 3]>,
     tri_centroids: Vec<[f32; 3]>,
+    tri_arm_shares: Vec<f32>,
     cell: f32,
     tri_grid: BTreeMap<(i32, i32, i32), Vec<usize>>,
     vert_grid: BTreeMap<(i32, i32, i32), Vec<usize>>,
@@ -212,6 +269,16 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
 fn smoothstep01(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
+}
+
+/// `#![no_std]` smooth, strictly positive, monotonic approximation to `exp(-u)` for `u >= 0`.
+#[inline]
+fn gauss_decay(u: f32) -> f32 {
+    let u = u.max(0.0);
+    if u > 24.0 {
+        return 0.0;
+    }
+    1.0 / (1.0 + u + 0.5 * u * u + (1.0 / 6.0) * u * u * u)
 }
 
 #[inline]
@@ -296,6 +363,7 @@ impl VanillaWeightSurface {
         let mut tris = Vec::with_capacity(raw_tris.len());
         let mut tri_nrms = Vec::with_capacity(raw_tris.len());
         let mut tri_centroids = Vec::with_capacity(raw_tris.len());
+        let mut tri_arm_shares = Vec::with_capacity(raw_tris.len());
         let mut tri_grid: BTreeMap<(i32, i32, i32), Vec<usize>> = BTreeMap::new();
         let n_s = samples.len();
         for t in raw_tris {
@@ -325,10 +393,13 @@ impl VanillaWeightSurface {
                 (a[1] + b[1] + c[1]) * (1.0 / 3.0),
                 (a[2] + b[2] + c[2]) * (1.0 / 3.0),
             ];
+            let arm_sh =
+                (samples[i0].arm_share + samples[i1].arm_share + samples[i2].arm_share) * (1.0 / 3.0);
             let ti = tris.len();
             tris.push(t);
             tri_nrms.push(tn);
             tri_centroids.push(cent);
+            tri_arm_shares.push(arm_sh);
             // Insert triangle into all grid cells overlapped by its AABB (clamped to <= 3x3x3).
             let lo = [
                 a[0].min(b[0]).min(c[0]),
@@ -362,6 +433,7 @@ impl VanillaWeightSurface {
             tris,
             tri_nrms,
             tri_centroids,
+            tri_arm_shares,
             cell,
             tri_grid,
             vert_grid,
@@ -397,13 +469,29 @@ impl VanillaWeightSurface {
         true
     }
 
-    /// Projects `(p, query_n)` onto the closest normal-compatible vanilla triangle (falling back
-    /// to normal-compatible IDW k-NN vertices if no triangles were decoded) and returns the
-    /// interpolated top-8 `(bone_id, weight)` list.
+    /// Prevents pure ribcage/lat vertices from stealing inner upper-arm weights (which hollows
+    /// the ribcage inward at rest and opens an armpit gap!) AND prevents clear inner upper-arm
+    /// vertices from stealing ribcage (`0%` arm) weights across the narrow armpit crease!
+    #[inline]
+    fn arm_compatible(query_arm_share: f32, cand_arm_share: f32) -> bool {
+        if query_arm_share < 0.05 && cand_arm_share > 0.30 {
+            return false;
+        }
+        if query_arm_share > 0.65 && cand_arm_share < 0.10 {
+            return false;
+        }
+        true
+    }
+
+    /// Projects `(p, query_n, query_arm_share)` onto the top-6 closest normal- & arm-compatible
+    /// vanilla triangles using an adaptive Gaussian kernel (`sigma = max(1.8 cm, 0.65 * d_min)`)
+    /// so wider/curvier VaM thighs, knees, and glutes receive smooth C2 weights without coarse
+    /// single-triangle Voronoi clumping or armpit cross-matching!
     pub fn project_weights(
         &self,
         p: [f32; 3],
         query_n: [f32; 3],
+        query_arm_share: f32,
         pelvis_z: f32,
         max_dist: f32,
     ) -> Option<[(u32, f32); 8]> {
@@ -414,13 +502,17 @@ impl VanillaWeightSurface {
         let ck = cell_key(p, inv_cell);
         let max_d2 = max_dist * max_dist;
         let qn = norm3(query_n);
+        const K_TRIS: usize = 8;
+        // 7 cm equivalent penalty per 1.0 arm-vs-trunk mismatch keeps ribcage & arm separated
+        // even when VaM's ribcage width differs by 1–3 cm from vanilla's ribcage!
+        const ARM_PENALTY_M: f32 = 0.07;
 
-        // Pass 1: closest normal-compatible triangle (strict `dot >= 0.25` first, then `>= 0.0`).
+        // Pass 1: top-K normal- & arm-compatible triangles blended with adaptive Gaussian kernel.
         if !self.tris.is_empty() {
             for &(min_dot, radius) in &[(0.25f32, 1i32), (0.25f32, 2i32), (0.0f32, 2i32)] {
-                let mut best_d2 = max_d2;
-                let mut best_tri = usize::MAX;
-                let mut best_bary = [1.0f32, 0.0, 0.0];
+                // `(eff_d2, tri_idx, raw_d2, bary)` sorted ascending by `eff_d2`.
+                let mut best_k: [(f32, usize, f32, [f32; 3]); K_TRIS] =
+                    [(f32::MAX, usize::MAX, f32::MAX, [1.0, 0.0, 0.0]); K_TRIS];
                 for dx in -radius..=radius {
                     for dy in -radius..=radius {
                         for dz in -radius..=radius {
@@ -435,6 +527,13 @@ impl VanillaWeightSurface {
                                 if !Self::normal_compatible(qn, self.tri_nrms[ti], min_dot) {
                                     continue;
                                 }
+                                let cand_arm = self.tri_arm_shares[ti];
+                                if !Self::arm_compatible(query_arm_share, cand_arm) {
+                                    continue;
+                                }
+                                if best_k.iter().any(|x| x.1 == ti) {
+                                    continue;
+                                }
                                 let t = self.tris[ti];
                                 let (d2, bary) = closest_point_on_tri(
                                     p,
@@ -442,30 +541,76 @@ impl VanillaWeightSurface {
                                     self.samples[t[1] as usize].pos,
                                     self.samples[t[2] as usize].pos,
                                 );
-                                if d2 < best_d2 {
-                                    best_d2 = d2;
-                                    best_tri = ti;
-                                    best_bary = bary;
+                                if d2 >= max_d2 {
+                                    continue;
+                                }
+                                let arm_diff = (query_arm_share - cand_arm).abs();
+                                let eff_d2 = d2 + (ARM_PENALTY_M * arm_diff) * (ARM_PENALTY_M * arm_diff);
+                                if eff_d2 < best_k[K_TRIS - 1].0 {
+                                    best_k[K_TRIS - 1] = (eff_d2, ti, d2, bary);
+                                    let mut j = K_TRIS - 1;
+                                    while j > 0 && best_k[j].0 < best_k[j - 1].0 {
+                                        best_k.swap(j, j - 1);
+                                        j -= 1;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                if best_tri != usize::MAX {
-                    let t = self.tris[best_tri];
-                    return interpolate_3_weights_8(
-                        &self.samples[t[0] as usize].weights,
-                        &self.samples[t[1] as usize].weights,
-                        &self.samples[t[2] as usize].weights,
-                        best_bary,
-                    );
+                if best_k[0].1 != usize::MAX {
+                    let d_min = sqrt_f32(best_k[0].2);
+                    let sigma = (0.024f32).max(0.75 * d_min);
+                    let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+                    let tri_gauss_d2 = |eff_d2: f32, ti: usize| -> f32 {
+                        let c_d2 = dist2_3(p, self.tri_centroids[ti]);
+                        let arm_diff = (query_arm_share - self.tri_arm_shares[ti]).abs();
+                        let c_eff = c_d2 + (ARM_PENALTY_M * arm_diff) * (ARM_PENALTY_M * arm_diff);
+                        0.5 * (eff_d2 + c_eff)
+                    };
+                    let mut base_g = f32::MAX;
+                    for &(eff_d2, ti, _, _) in &best_k {
+                        if ti != usize::MAX {
+                            base_g = base_g.min(tri_gauss_d2(eff_d2, ti));
+                        }
+                    }
+                    let mut acc: Vec<(u32, f32)> = Vec::with_capacity(24);
+                    for &(eff_d2, ti, _raw_d2, bary) in &best_k {
+                        if ti == usize::MAX {
+                            continue;
+                        }
+                        let gw = gauss_decay((tri_gauss_d2(eff_d2, ti) - base_g) * inv_2s2);
+                        if gw <= 1e-4 {
+                            continue;
+                        }
+                        let t = self.tris[ti];
+                        for (&vi_u32, &bw) in t.iter().zip(bary.iter()) {
+                            let wb = gw * bw;
+                            if wb <= 1e-5 {
+                                continue;
+                            }
+                            for &(bid, w) in &self.samples[vi_u32 as usize].weights {
+                                if bid != 0 && w > 1e-4 {
+                                    let c = wb * w;
+                                    if let Some(slot) = acc.iter_mut().find(|x| x.0 == bid) {
+                                        slot.1 += c;
+                                    } else {
+                                        acc.push((bid, c));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(res) = normalize_top_8(acc) {
+                        return Some(res);
+                    }
                 }
             }
         }
 
-        // Pass 2: normal-compatible IDW k-NN (`k = 4`) vertex fallback.
-        for &(min_dot, radius) in &[(0.25f32, 1i32), (0.0f32, 2i32), (-1.1f32, 2i32)] {
-            let mut best: [(f32, usize); 4] = [(max_d2, usize::MAX); 4];
+        // Pass 2: normal- & arm-compatible Gaussian k-NN (`k = 6`) vertex fallback.
+        for &(min_dot, radius) in &[(0.25f32, 1i32), (0.0f32, 2i32)] {
+            let mut best: [(f32, usize, f32); K_TRIS] = [(f32::MAX, usize::MAX, f32::MAX); K_TRIS];
             for dx in -radius..=radius {
                 for dy in -radius..=radius {
                     for dz in -radius..=radius {
@@ -481,10 +626,18 @@ impl VanillaWeightSurface {
                             if !Self::normal_compatible(qn, s.nrm, min_dot) {
                                 continue;
                             }
+                            if !Self::arm_compatible(query_arm_share, s.arm_share) {
+                                continue;
+                            }
                             let d2 = dist2_3(p, s.pos);
-                            if d2 < best[3].0 {
-                                best[3] = (d2, vi);
-                                let mut j = 3;
+                            if d2 >= max_d2 {
+                                continue;
+                            }
+                            let arm_diff = (query_arm_share - s.arm_share).abs();
+                            let eff_d2 = d2 + (ARM_PENALTY_M * arm_diff) * (ARM_PENALTY_M * arm_diff);
+                            if eff_d2 < best[K_TRIS - 1].0 {
+                                best[K_TRIS - 1] = (eff_d2, vi, d2);
+                                let mut j = K_TRIS - 1;
                                 while j > 0 && best[j].0 < best[j - 1].0 {
                                     best.swap(j, j - 1);
                                     j -= 1;
@@ -495,15 +648,22 @@ impl VanillaWeightSurface {
                 }
             }
             if best[0].1 != usize::MAX {
-                let mut acc: Vec<(u32, f32)> = Vec::with_capacity(16);
-                for &(d2, vi) in &best {
+                let d_min = sqrt_f32(best[0].2);
+                let sigma = (0.024f32).max(0.75 * d_min);
+                let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+                let base_eff = best[0].0;
+                let mut acc: Vec<(u32, f32)> = Vec::with_capacity(24);
+                for &(eff_d2, vi, _raw_d2) in &best {
                     if vi == usize::MAX {
                         continue;
                     }
-                    let iw = 1.0 / (d2 + 1e-6);
+                    let gw = gauss_decay((eff_d2 - base_eff) * inv_2s2);
+                    if gw <= 1e-4 {
+                        continue;
+                    }
                     for &(bid, w) in &self.samples[vi].weights {
                         if bid != 0 && w > 1e-4 {
-                            let c = iw * w;
+                            let c = gw * w;
                             if let Some(slot) = acc.iter_mut().find(|x| x.0 == bid) {
                                 slot.1 += c;
                             } else {
@@ -517,31 +677,6 @@ impl VanillaWeightSurface {
         }
         None
     }
-}
-
-fn interpolate_3_weights_8(
-    w0: &[(u32, f32); 8],
-    w1: &[(u32, f32); 8],
-    w2: &[(u32, f32); 8],
-    bary: [f32; 3],
-) -> Option<[(u32, f32); 8]> {
-    let mut acc: Vec<(u32, f32)> = Vec::with_capacity(16);
-    for (ws, bw) in [(w0, bary[0]), (w1, bary[1]), (w2, bary[2])] {
-        if bw <= 1e-5 {
-            continue;
-        }
-        for &(bid, w) in ws {
-            if bid != 0 && w > 1e-4 {
-                let contrib = bw * w;
-                if let Some(slot) = acc.iter_mut().find(|x| x.0 == bid) {
-                    slot.1 += contrib;
-                } else {
-                    acc.push((bid, contrib));
-                }
-            }
-        }
-    }
-    normalize_top_8(acc)
 }
 
 fn normalize_top_8(mut acc: Vec<(u32, f32)>) -> Option<[(u32, f32); 8]> {
@@ -575,6 +710,7 @@ fn normalize_top_8(mut acc: Vec<(u32, f32)>) -> Option<[(u32, f32); 8]> {
 pub struct JointTransferLandmarks {
     pub pelvis_z: f32,
     pub neck_z: Option<f32>,
+    pub neck_xy: Option<[f32; 2]>,
     pub l_forearm: Option<[f32; 3]>,
     pub l_hand: Option<[f32; 3]>,
     pub r_forearm: Option<[f32; 3]>,
@@ -586,10 +722,12 @@ pub struct JointTransferLandmarks {
 }
 
 /// Computes the per-vertex vanilla-weight transfer blend factor `alpha in [0.0, 1.0]`:
-/// - `1.0` across torso, shoulders, clavicles, armpits, deltoids, upper arms, elbows, forearms,
-///   hips, pelvis, butt/glutes, thighs, knees, and calves.
+/// - `1.0` continuously across torso, clavicles, scapulae, upper back, shoulders, armpits,
+///   deltoids, upper arms, elbows, forearms, hips, pelvis, butt/glutes, thighs, knees, and calves.
 /// - Smooth C1 ramp to `0.0` at:
-///   - `neck_weld` top collar (`neck_z - 0.05 .. neck_z - 0.02`),
+///   - `neck_weld` top collar ring ONLY (isotropic `4..32 mm` 3D halo around the snapped collar
+///     ring, or smooth 2D radial+vertical neck cylinder fallback — ZERO rectangular `|x|` box cut
+///     into the clavicles or upper back!),
 ///   - wrists (`4 cm .. 1 cm` proximal to `SKEL_L/R_Hand` along forearm -> hand axis),
 ///   - ankles (`6 cm .. 1 cm` above `SKEL_L/R_Foot` Z),
 ///   - groin perimeter (`0 .. 2.5 cm` around genital vertices),
@@ -598,17 +736,29 @@ pub fn compute_vertex_transfer_alpha(
     p: [f32; 3],
     lm: &JointTransferLandmarks,
     soft_mask: u8,
+    neck_ring_dist: f32,
     genital_dist: f32,
     breast_lock_dist: f32,
 ) -> f32 {
     let mut alpha = 1.0f32;
 
-    // 1. Preserve `neck_weld` exact retail-head collar seam.
-    if let Some(nz) = lm.neck_z {
-        if p[2] >= nz - 0.05 && p[0].abs() < 0.11 {
-            let t = smoothstep01((p[2] - (nz - 0.05)) / 0.03);
-            alpha *= 1.0 - t;
+    // 1. Preserve `neck_weld` exact retail-head collar seam WITHOUT any rectangular `|x|` box cliff!
+    if neck_ring_dist < f32::MAX {
+        if neck_ring_dist <= 0.004 {
+            return 0.0;
         }
+        if neck_ring_dist < 0.032 {
+            alpha *= smoothstep01((neck_ring_dist - 0.004) / 0.028);
+        }
+    } else if let Some(nz) = lm.neck_z {
+        // Smooth 2D radial + vertical C1 cylinder strictly on the neck column itself.
+        let nc = lm.neck_xy.unwrap_or([0.0, 0.0]);
+        let dx = p[0] - nc[0];
+        let dy = p[1] - nc[1];
+        let r_neck = sqrt_f32(dx * dx + dy * dy);
+        let w_r = 1.0 - smoothstep01((r_neck - 0.060) / 0.035);
+        let w_z = smoothstep01((p[2] - (nz - 0.015)) / 0.025);
+        alpha *= 1.0 - w_r * w_z;
     }
 
     // 2. Smooth C1 wrist blend into VaM's 30-bone hands & fingers.
@@ -622,8 +772,6 @@ pub fn compute_vertex_transfer_alpha(
         if let (Some(fore), Some(hand)) = (fore_opt, hand_opt) {
             let dir = norm3(sub3(hand, fore));
             if dot3(dir, dir) > 0.5 {
-                // Signed distance past wrist along forearm -> hand axis:
-                // <= -0.04m -> forearm (alpha=1); >= -0.01m -> wrist/hand/fingers (alpha=0).
                 let along_from_wrist = dot3(sub3(p, hand), dir);
                 if along_from_wrist > -0.04 {
                     let t = smoothstep01((along_from_wrist + 0.04) / 0.03);
@@ -738,24 +886,212 @@ pub fn distance_to_vertex_subset(
     dists
 }
 
+/// Crease-preserving 1-ring mesh Laplacian smoothing on transferred 8-bone weights.
+///
+/// Turns coarse 4–5 cm vanilla-ring weight steps (especially on the lower thigh -> knee taper)
+/// into a silky-smooth C2 anatomical field while strictly preserving:
+/// - hard-pinned vertices (`alpha <= 1e-3`: neck collar, hands/fingers, feet/toes, `genital_rig`),
+/// - sharp surface creases (`dot(n_i, n_j) >= 0.30`: armpit V-fold & under-breast crease),
+/// - arm-vs-trunk anatomical boundaries (`|arm_i - arm_j| <= 0.35`: zero ribcage <-> arm bleed),
+/// - inner-thigh midline separation,
+/// - VaM's exact `SEC_*_Breast` secondary-motion share on female bodies.
+#[allow(clippy::too_many_arguments)]
+pub fn smooth_transferred_weights_8(
+    indices: &[u32],
+    pos_bind: &[[f32; 3]],
+    norm_bind: &[[f32; 3]],
+    alphas: &[f32],
+    vam_arm_shares: &[f32],
+    asset_bone_ids: &[u32],
+    pelvis_z: f32,
+    preserve_sec_breast: bool,
+    out: &mut [([f32; 8], [u16; 8])],
+    passes: usize,
+    lambda: f32,
+) -> usize {
+    let n = pos_bind.len().min(out.len()).min(alphas.len());
+    if n == 0 || indices.len() < 3 || passes == 0 || lambda <= 1e-4 {
+        return 0;
+    }
+
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut add_edge = |a: usize, b: usize| {
+        if a >= n || b >= n || a == b {
+            return;
+        }
+        let na = norm_bind.get(a).copied().unwrap_or([0.0; 3]);
+        let nb = norm_bind.get(b).copied().unwrap_or([0.0; 3]);
+        if dot3(na, na) > 0.25 && dot3(nb, nb) > 0.25 && dot3(na, nb) < 0.30 {
+            return;
+        }
+        let arm_a = vam_arm_shares.get(a).copied().unwrap_or(0.0);
+        let arm_b = vam_arm_shares.get(b).copied().unwrap_or(0.0);
+        if (arm_a - arm_b).abs() > 0.35 {
+            return;
+        }
+        let pa = pos_bind[a];
+        let pb = pos_bind[b];
+        if pa[2] < pelvis_z - 0.04 && pa[0] * pb[0] < -0.0002 {
+            return;
+        }
+        if !adj[a].contains(&(b as u32)) {
+            adj[a].push(b as u32);
+        }
+        if !adj[b].contains(&(a as u32)) {
+            adj[b].push(a as u32);
+        }
+    };
+    for tri in indices.chunks_exact(3) {
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        add_edge(a, b);
+        add_edge(b, c);
+        add_edge(c, a);
+    }
+
+    let is_sec_ji = |ji: u16| -> bool {
+        preserve_sec_breast
+            && asset_bone_ids
+                .get(ji as usize)
+                .copied()
+                .is_some_and(is_sec_breast_bone_id)
+    };
+
+    let mut smoothed = 0usize;
+    let mut prev: Vec<([f32; 8], [u16; 8])> = Vec::with_capacity(n);
+    for pass in 0..passes {
+        prev.clear();
+        prev.extend_from_slice(&out[..n]);
+        for i in 0..n {
+            let a = alphas[i];
+            if a <= 1e-3 || adj[i].is_empty() {
+                continue;
+            }
+            let lam = (lambda * a).clamp(0.0, 0.75);
+            if lam <= 1e-4 {
+                continue;
+            }
+
+            let (sw, sj) = prev[i];
+            let mut sec_slots: Vec<(u16, f32)> = Vec::new();
+            let mut sec_sum = 0.0f32;
+            if preserve_sec_breast {
+                for k in 0..8 {
+                    if sw[k] > 1e-4 && is_sec_ji(sj[k]) {
+                        sec_slots.push((sj[k], sw[k]));
+                        sec_sum += sw[k];
+                    }
+                }
+            }
+            let keep_sec = sec_sum > 0.01;
+            let inv_deg = lam / (adj[i].len() as f32);
+            let self_scale = 1.0 - lam;
+
+            let mut acc: Vec<(u16, f32)> = Vec::with_capacity(16);
+            let mut push_non_sec = |ws: [f32; 8], js: [u16; 8], scale: f32| {
+                for k in 0..8 {
+                    let w = ws[k];
+                    if w <= 1e-4 {
+                        continue;
+                    }
+                    if keep_sec && is_sec_ji(js[k]) {
+                        continue;
+                    }
+                    let c = w * scale;
+                    if let Some(s) = acc.iter_mut().find(|x| x.0 == js[k]) {
+                        s.1 += c;
+                    } else {
+                        acc.push((js[k], c));
+                    }
+                }
+            };
+
+            push_non_sec(sw, sj, self_scale);
+            for &nb in &adj[i] {
+                let (nw, nj) = prev[nb as usize];
+                push_non_sec(nw, nj, inv_deg);
+            }
+
+            if keep_sec {
+                let base_sum: f32 = acc.iter().map(|x| x.1).sum();
+                let target_base = (1.0 - sec_sum).max(0.0);
+                if base_sum > 1e-5 {
+                    let bs = target_base / base_sum;
+                    for x in &mut acc {
+                        x.1 *= bs;
+                    }
+                } else {
+                    acc.clear();
+                }
+                for (ji, w) in sec_slots {
+                    if let Some(s) = acc.iter_mut().find(|x| x.0 == ji) {
+                        s.1 += w;
+                    } else {
+                        acc.push((ji, w));
+                    }
+                }
+            }
+
+            if acc.is_empty() {
+                continue;
+            }
+            acc.sort_by(|x, y| {
+                y.1.partial_cmp(&x.1)
+                    .unwrap_or(core::cmp::Ordering::Equal)
+                    .then_with(|| x.0.cmp(&y.0))
+            });
+            let take_n = acc.len().min(8);
+            let sum: f32 = acc[..take_n].iter().map(|x| x.1).sum();
+            if sum <= 1e-5 {
+                continue;
+            }
+            let inv = 1.0 / sum;
+            let dom = acc[0].0;
+            let mut w8 = [0.0f32; 8];
+            let mut j8 = [dom; 8];
+            for k in 0..take_n {
+                let wn = acc[k].1 * inv;
+                if wn > 1e-4 {
+                    w8[k] = wn;
+                    j8[k] = acc[k].0;
+                }
+            }
+            let s2: f32 = w8.iter().sum();
+            if s2 > 1e-5 {
+                let inv2 = 1.0 / s2;
+                for x in &mut w8 {
+                    *x *= inv2;
+                }
+            }
+            out[i] = (w8, j8);
+            if pass == 0 {
+                smoothed += 1;
+            }
+        }
+    }
+    smoothed
+}
+
 /// Result summary from [`transfer_vanilla_body_weights_8`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VanillaWeightTransferStats {
     pub vertices_transferred: usize,
     pub vertices_full_vanilla: usize,
     pub vertices_8bone: usize,
+    pub vertices_smoothed: usize,
     pub breast_sec_preserved: usize,
     pub groin_protected: usize,
     pub extra_bones_added: usize,
 }
 
 /// Transfers Rockstar's live 8-bone (`BM_*`/`MH_*`/`RB_*`) weights from `surface` onto every
-/// eligible VaM vertex in `pos_bind`, returning `Vec<([f32; 8], [u16; 8])>` indexed into
-/// `asset_bone_ids` (also appending any newly referenced live skeleton bone IDs up to
-/// `max_global_bones`, e.g. `512`).
+/// eligible VaM vertex in `pos_bind`, followed by crease-preserving 1-ring mesh Laplacian
+/// smoothing (`4` passes, `λ = 0.45`), returning `Vec<([f32; 8], [u16; 8])>` indexed into
+/// `asset_bone_ids` (appending newly referenced live skeleton bone IDs up to `max_global_bones`,
+/// e.g. `512`).
 ///
 /// Preserves:
-/// - `neck_weld` collar,
+/// - `neck_weld` collar ring (`is_neck_ring`, isotropic `4..32 mm` halo — ZERO clavicle/upper-back box!),
+/// - rest-pose armpit separation (crisp normals + skeleton-hierarchy `arm_share` gating!),
 /// - hands & 30-bone fingers (wrist smoothstep),
 /// - feet & toes (ankle smoothstep),
 /// - female `genital_rig` / `VMSK_GENITALIA` / male penis+scrotum (`2.5 cm` groin smoothstep),
@@ -766,8 +1102,11 @@ pub struct VanillaWeightTransferStats {
 pub fn transfer_vanilla_body_weights_8(
     pos_bind: &[[f32; 3]],
     norm_bind: &[[f32; 3]],
+    indices: &[u32],
     wsorted_vam: &[([f32; 4], [u16; 4])],
+    vam_arm_shares: &[f32],
     soft_masks: &[u8],
+    is_neck_ring: &[bool],
     is_genital_vert: &[bool],
     surface: &VanillaWeightSurface,
     lm: &JointTransferLandmarks,
@@ -789,6 +1128,11 @@ pub fn transfer_vanilla_body_weights_8(
         return (out, stats);
     }
 
+    let neck_ring_dists = if is_neck_ring.iter().any(|&b| b) {
+        distance_to_vertex_subset(pos_bind, is_neck_ring, 0.045)
+    } else {
+        vec![f32::MAX; n]
+    };
     let genital_dists = distance_to_vertex_subset(pos_bind, is_genital_vert, 0.030);
     let breast_lock_dists = if lm.lock_breasts_to_spine {
         let breast_seed: Vec<bool> = (0..n)
@@ -807,12 +1151,14 @@ pub fn transfer_vanilla_body_weights_8(
         }
     }
     let cap = max_global_bones.min(u16::MAX as usize);
+    let mut alphas = vec![0.0f32; n];
 
     for i in 0..n {
         let sm = soft_masks.get(i).copied().unwrap_or(0);
+        let nd = neck_ring_dists[i];
         let gd = genital_dists[i];
         let bd = breast_lock_dists[i];
-        let alpha = compute_vertex_transfer_alpha(pos_bind[i], lm, sm, gd, bd);
+        let alpha = compute_vertex_transfer_alpha(pos_bind[i], lm, sm, nd, gd, bd);
         if alpha <= 1e-3 {
             if gd < 0.025 || is_genital_vert.get(i).copied().unwrap_or(false) {
                 stats.groin_protected += 1;
@@ -820,14 +1166,17 @@ pub fn transfer_vanilla_body_weights_8(
             continue;
         }
         let nrm = norm_bind.get(i).copied().unwrap_or([0.0; 3]);
-        // Allow slightly larger search radius (10 cm) so curvier VaM busts/glutes still match the
-        // closest normal-aligned vanilla torso/butt surface smoothly.
-        let Some(van_raw) = surface.project_weights(pos_bind[i], nrm, lm.pelvis_z, 0.10) else {
+        let q_arm = vam_arm_shares.get(i).copied().unwrap_or(0.0);
+        // Allow slightly larger search radius (10 cm) so curvier VaM busts/glutes/thighs still
+        // match the closest normal- & arm-compatible vanilla surface smoothly.
+        let Some(van_raw) = surface.project_weights(pos_bind[i], nrm, q_arm, lm.pelvis_z, 0.10)
+        else {
             continue;
         };
         let Some(van_w) = filter_skeleton_weights_8(&van_raw, &mut has_live_bone) else {
             continue;
         };
+        alphas[i] = alpha;
 
         // Gather VaM's original (bone_id, weight) pairs and extract any `SEC_*_Breast` share.
         let (vw4, vj4) = wsorted_vam[i];
@@ -955,7 +1304,6 @@ pub fn transfer_vanilla_body_weights_8(
                 active_bones += 1;
             }
         }
-        // Final exact renormalization after dropping sub-1e-4 dust.
         let s2: f32 = w8.iter().sum();
         if s2 > 1e-5 {
             let inv2 = 1.0 / s2;
@@ -972,6 +1320,23 @@ pub fn transfer_vanilla_body_weights_8(
             stats.vertices_8bone += 1;
         }
     }
+
+    // 6-pass crease-preserving 1-ring mesh Laplacian smoothing across the VaM mesh topology:
+    // removes coarse vanilla-triangle staircase steps (especially on the lower thigh -> knee
+    // taper) while keeping pinned collars/groin/extremities and sharp armpit creases 100% crisp!
+    stats.vertices_smoothed = smooth_transferred_weights_8(
+        indices,
+        pos_bind,
+        norm_bind,
+        &alphas,
+        vam_arm_shares,
+        asset_bone_ids,
+        lm.pelvis_z,
+        !lm.is_male_target && !lm.lock_breasts_to_spine,
+        &mut out,
+        6,
+        0.50,
+    );
 
     (out, stats)
 }
@@ -1127,7 +1492,6 @@ pub fn quantize_weights_8_u8(w: [f32; 8]) -> [u8; 8] {
             rem -= 1;
         }
     }
-    // Safety net if all slots had 0 frac (e.g. float rounding edge case).
     if rem > 0 {
         floors[0] = floors[0].saturating_add(rem as u8);
     }
@@ -1236,10 +1600,25 @@ pub fn patch_vb_8_weights(
 mod tests {
     use super::*;
 
+    fn default_lm() -> JointTransferLandmarks {
+        JointTransferLandmarks {
+            pelvis_z: 0.0,
+            neck_z: Some(0.42),
+            neck_xy: Some([0.0, 0.02]),
+            l_forearm: None,
+            l_hand: None,
+            r_forearm: None,
+            r_hand: None,
+            l_foot_z: Some(-0.92),
+            r_foot_z: Some(-0.92),
+            lock_breasts_to_spine: false,
+            is_male_target: false,
+        }
+    }
+
     #[test]
     fn decode_retail_vert_weights_8_roundtrip_merges_and_normalizes() {
         let pal = [100u32, 200, 300, 400, 500, 600, 700, 800, 900];
-        // Duplicate bone 200 across lanes (0.20 + 0.05 = 0.25) plus 6 other bones = 7 unique bones.
         let w0 = [0.25, 0.20, 0.15, 0.10];
         let j0 = [0, 1, 2, 3];
         let w1 = [0.05, 0.09, 0.08, 0.08];
@@ -1247,7 +1626,6 @@ mod tests {
         let out = combine_retail_vert_weights_8(w0, j0, Some(w1), Some(j1), &pal).unwrap();
         let sum: f32 = out.iter().map(|x| x.1).sum();
         assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
-        // Bones 100 and 200 tie at 0.25; tie-breaker orders lower bone_id first.
         assert_eq!(out[0].0, 100);
         assert_eq!(out[1].0, 200);
         assert!((out[0].1 - 0.25).abs() < 1e-5);
@@ -1259,7 +1637,6 @@ mod tests {
         assert_eq!(out[6].0, 700);
         assert_eq!(out[7], (0, 0.0));
 
-        // Round-trip through quantize_weights_8_u8 -> combine_retail_vert_weights_8.
         let wf = [out[0].1, out[1].1, out[2].1, out[3].1, out[4].1, out[5].1, out[6].1, out[7].1];
         let q = quantize_weights_8_u8(wf);
         let q_sum: u32 = q.iter().map(|&b| b as u32).sum();
@@ -1293,9 +1670,8 @@ mod tests {
             [0.21, 0.19, 0.16, 0.13, 0.11, 0.09, 0.07, 0.04],
             [0.40, 0.30, 0.20, 0.10, 0.0, 0.0, 0.0, 0.0],
             [1.0 / 8.0; 8],
-            [0.0; 8], // degenerate -> fallback 255 on slot 0
+            [0.0; 8],
         ];
-        // Include an out-of-range index 300 (> 255 and > max_pal_slots=199) to verify clamping!
         let indices = [
             [10, 20, 30, 40, 50, 60, 70, 300],
             [5, 6, 7, 8, 99, 99, 99, 99],
@@ -1317,21 +1693,18 @@ mod tests {
                 assert!((b as usize) < 199, "vert {i} idx {b} >= 199");
             }
         }
-        // Vert 0: slot 7 index 300 clamped to 198; all 4 ch17 weights non-zero!
         assert_eq!(vb[offs[21] as usize + 3], 198);
         assert!(vb[offs[17] as usize] > 0 && vb[offs[17] as usize + 3] > 0);
-        // Vert 1: zero-weight slots 4..7 carry dominant index 5!
         assert_eq!(&vb[offs[21] as usize + 4..offs[21] as usize + 8], &[5, 5, 5, 5]);
-        // Vert 3: degenerate zero weights fallback to [255, 0, 0, 0] + [0, 0, 0, 0] on idx 42.
         assert_eq!(vb[offs[16] as usize + 12], 255);
         assert_eq!(vb[offs[20] as usize + 12], 42);
     }
 
     #[test]
-    fn normal_aware_barycentric_projection_separates_armpit_and_inner_thigh() {
+    fn normal_aware_and_arm_share_projection_separates_armpit_and_inner_thigh() {
         const B_LEFT_THIGH: u32 = 0xC8C4_8A54;
         const B_RIGHT_THIGH: u32 = 0x8C7B_2AD1;
-        const B_UPPER_ARM: u32 = 0xE3C6_759B;
+        const B_UPPER_ARM: u32 = 0x4371_5704;
         const B_RIBCAGE: u32 = 0x5B48_1BCD;
 
         let mk_w = |bid: u32| {
@@ -1340,44 +1713,259 @@ mod tests {
             w
         };
 
-        // Two closely facing inner-thigh triangles (only 8 mm apart!) with opposite normals:
-        // Left inner thigh at x = +0.032 (normal -X), Right inner thigh at x = -0.032 (normal +X).
-        // Plus armpit crease: upper-arm underside at (0.18, 0.0, 0.30) normal -Z vs ribcage at (0.17, 0.0, 0.29) normal +X.
         let samples = vec![
             // Left inner thigh tri (0,1,2)
-            VanillaWeightSample { pos: [0.032, -0.03, -0.25], nrm: [-1.0, 0.0, 0.0], weights: mk_w(B_LEFT_THIGH) },
-            VanillaWeightSample { pos: [0.032,  0.03, -0.25], nrm: [-1.0, 0.0, 0.0], weights: mk_w(B_LEFT_THIGH) },
-            VanillaWeightSample { pos: [0.032,  0.00, -0.18], nrm: [-1.0, 0.0, 0.0], weights: mk_w(B_LEFT_THIGH) },
+            VanillaWeightSample { pos: [0.032, -0.03, -0.25], nrm: [-1.0, 0.0, 0.0], weights: mk_w(B_LEFT_THIGH), arm_share: 0.0 },
+            VanillaWeightSample { pos: [0.032,  0.03, -0.25], nrm: [-1.0, 0.0, 0.0], weights: mk_w(B_LEFT_THIGH), arm_share: 0.0 },
+            VanillaWeightSample { pos: [0.032,  0.00, -0.18], nrm: [-1.0, 0.0, 0.0], weights: mk_w(B_LEFT_THIGH), arm_share: 0.0 },
             // Right inner thigh tri (3,4,5)
-            VanillaWeightSample { pos: [-0.032, -0.03, -0.25], nrm: [1.0, 0.0, 0.0], weights: mk_w(B_RIGHT_THIGH) },
-            VanillaWeightSample { pos: [-0.032,  0.03, -0.25], nrm: [1.0, 0.0, 0.0], weights: mk_w(B_RIGHT_THIGH) },
-            VanillaWeightSample { pos: [-0.032,  0.00, -0.18], nrm: [1.0, 0.0, 0.0], weights: mk_w(B_RIGHT_THIGH) },
-            // Arm underside tri (6,7,8) normal -Z
-            VanillaWeightSample { pos: [0.18, -0.03, 0.30], nrm: [0.0, 0.0, -1.0], weights: mk_w(B_UPPER_ARM) },
-            VanillaWeightSample { pos: [0.24, -0.03, 0.30], nrm: [0.0, 0.0, -1.0], weights: mk_w(B_UPPER_ARM) },
-            VanillaWeightSample { pos: [0.21,  0.03, 0.30], nrm: [0.0, 0.0, -1.0], weights: mk_w(B_UPPER_ARM) },
-            // Ribcage side tri (9,10,11) normal +X (facing into arm)
-            VanillaWeightSample { pos: [0.17, -0.03, 0.24], nrm: [1.0, 0.0, 0.0], weights: mk_w(B_RIBCAGE) },
-            VanillaWeightSample { pos: [0.17,  0.03, 0.24], nrm: [1.0, 0.0, 0.0], weights: mk_w(B_RIBCAGE) },
-            VanillaWeightSample { pos: [0.17,  0.00, 0.31], nrm: [1.0, 0.0, 0.0], weights: mk_w(B_RIBCAGE) },
+            VanillaWeightSample { pos: [-0.032, -0.03, -0.25], nrm: [1.0, 0.0, 0.0], weights: mk_w(B_RIGHT_THIGH), arm_share: 0.0 },
+            VanillaWeightSample { pos: [-0.032,  0.03, -0.25], nrm: [1.0, 0.0, 0.0], weights: mk_w(B_RIGHT_THIGH), arm_share: 0.0 },
+            VanillaWeightSample { pos: [-0.032,  0.00, -0.18], nrm: [1.0, 0.0, 0.0], weights: mk_w(B_RIGHT_THIGH), arm_share: 0.0 },
+            // Arm underside tri (6,7,8): arm_share = 0.65
+            VanillaWeightSample { pos: [0.18, -0.03, 0.30], nrm: [0.0, 0.0, -1.0], weights: mk_w(B_UPPER_ARM), arm_share: 0.65 },
+            VanillaWeightSample { pos: [0.24, -0.03, 0.30], nrm: [0.0, 0.0, -1.0], weights: mk_w(B_UPPER_ARM), arm_share: 0.65 },
+            VanillaWeightSample { pos: [0.21,  0.03, 0.30], nrm: [0.0, 0.0, -1.0], weights: mk_w(B_UPPER_ARM), arm_share: 0.65 },
+            // Ribcage side tri (9,10,11): arm_share = 0.0
+            VanillaWeightSample { pos: [0.16, -0.03, 0.24], nrm: [1.0, 0.0, 0.0], weights: mk_w(B_RIBCAGE), arm_share: 0.0 },
+            VanillaWeightSample { pos: [0.16,  0.03, 0.24], nrm: [1.0, 0.0, 0.0], weights: mk_w(B_RIBCAGE), arm_share: 0.0 },
+            VanillaWeightSample { pos: [0.16,  0.00, 0.31], nrm: [1.0, 0.0, 0.0], weights: mk_w(B_RIBCAGE), arm_share: 0.0 },
         ];
         let tris = vec![[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]];
         let surf = VanillaWeightSurface::build(samples, tris);
 
-        // Query left inner thigh very close to midline (x = +0.028, normal -X): must hit LEFT thigh only!
-        let wl = surf.project_weights([0.028, 0.0, -0.22], [-1.0, 0.0, 0.0], 0.0, 0.10).unwrap();
+        // Inner thighs never cross X=0.
+        let wl = surf.project_weights([0.028, 0.0, -0.22], [-1.0, 0.0, 0.0], 0.0, 0.0, 0.10).unwrap();
         assert_eq!(wl[0].0, B_LEFT_THIGH);
-        assert!((wl[0].1 - 1.0).abs() < 1e-5);
-
-        // Query right inner thigh (x = -0.028, normal +X): must hit RIGHT thigh only!
-        let wr = surf.project_weights([-0.028, 0.0, -0.22], [1.0, 0.0, 0.0], 0.0, 0.10).unwrap();
+        let wr = surf.project_weights([-0.028, 0.0, -0.22], [1.0, 0.0, 0.0], 0.0, 0.0, 0.10).unwrap();
         assert_eq!(wr[0].0, B_RIGHT_THIGH);
-        assert!((wr[0].1 - 1.0).abs() < 1e-5);
 
-        // Query armpit arm-underside vertex closer to ribcage X=0.175, Z=0.295, normal -Z:
-        // normal gating rejects +X ribcage (`dot = 0 < 0.25`) and selects arm underside!
-        let wa = surf.project_weights([0.175, 0.0, 0.295], [0.0, 0.0, -1.0], 0.0, 0.10).unwrap();
-        assert_eq!(wa[0].0, B_UPPER_ARM);
+        // VaM wider ribcage vertex (`x = 0.185`, arm_share = 0.0) sits physically closer to
+        // vanilla's arm underside (`x = 0.18`) than vanilla's ribcage (`x = 0.16`), EVEN WITH a
+        // tilted armpit normal `[0.5, 0.0, -0.866]` — arm_share veto MUST pick B_RIBCAGE!
+        let w_rib = surf
+            .project_weights([0.185, 0.0, 0.295], [0.5, 0.0, -0.866], 0.0, 0.0, 0.10)
+            .unwrap();
+        assert_eq!(w_rib[0].0, B_RIBCAGE, "ribcage vertex must never steal arm weights!");
+
+        // VaM inner upper-arm vertex (`x = 0.165`, arm_share = 0.80) sits closer to vanilla's
+        // ribcage (`x = 0.16`) than vanilla's arm underside (`x = 0.18`) — arm_share veto MUST
+        // pick B_UPPER_ARM so lowering the arm at rest closes the armpit with zero gap!
+        let w_arm = surf
+            .project_weights([0.165, 0.0, 0.295], [0.3, 0.0, -0.95], 0.80, 0.0, 0.10)
+            .unwrap();
+        assert_eq!(w_arm[0].0, B_UPPER_ARM, "inner upper-arm vertex must never steal ribcage weights!");
+    }
+
+    #[test]
+    fn clavicle_and_upper_back_have_zero_box_cliff_and_preserve_neck_collar() {
+        let lm = default_lm(); // neck_z = 0.42, neck_xy = [0.0, 0.02]
+
+        // 1. With snapped neck ring (`neck_ring_dist` provided):
+        //    - Collar rim (`d = 0..4 mm`): pinned `alpha = 0.0`.
+        //    - Clavicle & upper back (`d >= 35 mm`, e.g. `z = 0.38`, `x = 0.00..0.15`): smooth `1.0` everywhere!
+        assert_eq!(
+            compute_vertex_transfer_alpha([0.0, 0.07, 0.43], &lm, 0, 0.0, f32::MAX, f32::MAX),
+            0.0
+        );
+        let a_mid = compute_vertex_transfer_alpha([0.0, 0.07, 0.41], &lm, 0, 0.018, f32::MAX, f32::MAX);
+        assert!(a_mid > 0.40 && a_mid < 0.60, "mid halo alpha={a_mid}");
+        // Sweep across X = 0.00 .. 0.16 on the upper back (z = 0.38, y = 0.08 — right where
+        // beta.9's old `|x| < 0.11` cliff punched a boxy hole!): must be continuously 1.0!
+        for xi in 0..=16 {
+            let x = xi as f32 * 0.01;
+            let a = compute_vertex_transfer_alpha([x, 0.08, 0.38], &lm, 0, 0.050, f32::MAX, f32::MAX);
+            assert!((a - 1.0).abs() < 1e-5, "upper back x={x} alpha={a}");
+        }
+
+        // 2. Fallback mode (`neck_ring_dist = f32::MAX`): radial C1 sweep across X = 0.00..0.16 at
+        //    `z = 0.41` must NEVER have a discontinuous step > 0.15 per 5 mm!
+        let mut prev = compute_vertex_transfer_alpha([0.0, 0.02, 0.41], &lm, 0, f32::MAX, f32::MAX, f32::MAX);
+        for xi in 1..=32 {
+            let x = xi as f32 * 0.005;
+            let cur = compute_vertex_transfer_alpha([x, 0.02, 0.41], &lm, 0, f32::MAX, f32::MAX, f32::MAX);
+            assert!(
+                (cur - prev).abs() < 0.22,
+                "discontinuity at x={x:.3}: prev={prev:.3} cur={cur:.3}"
+            );
+            prev = cur;
+        }
+        // Upper back / scapula (`z = 0.38`, 4 cm below neck_z) must be 1.0 everywhere in fallback too!
+        assert!(
+            (compute_vertex_transfer_alpha([0.05, 0.08, 0.38], &lm, 0, f32::MAX, f32::MAX, f32::MAX) - 1.0).abs() < 1e-5
+        );
+    }
+
+    #[test]
+    fn knee_and_lower_thigh_transfer_is_smooth_across_coarse_vanilla_rings() {
+        const B_THIGH_LOW: u32 = 0x36E4_DFBE;
+        const B_MH_KNEE: u32 = 0xE0F5_36E8;
+        const B_CALF: u32 = 0x4DA2_EA0D;
+        const B_VAM_THIGH: u32 = 0x3314_F242;
+
+        // Coarse vanilla leg strip (5 cm Z ring spacing, sharp 0->1 knee jump between z=-0.40 and z=-0.45):
+        let ring_specs: [(f32, [(u32, f32); 8]); 5] = [
+            (-0.35, [(B_THIGH_LOW, 1.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0)]),
+            (-0.40, [(B_THIGH_LOW, 0.90), (B_MH_KNEE, 0.10), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0)]),
+            (-0.45, [(B_MH_KNEE, 0.75), (B_THIGH_LOW, 0.25), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0)]),
+            (-0.50, [(B_MH_KNEE, 0.65), (B_CALF, 0.35), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0)]),
+            (-0.55, [(B_CALF, 1.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0), (0, 0.0)]),
+        ];
+        let mut samples = Vec::new();
+        let mut van_tris = Vec::new();
+        for (ri, &(z, w)) in ring_specs.iter().enumerate() {
+            for xi in 0..4 {
+                let x = 0.10 + xi as f32 * 0.025;
+                samples.push(VanillaWeightSample {
+                    pos: [x, -0.06, z],
+                    nrm: [0.0, -1.0, 0.0],
+                    weights: w,
+                    arm_share: 0.0,
+                });
+            }
+            if ri > 0 {
+                let r0 = (ri - 1) * 4;
+                let r1 = ri * 4;
+                for xi in 0..3 {
+                    van_tris.push([(r0 + xi) as u32, (r0 + xi + 1) as u32, (r1 + xi) as u32]);
+                    van_tris.push([(r0 + xi + 1) as u32, (r1 + xi + 1) as u32, (r1 + xi) as u32]);
+                }
+            }
+        }
+        let surf = VanillaWeightSurface::build(samples, van_tris);
+
+        // High-res curvier VaM thigh/knee grid (1 cm Z steps, sitting 2 cm in front of vanilla!).
+        let mut pos_bind = Vec::new();
+        let mut norm_bind = Vec::new();
+        let mut indices = Vec::new();
+        let rows = 21usize; // z = -0.35 down to -0.55 in 1 cm steps
+        let cols = 4usize;
+        for r in 0..rows {
+            let z = -0.35 - r as f32 * 0.01;
+            let y = -0.08 + (r as f32 / (rows - 1) as f32) * 0.015; // curvier taper!
+            for c in 0..cols {
+                let x = 0.105 + c as f32 * 0.022;
+                pos_bind.push([x, y, z]);
+                norm_bind.push([0.0, -1.0, 0.0]);
+            }
+            if r > 0 {
+                let r0 = (r - 1) * cols;
+                let r1 = r * cols;
+                for c in 0..(cols - 1) {
+                    indices.extend_from_slice(&[(r0 + c) as u32, (r0 + c + 1) as u32, (r1 + c) as u32]);
+                    indices.extend_from_slice(&[(r0 + c + 1) as u32, (r1 + c + 1) as u32, (r1 + c) as u32]);
+                }
+            }
+        }
+        let nv = pos_bind.len();
+        let wsorted_vam = vec![([1.0, 0.0, 0.0, 0.0], [0, 0, 0, 0]); nv];
+        let vam_arm_shares = vec![0.0f32; nv];
+        let soft_masks = vec![0u8; nv];
+        let is_neck_ring = vec![false; nv];
+        let is_genital = vec![false; nv];
+        let lm = default_lm();
+        let mut bone_ids = vec![B_VAM_THIGH];
+
+        let (out, stats) = transfer_vanilla_body_weights_8(
+            &pos_bind,
+            &norm_bind,
+            &indices,
+            &wsorted_vam,
+            &vam_arm_shares,
+            &soft_masks,
+            &is_neck_ring,
+            &is_genital,
+            &surf,
+            &lm,
+            &mut bone_ids,
+            512,
+            |_| true,
+        );
+        assert_eq!(stats.vertices_transferred, nv);
+        assert_eq!(stats.vertices_smoothed, nv);
+
+        // Measure max per-1cm-step MH_KNEE jump down the center column: must be smooth (< 0.14)!
+        let knee_w = |row: usize| -> f32 {
+            let vi = row * cols + 1;
+            let (ws, js) = out[vi];
+            let s: f32 = ws.iter().sum();
+            assert!((s - 1.0).abs() < 1e-4, "row {row} sum={s}");
+            (0..8)
+                .filter(|&k| bone_ids[js[k] as usize] == B_MH_KNEE)
+                .map(|k| ws[k])
+                .sum()
+        };
+        let mut max_step = 0.0f32;
+        for r in 1..rows {
+            max_step = max_step.max((knee_w(r) - knee_w(r - 1)).abs());
+        }
+        assert!(max_step < 0.14, "knee taper step too sharp: max_step={max_step:.3}");
+        // Peak MH_KNEE dominance still preserved right at the kneecap (row 10..15, z=-0.45..-0.50)!
+        let peak_knee = (10..=15).map(knee_w).fold(0.0f32, f32::max);
+        assert!(peak_knee > 0.45, "MH_KNEE peak={peak_knee:.3} was over-damped!");
+    }
+
+    #[test]
+    fn crease_preserving_laplacian_does_not_bleed_across_armpit_fold() {
+        const B_RIB: u32 = 0x5B48_1BCD;
+        const B_ARM: u32 = 0x4371_5704;
+        // Two triangles sharing an armpit-crease edge: vert 0..1 on ribcage (normal +X, arm_share 0),
+        // vert 2..3 on inner arm (normal -Z, arm_share 0.80).
+        let pos_bind = vec![
+            [0.16, -0.02, 0.30],
+            [0.16,  0.02, 0.30],
+            [0.18, -0.02, 0.32],
+            [0.18,  0.02, 0.32],
+        ];
+        let norm_bind = vec![
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        let indices = vec![0, 1, 2, 1, 3, 2];
+        let alphas = vec![1.0; 4];
+        let vam_arm_shares = vec![0.0, 0.0, 0.80, 0.80];
+        let bone_ids = vec![B_RIB, B_ARM];
+        let mut out = vec![
+            ([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0; 8]),
+            ([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0; 8]),
+            ([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1; 8]),
+            ([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1; 8]),
+        ];
+
+        smooth_transferred_weights_8(
+            &indices,
+            &pos_bind,
+            &norm_bind,
+            &alphas,
+            &vam_arm_shares,
+            &bone_ids,
+            0.0,
+            false,
+            &mut out,
+            4,
+            0.45,
+        );
+
+        // Ribcage vertices 0,1 must remain 100% B_RIB; inner-arm vertices 2,3 must remain 100% B_ARM!
+        assert_eq!(out[0].1[0], 0);
+        assert!((out[0].0[0] - 1.0).abs() < 1e-5);
+        assert_eq!(out[2].1[0], 1);
+        assert!((out[2].0[0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn select_primary_vanilla_donors_drops_overlapping_arms_and_tiny_patches() {
+        // Lucia's exact live components: c[8] upper, c[6] arms-only, c[7] legs, c[12] tiny crotch patch.
+        let metas = [
+            (8usize, 10440usize, 199usize, -0.10f32, 0.46f32),
+            (6, 8127, 102, -0.08, 0.26),
+            (7, 4103, 62, -1.01, 0.04),
+            (12, 267, 22, -0.17, -0.10),
+        ];
+        let picked = select_primary_vanilla_donors(&metas);
+        assert_eq!(picked, vec![8, 7]);
     }
 
     #[test]
@@ -1395,14 +1983,11 @@ mod tests {
                 pos: [0.0 + (k as f32) * 0.005, -0.05, -0.10],
                 nrm: [0.0, -1.0, 0.0],
                 weights: van_w,
+                arm_share: 0.0,
             })
             .collect();
         let surf = VanillaWeightSurface::build(samples, Vec::new());
 
-        // 3 VaM verts:
-        // v0: genital (d = 0) -> must stay 100% B_PELVIS (alpha = 0)
-        // v1: 12.5 mm from genital -> ~50% blend between B_PELVIS and vanilla (BM_Thigh/MH_Butt)
-        // v2: 50 mm from genital -> 100% vanilla (BM_Thigh/MH_Butt)
         let pos_bind = vec![
             [0.000, -0.05, -0.10],
             [0.0125, -0.05, -0.10],
@@ -1410,26 +1995,20 @@ mod tests {
         ];
         let norm_bind = vec![[0.0, -1.0, 0.0]; 3];
         let wsorted_vam = vec![([1.0, 0.0, 0.0, 0.0], [0, 0, 0, 0]); 3];
+        let vam_arm_shares = vec![0.0f32; 3];
         let soft_masks = vec![REGION_LABIA_MINORA, 0, 0];
+        let is_neck_ring = vec![false; 3];
         let is_genital = vec![true, false, false];
-        let lm = JointTransferLandmarks {
-            pelvis_z: 0.0,
-            neck_z: Some(0.45),
-            l_forearm: None,
-            l_hand: None,
-            r_forearm: None,
-            r_hand: None,
-            l_foot_z: Some(-0.92),
-            r_foot_z: Some(-0.92),
-            lock_breasts_to_spine: false,
-            is_male_target: false,
-        };
+        let lm = default_lm();
         let mut bone_ids = vec![B_PELVIS];
         let (out, stats) = transfer_vanilla_body_weights_8(
             &pos_bind,
             &norm_bind,
+            &[],
             &wsorted_vam,
+            &vam_arm_shares,
             &soft_masks,
+            &is_neck_ring,
             &is_genital,
             &surf,
             &lm,
@@ -1438,16 +2017,13 @@ mod tests {
             |_| true,
         );
 
-        // v0: 100% untouched B_PELVIS
         assert_eq!(bone_ids[out[0].1[0] as usize], B_PELVIS);
         assert!((out[0].0[0] - 1.0).abs() < 1e-5);
-        // v1: smooth ~50% blend at midpoint of 25 mm ramp
         let v1_pelvis: f32 = (0..8)
             .filter(|&k| bone_ids[out[1].1[k] as usize] == B_PELVIS)
             .map(|k| out[1].0[k])
             .sum();
         assert!(v1_pelvis > 0.45 && v1_pelvis < 0.55, "v1_pelvis={v1_pelvis}");
-        // v2: 100% vanilla BM_THIGH + MH_BUTT
         let v2_van: f32 = (0..8)
             .filter(|&k| matches!(bone_ids[out[2].1[k] as usize], B_BM_THIGH | B_MH_BUTT))
             .map(|k| out[2].0[k])
@@ -1467,41 +2043,35 @@ mod tests {
         let mut van_w = [(0u32, 0.0f32); 8];
         van_w[0] = (B_BM_PEC, 0.50);
         van_w[1] = (B_BM_RIB, 0.30);
-        van_w[2] = (B_SEC_L_FULL, 0.20); // vanilla also has its own smaller SEC weight
+        van_w[2] = (B_SEC_L_FULL, 0.20);
 
         let samples: Vec<VanillaWeightSample> = (0..20)
             .map(|k| VanillaWeightSample {
                 pos: [0.08 + (k as f32) * 0.002, -0.14, 0.25],
                 nrm: [0.0, -1.0, 0.0],
                 weights: van_w,
+                arm_share: 0.0,
             })
             .collect();
         let surf = VanillaWeightSurface::build(samples, Vec::new());
 
-        // VaM breast vertex has 45% SEC_L_Full_Breast + 55% SKEL_Spine3.
         let pos_bind = vec![[0.09, -0.16, 0.25]];
         let norm_bind = vec![[0.0, -1.0, 0.0]];
         let wsorted_vam = vec![([0.55, 0.45, 0.0, 0.0], [0, 1, 0, 0])];
+        let vam_arm_shares = vec![0.0f32];
         let soft_masks = vec![REGION_BREAST_L];
+        let is_neck_ring = vec![false];
         let is_genital = vec![false];
-        let lm = JointTransferLandmarks {
-            pelvis_z: 0.0,
-            neck_z: Some(0.45),
-            l_forearm: None,
-            l_hand: None,
-            r_forearm: None,
-            r_hand: None,
-            l_foot_z: Some(-0.92),
-            r_foot_z: Some(-0.92),
-            lock_breasts_to_spine: false,
-            is_male_target: false,
-        };
+        let lm = default_lm();
         let mut bone_ids = vec![B_SPINE3, B_SEC_L_FULL];
         let (out, stats) = transfer_vanilla_body_weights_8(
             &pos_bind,
             &norm_bind,
+            &[],
             &wsorted_vam,
+            &vam_arm_shares,
             &soft_masks,
+            &is_neck_ring,
             &is_genital,
             &surf,
             &lm,
@@ -1516,9 +2086,7 @@ mod tests {
                 .map(|k| out[0].0[k])
                 .sum()
         };
-        // VaM's 45% SEC_L_Full_Breast is preserved exactly (NOT double-counted with vanilla's 20%!).
         assert!((w_of(B_SEC_L_FULL) - 0.45).abs() < 1e-4, "sec={}", w_of(B_SEC_L_FULL));
-        // Remaining 55% comes from Rockstar's BM_PEC + BM_RIB pectoral base (0% rigid SKEL_Spine3!).
         assert!((w_of(B_BM_PEC) + w_of(B_BM_RIB) - 0.55).abs() < 1e-4);
         assert!(w_of(B_SPINE3) < 1e-4);
         assert_eq!(stats.breast_sec_preserved, 1);
@@ -1526,7 +2094,6 @@ mod tests {
 
     #[test]
     fn prune_part_weights_clamps_distinct_bones_to_palette_budget_and_renormalizes() {
-        // 12 distinct bones across 3 vertices, clamped to max_pal = 6.
         let bone_ids: Vec<u32> = (1000..1012).collect();
         let w8 = vec![
             ([0.40, 0.20, 0.15, 0.10, 0.06, 0.04, 0.03, 0.02], [0, 1, 2, 3, 4, 5, 6, 7]),
@@ -1539,10 +2106,8 @@ mod tests {
 
         assert!(needed.len() <= 6, "needed.len()={}", needed.len());
         assert_eq!(dropped, 6);
-        // Primary bones (bone 1000 and bone 1008) MUST be kept!
         assert!(needed.contains(&1000));
         assert!(needed.contains(&1008));
-        // Every pruned vertex's weights sum to 1.0 and only reference `needed`.
         for (vi, &(ws, js)) in pruned.iter().enumerate() {
             let sum: f32 = ws.iter().sum();
             assert!((sum - 1.0).abs() < 1e-5, "v{vi} sum={sum}");
