@@ -520,22 +520,24 @@ static PACK_SG_BANKS: [PackSgBank; 2] = [PackSgBank::new(), PackSgBank::new()];
 static PACK_SG_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// Lock-free double-buffered multi-ped material lender & target table for `sub_144E2F530`:
-/// - `lenders`: `[lender_dh, expected_rd, lender_comp, lender_flag, owner]`
-/// - `targets`: `[dh, comp, borrow_flag, owner]`
-/// Supports multiple simultaneous swapped peds (e.g. Jason + Lucia) without cross-ped clobbering!
+/// - `lenders`: `[lender_dh, expected_rd_0, expected_rd_1, lender_comp, lender_flag, owner]`
+/// - `targets`: `[dh, comp, borrow_flag, owner, target_rd]`
+/// Supports multiple simultaneous swapped peds (e.g. Jason + Lucia) AND up to 2 live
+/// `CPedRenderData` pointers (`DH_RENDER_DATA_RENDER` + staged `DH_RENDER_DATA_MAIN`) per owner
+/// during RAGE9's double-buffered flip so neither pass ever flashes vanilla!
 struct PackMatBank {
     lender_count: AtomicUsize,
-    lenders: [[AtomicUsize; 5]; MAX_PACK_OWNERS],
+    lenders: [[AtomicUsize; 6]; MAX_PACK_OWNERS],
     target_count: AtomicUsize,
-    targets: [[AtomicUsize; 4]; PACK_SLOTS],
+    targets: [[AtomicUsize; 5]; PACK_SLOTS],
 }
 impl PackMatBank {
     const fn new() -> Self {
         Self {
             lender_count: AtomicUsize::new(0),
-            lenders: [const { [const { AtomicUsize::new(0) }; 5] }; MAX_PACK_OWNERS],
+            lenders: [const { [const { AtomicUsize::new(0) }; 6] }; MAX_PACK_OWNERS],
             target_count: AtomicUsize::new(0),
-            targets: [const { [const { AtomicUsize::new(0) }; 4] }; PACK_SLOTS],
+            targets: [const { [const { AtomicUsize::new(0) }; 5] }; PACK_SLOTS],
         }
     }
 }
@@ -609,6 +611,19 @@ pub const fn unpack_mat_donor_comp(flags: usize) -> Option<u32> {
 #[inline]
 pub const fn remap_mat_flag_donor(flags: usize, new_donor_comp: usize) -> usize {
     (flags & !PACK_MAT_DONOR_MASK) | pack_mat_flag_donor(new_donor_comp)
+}
+
+/// Pure decision helper checking whether a ped's live `DH_RENDER_DATA_RENDER` (`*(dh + 0x158)`)
+/// matches either of an owner's active `CPedRenderData` pointers (`[rd_render, rd_main]`).
+#[inline]
+pub(crate) const fn mat_hook_rd_matches(
+    live_rd: usize,
+    expected_rd_0: usize,
+    expected_rd_1: usize,
+) -> bool {
+    (expected_rd_0 == 0 && expected_rd_1 == 0)
+        || (live_rd != 0
+            && (live_rd == expected_rd_0 || (expected_rd_1 != 0 && live_rd == expected_rd_1)))
 }
 
 /// Pure decision helper for `ped_tex::mat_hook` per-target flags.
@@ -1086,22 +1101,30 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
         if pack_lender_dh == 0 || dh != pack_lender_dh {
             continue;
         }
-        // Frame-0 rebuild safety: verify `*(dh + 0x158)` still matches the installed `CPedRenderData`.
-        let expected_rd = lender[1].load(Relaxed);
-        let rd_ok = expected_rd == 0
-            || (dh >= 0x1_0000
-                && unsafe { *((dh + DH_RENDER_DATA_RENDER) as *const usize) } == expected_rd);
-        if !rd_ok {
+        // Frame-0 rebuild safety: verify `*(dh + 0x158)` matches either of the owner's installed
+        // `CPedRenderData` pointers (`[rd_render, rd_main]` during a double-buffered flip).
+        let expected_rd_0 = lender[1].load(Relaxed);
+        let expected_rd_1 = lender[2].load(Relaxed);
+        let live_rd = if dh >= 0x1_0000 {
+            unsafe { *((dh + DH_RENDER_DATA_RENDER) as *const usize) }
+        } else {
+            0
+        };
+        if !mat_hook_rd_matches(live_rd, expected_rd_0, expected_rd_1) {
             break;
         }
-        let pack_lender_comp = lender[2].load(Relaxed) as u32;
+        let pack_lender_comp = lender[3].load(Relaxed) as u32;
         if comp == pack_lender_comp {
-            lender[3].store(flag as usize, Relaxed);
+            lender[4].store(flag as usize, Relaxed);
         }
         let pn = mat_bank.target_count.load(Ordering::Acquire).min(PACK_SLOTS);
         let comp_u = comp as usize;
         for slot in &mat_bank.targets[..pn] {
             if slot[0].load(Relaxed) == dh && slot[1].load(Relaxed) == comp_u {
+                let target_rd = slot[4].load(Relaxed);
+                if target_rd != 0 && target_rd != live_rd {
+                    continue;
+                }
                 let flags = slot[2].load(Relaxed);
                 let (borrow, strip_mat_tex, strip_comp_buf_base, donor_comp) =
                     mat_hook_target_behavior(flags, STRIP_TATTOOS.load(Relaxed));
@@ -1109,7 +1132,7 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
                     || (STRIP_TATTOOS.load(Relaxed) && !HYBRID_PRESERVE_COMP_BUF.load(Relaxed));
                 let (use_dh, use_comp, use_flag, is_redirect) =
                     if borrow && comp != pack_lender_comp {
-                        let raw_flag = lender[3].load(Relaxed);
+                        let raw_flag = lender[4].load(Relaxed);
                         let lflag = if raw_flag == usize::MAX { flag } else { raw_flag as u8 };
                         (pack_lender_dh, pack_lender_comp, lflag, true)
                     } else if let Some(dcomp) = donor_comp {
@@ -1762,6 +1785,80 @@ pub fn set_pack_sg_and_drw_map(entries: &[(usize, usize, usize, usize)]) {
     set_owner_pack_sg_drw_entry_map(0, &expanded);
 }
 
+/// Per-owner atomic update of `PACK_MAT_BANKS` accepting up to TWO live `CPedRenderData`
+/// pointers (`expected_rds = [rd_render, rd_main]`) and optional per-target `target_rd` tags
+/// `(dh, comp, flags, target_rd)` (`target_rd == 0` matches either RD). Keeps both `rd_A`
+/// (finishing render) and `rd_B` (staged in `DH_RENDER_DATA_MAIN`) live simultaneously across
+/// RAGE9's double-buffered flip with ZERO clear gap!
+pub fn set_owner_pack_mat_lender_dual_rd(
+    owner: usize,
+    lender_dh: usize,
+    expected_rds: [usize; 2],
+    lender_comp: usize,
+    targets: &[(usize, usize, usize, usize)],
+) {
+    let cur = PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1;
+    let next = cur ^ 1;
+    let cur_bank = &PACK_MAT_BANKS[cur];
+    let next_bank = &PACK_MAT_BANKS[next];
+
+    let cur_ln = cur_bank.lender_count.load(Ordering::Acquire).min(MAX_PACK_OWNERS);
+    let mut out_l = 0usize;
+    let mut prev_lender_flag = usize::MAX;
+    for i in 0..cur_ln {
+        if cur_bank.lenders[i][5].load(Relaxed) != owner {
+            if out_l < MAX_PACK_OWNERS {
+                for k in 0..6 {
+                    next_bank.lenders[out_l][k]
+                        .store(cur_bank.lenders[i][k].load(Relaxed), Relaxed);
+                }
+                out_l += 1;
+            }
+        } else if cur_bank.lenders[i][0].load(Relaxed) == lender_dh
+            && cur_bank.lenders[i][3].load(Relaxed) == lender_comp
+        {
+            prev_lender_flag = cur_bank.lenders[i][4].load(Relaxed);
+        }
+    }
+    if lender_dh != 0 && !targets.is_empty() && out_l < MAX_PACK_OWNERS {
+        next_bank.lenders[out_l][0].store(lender_dh, Relaxed);
+        next_bank.lenders[out_l][1].store(expected_rds[0], Relaxed);
+        next_bank.lenders[out_l][2].store(expected_rds[1], Relaxed);
+        next_bank.lenders[out_l][3].store(lender_comp, Relaxed);
+        next_bank.lenders[out_l][4].store(prev_lender_flag, Relaxed);
+        next_bank.lenders[out_l][5].store(owner, Relaxed);
+        out_l += 1;
+    }
+
+    let cur_tn = cur_bank.target_count.load(Ordering::Acquire).min(PACK_SLOTS);
+    let mut out_t = 0usize;
+    for i in 0..cur_tn {
+        if cur_bank.targets[i][3].load(Relaxed) != owner && out_t < PACK_SLOTS {
+            for k in 0..5 {
+                next_bank.targets[out_t][k].store(cur_bank.targets[i][k].load(Relaxed), Relaxed);
+            }
+            out_t += 1;
+        }
+    }
+    if lender_dh != 0 && !targets.is_empty() {
+        for &(dh, comp, flags, target_rd) in targets {
+            if out_t >= PACK_SLOTS {
+                break;
+            }
+            next_bank.targets[out_t][0].store(dh, Relaxed);
+            next_bank.targets[out_t][1].store(comp, Relaxed);
+            next_bank.targets[out_t][2].store(flags, Relaxed);
+            next_bank.targets[out_t][3].store(owner, Relaxed);
+            next_bank.targets[out_t][4].store(target_rd, Relaxed);
+            out_t += 1;
+        }
+    }
+
+    next_bank.lender_count.store(out_l, Ordering::Release);
+    next_bank.target_count.store(out_t, Ordering::Release);
+    PACK_MAT_ACTIVE.store(next, Ordering::Release);
+}
+
 /// Per-owner atomic update of `PACK_MAT_BANKS` with explicit per-target bit flags
 /// (`PACK_MAT_FLAG_BORROW`, `PACK_MAT_FLAG_PRESERVE_COMP_BUF`).
 pub fn set_owner_pack_mat_lender_flags(
@@ -1771,56 +1868,12 @@ pub fn set_owner_pack_mat_lender_flags(
     lender_comp: usize,
     targets: &[(usize, usize, usize)],
 ) {
-    let cur = PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1;
-    let next = cur ^ 1;
-    let cur_bank = &PACK_MAT_BANKS[cur];
-    let next_bank = &PACK_MAT_BANKS[next];
-
-    let cur_ln = cur_bank.lender_count.load(Ordering::Acquire).min(MAX_PACK_OWNERS);
-    let mut out_l = 0usize;
-    for i in 0..cur_ln {
-        if cur_bank.lenders[i][4].load(Relaxed) != owner && out_l < MAX_PACK_OWNERS {
-            for k in 0..5 {
-                next_bank.lenders[out_l][k].store(cur_bank.lenders[i][k].load(Relaxed), Relaxed);
-            }
-            out_l += 1;
-        }
+    let mut expanded = [(0usize, 0usize, 0usize, 0usize); PACK_SLOTS];
+    let n = targets.len().min(PACK_SLOTS);
+    for (i, &(dh, comp, flags)) in targets[..n].iter().enumerate() {
+        expanded[i] = (dh, comp, flags, 0);
     }
-    if lender_dh != 0 && !targets.is_empty() && out_l < MAX_PACK_OWNERS {
-        next_bank.lenders[out_l][0].store(lender_dh, Relaxed);
-        next_bank.lenders[out_l][1].store(expected_rd, Relaxed);
-        next_bank.lenders[out_l][2].store(lender_comp, Relaxed);
-        next_bank.lenders[out_l][3].store(usize::MAX, Relaxed);
-        next_bank.lenders[out_l][4].store(owner, Relaxed);
-        out_l += 1;
-    }
-
-    let cur_tn = cur_bank.target_count.load(Ordering::Acquire).min(PACK_SLOTS);
-    let mut out_t = 0usize;
-    for i in 0..cur_tn {
-        if cur_bank.targets[i][3].load(Relaxed) != owner && out_t < PACK_SLOTS {
-            for k in 0..4 {
-                next_bank.targets[out_t][k].store(cur_bank.targets[i][k].load(Relaxed), Relaxed);
-            }
-            out_t += 1;
-        }
-    }
-    if lender_dh != 0 && !targets.is_empty() {
-        for &(dh, comp, flags) in targets {
-            if out_t >= PACK_SLOTS {
-                break;
-            }
-            next_bank.targets[out_t][0].store(dh, Relaxed);
-            next_bank.targets[out_t][1].store(comp, Relaxed);
-            next_bank.targets[out_t][2].store(flags, Relaxed);
-            next_bank.targets[out_t][3].store(owner, Relaxed);
-            out_t += 1;
-        }
-    }
-
-    next_bank.lender_count.store(out_l, Ordering::Release);
-    next_bank.target_count.store(out_t, Ordering::Release);
-    PACK_MAT_ACTIVE.store(next, Ordering::Release);
+    set_owner_pack_mat_lender_dual_rd(owner, lender_dh, [expected_rd, 0], lender_comp, &expanded[..n]);
 }
 
 /// Per-owner atomic update of `PACK_MAT_BANKS` (boolean borrow wrapper).
@@ -2272,11 +2325,11 @@ mod tests {
             let mat_bank = &PACK_MAT_BANKS[PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1];
             let ln = mat_bank.lender_count.load(Ordering::Acquire);
             let a_lenders: alloc::vec::Vec<usize> = (0..ln)
-                .filter(|&i| mat_bank.lenders[i][4].load(Relaxed) == owner_a)
+                .filter(|&i| mat_bank.lenders[i][5].load(Relaxed) == owner_a)
                 .map(|i| mat_bank.lenders[i][1].load(Relaxed))
                 .collect();
             let b_lenders: alloc::vec::Vec<usize> = (0..ln)
-                .filter(|&i| mat_bank.lenders[i][4].load(Relaxed) == owner_b)
+                .filter(|&i| mat_bank.lenders[i][5].load(Relaxed) == owner_b)
                 .map(|i| mat_bank.lenders[i][1].load(Relaxed))
                 .collect();
             assert_eq!(a_lenders, alloc::vec![rd_a2]);
@@ -2299,8 +2352,8 @@ mod tests {
 
             let mat_bank = &PACK_MAT_BANKS[PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1];
             let ln = mat_bank.lender_count.load(Ordering::Acquire);
-            assert_eq!((0..ln).filter(|&i| mat_bank.lenders[i][4].load(Relaxed) == owner_a).count(), 0);
-            assert_eq!((0..ln).filter(|&i| mat_bank.lenders[i][4].load(Relaxed) == owner_b).count(), 1);
+            assert_eq!((0..ln).filter(|&i| mat_bank.lenders[i][5].load(Relaxed) == owner_a).count(), 0);
+            assert_eq!((0..ln).filter(|&i| mat_bank.lenders[i][5].load(Relaxed) == owner_b).count(), 1);
 
             let mask = ALT_HOST_MASK.load(Ordering::Acquire) as u64;
             assert_eq!(mask & mask_b, mask_b);
@@ -2314,5 +2367,60 @@ mod tests {
         set_owner_alt_suppress(owner_b, 0, &[]);
         assert_eq!(ALT_HOST_MASK.load(Ordering::Acquire), 0);
         assert_eq!(alt_list_host(alt_b_head), None);
+    }
+
+    #[test]
+    fn dual_rd_mat_bank_accepts_staged_and_render_rds_simultaneously() {
+        let _g = GLOBAL_LOCK.lock().unwrap();
+        let dh = 0x2624_90000;
+        let rd_render = 0x27DB_A0000;
+        let rd_main = 0x27DB_B0000;
+        let rd_stale = 0x27DB_C0000;
+
+        clear_owner_pack_mat_lender(dh);
+        set_owner_pack_mat_lender_dual_rd(
+            dh,
+            dh,
+            [rd_render, rd_main],
+            3,
+            &[
+                (dh, 4, PACK_MAT_FLAG_PRESERVE_COMP_BUF, rd_render),
+                (dh, 5, PACK_MAT_FLAG_PRESERVE_COMP_BUF | pack_mat_flag_donor(7), rd_main),
+            ],
+        );
+
+        let mat_bank = &PACK_MAT_BANKS[PACK_MAT_ACTIVE.load(Ordering::Acquire) & 1];
+        let ln = mat_bank.lender_count.load(Ordering::Acquire);
+        let idx = (0..ln)
+            .find(|&i| mat_bank.lenders[i][5].load(Relaxed) == dh)
+            .expect("owner lender present");
+        let exp0 = mat_bank.lenders[idx][1].load(Relaxed);
+        let exp1 = mat_bank.lenders[idx][2].load(Relaxed);
+        assert_eq!((exp0, exp1), (rd_render, rd_main));
+        assert!(mat_hook_rd_matches(rd_render, exp0, exp1));
+        assert!(mat_hook_rd_matches(rd_main, exp0, exp1));
+        assert!(!mat_hook_rd_matches(rd_stale, exp0, exp1));
+        assert!(!mat_hook_rd_matches(0, exp0, exp1));
+
+        // Verify per-RD target tags allow shifted component indices across the flip without collision.
+        let tn = mat_bank.target_count.load(Ordering::Acquire);
+        let owner_targets: alloc::vec::Vec<(usize, usize, usize)> = (0..tn)
+            .filter(|&i| mat_bank.targets[i][3].load(Relaxed) == dh)
+            .map(|i| {
+                (
+                    mat_bank.targets[i][1].load(Relaxed),
+                    mat_bank.targets[i][2].load(Relaxed),
+                    mat_bank.targets[i][4].load(Relaxed),
+                )
+            })
+            .collect();
+        assert_eq!(owner_targets.len(), 2);
+        assert_eq!(owner_targets[0], (4, PACK_MAT_FLAG_PRESERVE_COMP_BUF, rd_render));
+        assert_eq!(
+            owner_targets[1],
+            (5, PACK_MAT_FLAG_PRESERVE_COMP_BUF | pack_mat_flag_donor(7), rd_main)
+        );
+
+        clear_owner_pack_mat_lender(dh);
     }
 }

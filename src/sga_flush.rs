@@ -330,6 +330,37 @@ static DEL_DEDUP_RING: [AtomicUsize; DEL_DEDUP_CAP] =
     [const { AtomicUsize::new(0) }; DEL_DEDUP_CAP];
 static DEL_DEDUP_NEXT: AtomicUsize = AtomicUsize::new(0);
 
+static ACTIVE_FREE_DEDUP_RING: [AtomicUsize; DEL_DEDUP_CAP] =
+    [const { AtomicUsize::new(0) }; DEL_DEDUP_CAP];
+static ACTIVE_FREE_DEDUP_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn claim_deferred_active_bone_free_once(ptr: usize) -> bool {
+    if ptr == 0 {
+        return false;
+    }
+    for slot in &ACTIVE_FREE_DEDUP_RING {
+        if slot.load(Ordering::Acquire) == ptr {
+            return false;
+        }
+    }
+    let idx = ACTIVE_FREE_DEDUP_NEXT.fetch_add(1, Ordering::Relaxed) % DEL_DEDUP_CAP;
+    ACTIVE_FREE_DEDUP_RING[idx].store(ptr, Ordering::Release);
+    true
+}
+
+#[inline]
+pub(crate) fn unmark_deferred_active_bone_free(ptr: usize) {
+    if ptr == 0 {
+        return;
+    }
+    for slot in &ACTIVE_FREE_DEDUP_RING {
+        if slot.load(Ordering::Acquire) == ptr {
+            let _ = slot.compare_exchange(ptr, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn claim_deferred_delete_once(ptr: usize) -> bool {
     if ptr == 0 {
@@ -1404,6 +1435,7 @@ mod win64 {
         if call_guarded(thunk_game_alloc, &mut arg as *mut _ as *mut c_void) == Some(1)
             && plausible(arg.out_ptr)
         {
+            super::unmark_deferred_active_bone_free(arg.out_ptr);
             core::ptr::copy_nonoverlapping(data.as_ptr(), arg.out_ptr as *mut u16, data.len());
             Some(arg.out_ptr)
         } else {
@@ -1428,6 +1460,9 @@ mod win64 {
 
     pub unsafe fn defer_free_active_bones(ptr: usize) {
         if !plausible(ptr) {
+            return;
+        }
+        if !super::claim_deferred_active_bone_free_once(ptr) {
             return;
         }
         for i in 0..DEFER_RING_CAP {

@@ -188,6 +188,11 @@ fn finish_host_drawable(c: ClonedHostDrawable) {
         if c.new_md_sga != 0 {
             let _ = sga_flush::deferred_delete_sga_buffer(c.new_md_sga);
         }
+        if let Some(ref alt) = c.alt_foot_variant {
+            if alt.alt_md_sga != 0 {
+                let _ = sga_flush::deferred_delete_sga_buffer(alt.alt_md_sga);
+            }
+        }
     }
     drop(c);
 }

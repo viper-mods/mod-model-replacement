@@ -108,7 +108,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.5.7";
+pub const MOD_VERSION: &str = "0.5.8";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -3250,6 +3250,14 @@ pub fn register(m: &mut Mod) {
         swaps: Vec::new(),
         swaps_next: 0,
     }));
+
+    let st_wardrobe = shared.clone();
+    m.on("am:wardrobe_changed", move |g, _ev| {
+        if let Ok(mut s) = st_wardrobe.try_borrow_mut() {
+            s.body_packs.on_wardrobe_changed(g);
+        }
+        Ok(())
+    });
 
     let st = shared.clone();
     m.on_start(move |g| {
