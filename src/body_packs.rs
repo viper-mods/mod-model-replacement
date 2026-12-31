@@ -4674,6 +4674,52 @@ struct CachedGarmentRefitEntry {
     breast_lock: bool,
     cull_samples: Vec<crate::clothing_fit::ClothingSample>,
     cull_tris: Vec<[u32; 3]>,
+    /// Footwear body-cull outcome so single-footwear outfits (shoes on/off) ALSO hit the
+    /// `< 1 ms` Pre-`rest_pose` Tier-2 cache shortcut!
+    is_footwear: bool,
+    heel_culled_count: usize,
+    high_heels_active: bool,
+    heel_pose_hash: u64,
+}
+
+/// Returns `true` iff any built part fell back to an unpatched high-cost `stock` palette
+/// (`part_merged_pal.is_none() && stock_worst_cost > 10.0`, e.g. if `pmaps` were momentarily
+/// unavailable). Such degraded builds must NEVER poison `BodyMeshCache` or `cached_builds`!
+#[inline]
+fn is_degraded_stock_build(parts: &[BuiltPart]) -> bool {
+    parts
+        .iter()
+        .any(|p| p.part_merged_pal.is_none() && p.stock_worst_cost > 10.0)
+}
+
+/// Pure deterministic sort key for body-pack host candidates (`cands`).
+/// For `has_skin` hosts, ignores RAGE9's volatile `has_cloth` (`*(entry + 0x50) != 0` flips
+/// asynchronously across rebuilds) and tie-breaks by `(room_vb, pal_len)` so host ordering &
+/// `BodyMeshKey::host_sigs` stay 100% stable across every rebuild!
+#[inline]
+fn host_cand_sort_key(
+    own_pal: bool,
+    has_diff: bool,
+    st20: u8,
+    has_cloth: bool,
+    visible: bool,
+    has_skin: bool,
+    tex_cnt: usize,
+    room_vb: usize,
+    pal_len: usize,
+) -> (bool, bool, bool, bool, bool, bool, usize, usize, usize) {
+    let cloth_pen = has_cloth && !has_skin;
+    (
+        !own_pal,
+        !has_diff,
+        st20 != 4,
+        cloth_pen,
+        !visible,
+        has_skin,
+        tex_cnt,
+        usize::MAX - room_vb,
+        usize::MAX - pal_len,
+    )
 }
 
 fn lru_insert_body_mesh(cache: &mut Vec<CachedBodyMesh>, entry: CachedBodyMesh) {
@@ -5996,10 +6042,76 @@ impl PedPackSwap {
         Some((self.body_mesh_hash, bufs))
     }
 
+    /// Reverts any live `dh` `RD_SKIN_PMAP_TABLE` bone-index maps (`pmaps`) that still hold
+    /// `self`'s `merged_u16` back to Lucia/Jason's stock `orig_u16` BEFORE `install_pack_on_ped`
+    /// calls `find_exact_palette_maps_batch` during an atomic zero-flash replacement!
+    /// CRITICAL: Leaves `ped_tex` hooks, live `cloned_drws`, and `RD_SKIN_REMAP_BUF` (`+0xA8`,
+    /// the ONLY buffer read by the GPU!) 100% untouched so rendering stays glitch-free while
+    /// preventing `pmaps=0/0 -> (stock, cost<=110.40)` lower-body explosion!
+    fn revert_stale_pmaps_for_atomic_scan(&mut self, cur_dh: usize) -> usize {
+        if self.saved_palettes.is_empty() || !plausible(cur_dh) {
+            return 0;
+        }
+        let mut reverted = 0usize;
+        // 1. Check exact previously-recorded `pmap` addresses first.
+        for sp in &self.saved_palettes {
+            if sp.merged_u16.is_empty() || sp.orig_u16.len() != sp.merged_u16.len() {
+                continue;
+            }
+            for (pm, orig) in &sp.pmaps {
+                if orig.len() == sp.merged_u16.len() && readable(*pm, orig.len() * 2) {
+                    let matches_merged = (0..orig.len())
+                        .all(|k| try_read::<u16>(*pm + k * 2) == Some(sp.merged_u16[k]));
+                    if matches_merged {
+                        for (k, &bi) in orig.iter().enumerate() {
+                            let _ = try_write(*pm + k * 2, bi);
+                        }
+                        reverted += 1;
+                    }
+                }
+            }
+        }
+        // 2. Also scan `cur_dh`'s live `RD_SKIN_PMAP_TABLE` for ANY shifted/recycled `pmap`
+        //    holding `sp.merged_u16` (handles `[9,7,8] -> [6,4,5]` component-index shifts too!).
+        let wants: Vec<(usize, Vec<u16>)> = self
+            .saved_palettes
+            .iter()
+            .enumerate()
+            .filter(|(_, sp)| {
+                !sp.merged_u16.is_empty()
+                    && sp.orig_u16.len() == sp.merged_u16.len()
+                    && sp.merged_u16 != sp.orig_u16
+            })
+            .map(|(i, sp)| (i, sp.merged_u16.clone()))
+            .collect();
+        if !wants.is_empty() {
+            let want_vecs: Vec<Vec<u16>> = wants.iter().map(|(_, v)| v.clone()).collect();
+            let found = crate::avatar_swap::find_exact_palette_maps_batch(cur_dh, &want_vecs);
+            for ((sp_idx, _), pms) in wants.into_iter().zip(found.into_iter()) {
+                let sp = &self.saved_palettes[sp_idx];
+                for pm in pms {
+                    if pal_mem_writable_unaligned(pm, sp.orig_u16.len() * 2) {
+                        for (k, &bi) in sp.orig_u16.iter().enumerate() {
+                            let _ = try_write(pm + k * 2, bi);
+                        }
+                        reverted += 1;
+                    }
+                }
+            }
+        }
+        if reverted > 0 {
+            viper::log!(
+                "body_packs: atomic replace pre-scan reverted {reverted} cached pmap(s) from merged->stock (preserving live GPU remap + zero flash)"
+            );
+        }
+        reverted
+    }
+
     /// Retires `self` cleanly AFTER `fresh` has atomically replaced `ped_tex` hooks and taken
     /// over `self.dh`. Never clears `ped_tex` or reverts `fresh`'s live `CPedRenderData`!
     fn retire_after_atomic_replace(&mut self, reused_body_sga: bool) {
         self.used_ped_tex_hooks = false;
+        self.saved_palettes.clear();
         if reused_body_sga {
             for c in &mut self.cloned_drws {
                 c.new_vb_sga = 0;
@@ -8244,6 +8356,13 @@ fn install_pack_on_ped(
     // instead of 6 separate scans, and defer expensive `map_to_palette` (`85 × 6` calls) until
     // a fast-cache miss!
     if !cands.is_empty() {
+        // CRITICAL (atomic zero-flash replace): if `old_live_swap` is still live on `dh`, revert
+        // any cached `RD_SKIN_PMAP_TABLE` entries that still hold `old`'s `merged_u16` back to
+        // `orig_u16` BEFORE scanning! (Leaves `RD_SKIN_REMAP_BUF` `+0xA8` & `ped_tex` untouched so
+        // GPU rendering never glitches, while preventing `pmaps=0/0 -> (stock)` lower-body explosion!)
+        if let Some((old_sw, _)) = old_live_swap.as_mut() {
+            let _ = old_sw.revert_stale_pmaps_for_atomic_scan(dh);
+        }
         let orig_pals_u16: Vec<Vec<u16>> = cands
             .iter()
             .map(|c| {
@@ -8312,19 +8431,31 @@ fn install_pack_on_ped(
         }
     }
 
-    // Rank cleanest own_palette non-cloth body hosts first (DiffuseTex, st20==4, !has_cloth, visible, !has_skin, largest room).
+    // Rank cleanest own_palette body hosts deterministically (ignoring volatile `has_cloth`
+    // pointer jitter on `has_skin` hosts so `cands` order & `host_sigs` stay 100% stable!).
     cands.sort_by(|a, b| {
-        let a_own = a.full_merged_pal.is_some();
-        let b_own = b.full_merged_pal.is_some();
-        b_own
-            .cmp(&a_own)
-            .then(b.has_diff.cmp(&a.has_diff))
-            .then((a.st20 != 4).cmp(&(b.st20 != 4)))
-            .then(a.has_cloth.cmp(&b.has_cloth))
-            .then(b.visible.cmp(&a.visible))
-            .then(a.has_skin.cmp(&b.has_skin))
-            .then(a.tex_cnt.cmp(&b.tex_cnt))
-            .then(b.room.0.cmp(&a.room.0))
+        host_cand_sort_key(
+            a.full_merged_pal.is_some(),
+            a.has_diff,
+            a.st20,
+            a.has_cloth,
+            a.visible,
+            a.has_skin,
+            a.tex_cnt,
+            a.room.0,
+            a.stock_pal.len(),
+        )
+        .cmp(&host_cand_sort_key(
+            b.full_merged_pal.is_some(),
+            b.has_diff,
+            b.st20,
+            b.has_cloth,
+            b.visible,
+            b.has_skin,
+            b.tex_cnt,
+            b.room.0,
+            b.stock_pal.len(),
+        ))
     });
 
     // 3. Filter out tiny/incompatible accessory slots when clean `own_pal` `st20==4` `DiffuseTex`
@@ -8432,7 +8563,9 @@ fn install_pack_on_ped(
                     st20: c.st20,
                     has_skin: c.has_skin,
                     has_diff: c.has_diff,
-                    has_cloth: c.has_cloth,
+                    // Normalize `has_cloth` to `false` on `has_skin` hosts (where RAGE9 flips
+                    // `*(entry + 0x50)` asynchronously across rebuilds) so cache keys never churn!
+                    has_cloth: c.has_cloth && !c.has_skin,
                     pal_writable: c.pal_writable,
                 }
             })
@@ -8578,9 +8711,12 @@ fn install_pack_on_ped(
                     "body_mesh_cache(nude)",
                 ));
             }
-        } else if !clothing_comps.iter().any(|c| c.is_footwear) {
+        } else if clothing_comps.iter().filter(|c| c.is_footwear).count() <= 1 {
             let mut all_hit = true;
             let mut any_breast_lock = false;
+            let mut cached_heel_culled = 0usize;
+            let mut cached_high_heels = false;
+            let mut cached_heel_pose_hash = 0u64;
             let mut assembled_refits: Vec<CachedClothingRefit> = Vec::new();
             for cc in &clothing_comps {
                 if cc.is_toenail || cc.is_rigid_accessory {
@@ -8596,11 +8732,16 @@ fn install_pack_on_ped(
                     raw_tri_count,
                 };
                 if let Some(entry) = lru_lookup_garment_refit(&mut loaded.garment_refit_cache, &gkey) {
-                    if !entry.cull_tris.is_empty() {
+                    if !entry.cull_tris.is_empty() || entry.is_footwear != cc.is_footwear {
                         all_hit = false;
                         break;
                     }
                     any_breast_lock |= entry.breast_lock;
+                    if cc.is_footwear {
+                        cached_heel_culled = entry.heel_culled_count;
+                        cached_high_heels = entry.high_heels_active;
+                        cached_heel_pose_hash = entry.heel_pose_hash;
+                    }
                     if let Some(mut r) = entry.refit {
                         r.comp_idx = cc.idx;
                         r.orig_drw = cc.drw;
@@ -8613,7 +8754,13 @@ fn install_pack_on_ped(
                 }
             }
             if all_hit {
-                let bkey = make_body_mesh_key(0, false, any_breast_lock, 0, 0);
+                let bkey = make_body_mesh_key(
+                    cached_heel_culled,
+                    cached_high_heels,
+                    any_breast_lock,
+                    0,
+                    cached_heel_pose_hash,
+                );
                 if let Some(bm) = lru_lookup_body_mesh(&mut loaded.body_mesh_cache, &bkey) {
                     cached_hit = Some((
                         bm.built_parts.iter().map(BuiltPart::clone_part).collect(),
@@ -8622,12 +8769,16 @@ fn install_pack_on_ped(
                         bm.vs_hi,
                         bm.was_simplified,
                         bm.genital_rig.clone(),
-                        false,
+                        cached_high_heels,
                         any_breast_lock,
                         0,
-                        0,
+                        cached_heel_culled,
                         assembled_refits,
-                        "two_tier_cache(body+garments)",
+                        if cached_heel_culled > 0 || cached_high_heels {
+                            "two_tier_cache(body+shoes+garments)"
+                        } else {
+                            "two_tier_cache(body+garments)"
+                        },
                     ));
                 }
             }
@@ -10154,6 +10305,15 @@ fn install_pack_on_ped(
             crate::emissive::shader_bucket_mask_u32(sh)
         };
 
+        let mut pending_footwear_cache: Option<(
+            GarmentRefitKey,
+            Option<CachedClothingRefit>,
+            bool,
+            Vec<crate::clothing_fit::ClothingSample>,
+            Vec<[u32; 3]>,
+        )> = None;
+        let single_footwear_outfit =
+            dump_ctx.is_none() && clothing_comps.iter().filter(|c| c.is_footwear).count() == 1;
         for cc in &clothing_comps {
             let skip_refit_for_comp = cc.is_toenail || cc.is_rigid_accessory;
             if skip_refit_for_comp && dump_ctx.is_none() {
@@ -10690,8 +10850,34 @@ fn install_pack_on_ped(
                         breast_lock: comp_lock_breast,
                         cull_samples: gcache_cull_samples,
                         cull_tris: gcache_cull_tris,
+                        is_footwear: false,
+                        heel_culled_count: 0,
+                        high_heels_active: false,
+                        heel_pose_hash: 0,
                     },
                 );
+            } else if cc.is_footwear && single_footwear_outfit {
+                let fw_key = GarmentRefitKey {
+                    vert_cap: cc.vert_cap,
+                    stock_pal_hash: cc.stock_pal_hash,
+                    has_cloth: cc.has_cloth,
+                    model_key,
+                    mode,
+                    raw_vert_count,
+                    raw_tri_count,
+                };
+                let fw_refit = clothing_refits
+                    .iter()
+                    .rev()
+                    .find(|r| r.comp_idx == cc.idx && r.orig_drw == cc.drw)
+                    .cloned();
+                pending_footwear_cache = Some((
+                    fw_key,
+                    fw_refit,
+                    comp_lock_breast,
+                    gcache_cull_samples,
+                    gcache_cull_tris,
+                ));
             }
 
             if let Some((_, ref out_dir, ref mut dump_comps)) = dump_ctx {
@@ -10903,6 +11089,22 @@ fn install_pack_on_ped(
         final_heel_culled = heel_culled;
         final_deep_culled = dstats.culled_tris;
         deep_cull_hash = hash_tri_keep_mask(&tri_keep, dstats.culled_tris);
+        if let Some((fw_key, fw_refit, fw_bl, fw_cs, fw_ct)) = pending_footwear_cache {
+            lru_insert_garment_refit(
+                &mut loaded.garment_refit_cache,
+                CachedGarmentRefitEntry {
+                    key: fw_key,
+                    refit: fw_refit,
+                    breast_lock: fw_bl,
+                    cull_samples: fw_cs,
+                    cull_tris: fw_ct,
+                    is_footwear: true,
+                    heel_culled_count: final_heel_culled,
+                    high_heels_active,
+                    heel_pose_hash,
+                },
+            );
+        }
 
         // Apply lockstep triangle culling to `work_indices`, `preclipped_waist_host`, and `detail_tri_flags`!
         if heel_culled > 0 || dstats.culled_tris > 0 {
@@ -11964,37 +12166,43 @@ fn install_pack_on_ped(
         ([-0.4, -0.3, -1.0], [0.4, 0.3, 1.0])
     };
     let body_mesh_hash = hash_built_parts_mesh(&built_parts);
-    lru_insert_body_mesh(
-        &mut loaded.body_mesh_cache,
-        CachedBodyMesh {
-            key: post_body_key.clone(),
-            body_mesh_hash,
-            built_parts: built_parts.iter().map(BuiltPart::clone_part).collect(),
-            debug_bounds,
-            vs_lo,
-            vs_hi,
-            was_simplified,
-            genital_rig: genital_rig_res.clone(),
-        },
-    );
-    lru_insert_cached_build(
-        &mut loaded.cached_builds,
-        CachedBodyPackBuild {
-            key: build_key.clone(),
-            body_mesh_hash,
-            built_parts: built_parts.iter().map(BuiltPart::clone_part).collect(),
-            debug_bounds,
-            vs_lo,
-            vs_hi,
-            was_simplified,
-            genital_rig: genital_rig_res.clone(),
-            high_heels_active,
-            breast_lock: post_body_key.breast_lock,
-            deep_culled: final_deep_culled,
-            heel_culled: final_heel_culled,
-            clothing_refits: clothing_refits.clone(),
-        },
-    );
+    if !is_degraded_stock_build(&built_parts) {
+        lru_insert_body_mesh(
+            &mut loaded.body_mesh_cache,
+            CachedBodyMesh {
+                key: post_body_key.clone(),
+                body_mesh_hash,
+                built_parts: built_parts.iter().map(BuiltPart::clone_part).collect(),
+                debug_bounds,
+                vs_lo,
+                vs_hi,
+                was_simplified,
+                genital_rig: genital_rig_res.clone(),
+            },
+        );
+        lru_insert_cached_build(
+            &mut loaded.cached_builds,
+            CachedBodyPackBuild {
+                key: build_key.clone(),
+                body_mesh_hash,
+                built_parts: built_parts.iter().map(BuiltPart::clone_part).collect(),
+                debug_bounds,
+                vs_lo,
+                vs_hi,
+                was_simplified,
+                genital_rig: genital_rig_res.clone(),
+                high_heels_active,
+                breast_lock: post_body_key.breast_lock,
+                deep_culled: final_deep_culled,
+                heel_culled: final_heel_culled,
+                clothing_refits: clothing_refits.clone(),
+            },
+        );
+    } else {
+        viper::log!(
+            "body_packs: skipped caching degraded stock-palette build (preventing cache poisoning)"
+        );
+    }
     (
         built_parts,
         debug_bounds,
@@ -16302,7 +16510,15 @@ impl BodyPackManager {
                             let _rc = crate::live_ptrs::ScopedRegionCacheGuard::enter();
                             let cur_sig = read_worn_body_signature(&ped);
                             if cur_sig != 0 && sw.try_rebind_render_data_in_place(&ped, cur_dh) {
-                                slot.watchdog.note_success(cur_sig, true);
+                                // CRITICAL: Re-read signature AFTER `try_rebind_render_data_in_place`
+                                // wrote `RD_HIDDEN_MASK`! Recording the pre-rebind `cur_sig` left
+                                // `watchdog.last_sig` stale and caused a spurious full watchdog
+                                // rebuild ~450 ms after EVERY successful `< 0.5 ms` in-place rebind!
+                                let post_sig = read_worn_body_signature(&ped);
+                                slot.watchdog.note_success(
+                                    if post_sig != 0 { post_sig } else { cur_sig },
+                                    true,
+                                );
                                 if let Some(flag) = in_place_rebound.get_mut(ti) {
                                     *flag = true;
                                 }
@@ -18931,6 +19147,10 @@ mod tests {
                 breast_lock: true,
                 cull_samples: vec![],
                 cull_tris: vec![],
+                is_footwear: false,
+                heel_culled_count: 0,
+                high_heels_active: false,
+                heel_pose_hash: 0,
             },
         );
         lru_insert_garment_refit(
@@ -18941,10 +19161,39 @@ mod tests {
                 breast_lock: false,
                 cull_samples: vec![],
                 cull_tris: vec![],
+                is_footwear: false,
+                heel_culled_count: 0,
+                high_heels_active: false,
+                heel_pose_hash: 0,
+            },
+        );
+        let g_shoes = GarmentRefitKey {
+            vert_cap: 8126,
+            stock_pal_hash: 0x3333,
+            has_cloth: true,
+            model_key: LUCIA_MODEL_KEY,
+            mode: PackMode::Hybrid,
+            raw_vert_count: 14532,
+            raw_tri_count: 24477,
+        };
+        lru_insert_garment_refit(
+            &mut g_cache,
+            CachedGarmentRefitEntry {
+                key: g_shoes.clone(),
+                refit: None,
+                breast_lock: false,
+                cull_samples: vec![],
+                cull_tris: vec![],
+                is_footwear: true,
+                heel_culled_count: 4093,
+                high_heels_active: false,
+                heel_pose_hash: 0,
             },
         );
         assert!(lru_lookup_garment_refit(&mut g_cache, &g_shirt).unwrap().breast_lock);
         assert!(!lru_lookup_garment_refit(&mut g_cache, &g_shorts).unwrap().breast_lock);
+        let shoes_hit = lru_lookup_garment_refit(&mut g_cache, &g_shoes).unwrap();
+        assert!(shoes_hit.is_footwear && shoes_hit.heel_culled_count == 4093);
 
         // Full-content `hash_built_parts_mesh` MUST distinguish different VB byte contents even
         // when lengths match (protecting `ReusableSgaPool` against cross-outfit bone mismatches!).
@@ -19148,5 +19397,73 @@ mod tests {
         // Non-contiguous/out-of-bounds `nci = 99` in `new_comps` must cleanly return `None`, NEVER panic!
         let malformed = vec![(99, 0x1000, host_fp)];
         assert!(match_render_data_for_in_place_rebind(&meta, None, &malformed).is_none());
+    }
+
+    #[test]
+    fn host_sort_ignores_volatile_has_cloth_on_skin_hosts_and_rejects_degraded_stock_cache() {
+        // Regression for mr058b2 L162 `[6,4,8,5]` vs L210 `[4,6,8,5]` vs L790 `[6,4,5,8]`:
+        // RAGE9 flips `has_cloth` (`*(entry+0x50) != 0`) asynchronously on `has_skin` hosts!
+        // `host_cand_sort_key` MUST keep `[torso(774KB,199), legs(603KB,102), detail(304KB,62), patch(19KB,22)]`
+        // in strictly deterministic order regardless of `has_cloth`!
+        let k_torso_cloth = host_cand_sort_key(true, true, 4, true, true, true, 12, 774 * 1024, 199);
+        let k_legs_nocloth = host_cand_sort_key(true, true, 4, false, true, true, 12, 603 * 1024, 102);
+        let k_detail_cloth = host_cand_sort_key(true, true, 4, true, true, true, 12, 304 * 1024, 62);
+        let k_patch_nocloth = host_cand_sort_key(true, true, 4, false, true, true, 12, 19 * 1024, 22);
+        assert!(k_torso_cloth < k_legs_nocloth);
+        assert!(k_legs_nocloth < k_detail_cloth);
+        assert!(k_detail_cloth < k_patch_nocloth);
+
+        // Regression for post-intimacy broken lower body (`L576`: `comp[4] (stock, cost<=110.40)`):
+        // A degraded stock-palette build (`part_merged_pal = None, stock_worst_cost > 10.0`)
+        // MUST be detected and NEVER inserted into `BodyMeshCache` / `cached_builds`!
+        let mk_part = |merged: Option<Vec<u32>>, stk_cost: f32| BuiltPart {
+            ci: 0,
+            order_len: 100,
+            tris: 50,
+            vb: viper::native_mesh::BuiltSoaVb {
+                bytes: vec![0; 16],
+                vert_count: 100,
+                channel_offsets: [0; 52],
+            },
+            md_words: vec![1, 2],
+            md_hdr: 0,
+            part_merged_pal: merged,
+            slot_bones: vec![],
+            worst_cost: 0.0,
+            stock_worst_cost: stk_cost,
+            top_bones: vec![],
+            is_vanilla_skin: true,
+            vanilla_sg_donor_ci: None,
+            seam_splits: 0,
+            soft_pos_bind: vec![],
+            soft_nrm_bind: vec![],
+            soft_region_mask: vec![],
+            soft_tri_indices: vec![],
+        };
+        assert!(is_degraded_stock_build(&[mk_part(None, 110.4)]));
+        assert!(!is_degraded_stock_build(&[mk_part(Some(vec![1, 2, 3]), 110.4)]));
+        assert!(!is_degraded_stock_build(&[mk_part(None, 0.0)]));
+    }
+
+    #[test]
+    fn post_rebind_sig_prevents_spurious_450ms_watchdog_rebuild_after_in_place_rebind() {
+        // Direct regression for mr058b2 L154->L158, L268->L276, L462->L471:
+        // `try_rebind_render_data_in_place` updates `RD_HIDDEN_MASK` (`[0x00018d80, 0]` -> `[0x00000580, 0]`).
+        // Recording `post_sig` AFTER in-place rebind keeps watchdog `Healthy` on the next tick,
+        // whereas recording `pre_sig` falsely triggered `BackoffWait` -> `RebindNow` 450 ms later!
+        let drws = [0x1000, 0x2000, 0x3000];
+        let pre_sig = hash_body_signature(18, &drws, [0x0001_8d80, 0]);
+        let post_sig = hash_body_signature(18, &drws, [0x0000_0580, 0]);
+        assert_ne!(pre_sig, post_sig);
+
+        let mut bad_wd = WatchdogState::default();
+        bad_wd.note_success(pre_sig, true);
+        assert_eq!(bad_wd.evaluate(true, true, post_sig, 1000), WatchdogDecision::BackoffWait);
+        assert_eq!(bad_wd.evaluate(true, true, post_sig, 1000 + OUTFIT_SETTLE_MS), WatchdogDecision::RebindNow);
+
+        let mut good_wd = WatchdogState::default();
+        good_wd.note_success(post_sig, true);
+        assert_eq!(good_wd.evaluate(true, true, post_sig, 1000), WatchdogDecision::Healthy);
+        assert_eq!(good_wd.evaluate(true, true, post_sig, 1000 + OUTFIT_SETTLE_MS), WatchdogDecision::Healthy);
     }
 }
