@@ -840,7 +840,9 @@ mod win64 {
         }
         let handle = unsafe {
             let f: FnAddVeh = core::mem::transmute(add_f);
-            f(1, guarded_call_veh as *const () as *const c_void)
+            // Register LAST (`First = 0`) so runtime write-watch / soft-dirty page-fault handlers
+            // (e.g. Darner `DARNER_NONCOHERENT_NO_BACK`) run first before our recovery handler.
+            f(0, guarded_call_veh as *const () as *const c_void)
         };
         if handle.is_null() {
             return None;

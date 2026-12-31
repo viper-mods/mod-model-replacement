@@ -659,6 +659,10 @@ impl Drop for MatTexLockGuard {
 /// the game's empty default for `0x2737F80B` (`dh + 0x880`).
 pub static STRIP_TATTOOS: AtomicBool = AtomicBool::new(true);
 
+/// Live A/B switch `bp_hybrid_preserve_comp_buf` (default on): when `false`, even Hybrid hosts
+/// bind the empty default for `0x2737F80B` (`dh + 0x880`) like `v0.5.5`/`v0.4.3-beta.44`.
+pub static HYBRID_PRESERVE_COMP_BUF: AtomicBool = AtomicBool::new(true);
+
 #[cfg(test)]
 #[inline]
 pub fn match_pack_comp_override_entry(
@@ -1099,8 +1103,10 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
         for slot in &mat_bank.targets[..pn] {
             if slot[0].load(Relaxed) == dh && slot[1].load(Relaxed) == comp_u {
                 let flags = slot[2].load(Relaxed);
-                let (borrow, strip_mat_tex, strip_comp_buf, donor_comp) =
+                let (borrow, strip_mat_tex, strip_comp_buf_base, donor_comp) =
                     mat_hook_target_behavior(flags, STRIP_TATTOOS.load(Relaxed));
+                let strip_comp_buf = strip_comp_buf_base
+                    || (STRIP_TATTOOS.load(Relaxed) && !HYBRID_PRESERVE_COMP_BUF.load(Relaxed));
                 let (use_dh, use_comp, use_flag, is_redirect) =
                     if borrow && comp != pack_lender_comp {
                         let raw_flag = lender[3].load(Relaxed);
