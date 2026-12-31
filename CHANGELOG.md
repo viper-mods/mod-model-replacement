@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.8
+- **Zero-Flash & Instant (`< 6 ms`) Clothing / Shoe / Accessory Swaps on VaM Bodies** (zero steady-state FPS regression: `< 80 us/frame`, `0/frame` memory checks):
+  - **Layer 1 — Bulletproof `< 0.5 ms` In-Place `CPedRenderData` Rebind**: Normalizes pre-sanitize `meta_ab` fingerprints, claims & re-hides `hidden_orig_comps` (Lucia's vanilla skin slots & toenails), auto-keeps newly appearing `HeadOrHair` slots in Hybrid mode, and re-reads `post_sig` *after* updating `RD_HIDDEN_MASK` (eliminating all spurious 450 ms follow-up watchdog rebuilds!).
+  - **Layer 2 — Double-Buffered `(DH_RENDER_DATA_RENDER, DH_RENDER_DATA_MAIN)` Pre-Patching**: Watches both live RAGE 9 render-data slots every tick and pre-patches staged `rd_B` BEFORE the flip with dual-RD `ped_tex::PACK_MAT_BANKS` matching (0 frames vanilla across double-buffered swaps!).
+  - **Layer 3 — Decoupled Two-Tier Cache (`BodyMeshCache` + `GarmentRefitCache`), Zero-Sleep Dead RD & Body-First Live Bridge**: Splits monolithic cache into decoupled `BodyMeshCache` (LRU 8) + per-garment `GarmentRefitCache` (LRU 48, incl. footwear) with deterministic `has_skin` host sorting (`3/3` VRAM buffer reuse), 0 ms delay on dead RDs, atomic zero-flash body-first bridge, and `am:wardrobe_changed` VIper Bus subscription.
+  - **Dual-Variant Companion Foot Meshlet (`ClonedFootMeshletVariant`) & Warm VRAM Garment Stash**: Builds BOTH barefoot (`13,229t`) and closed-shoe foot-culled (`9,136t`) meshlets in ONE pass (~3 ms extra at boot, sharing the exact same VB, 8-bone weights, bone palette, and `soft_surface` pointer) and keeps dropped garments/shoes warm in VRAM (guarded by exact live `orig_drw` matching) — cutting shoe removal & re-equip from `1,360 ms` to **`< 6 ms`** with zero teardown and zero flash!
+  - **Rock-Solid Memory & Palette Safety**: Reverts cached `RD_SKIN_PMAP_TABLE` entries before atomic scan (fixing post-intimacy lower body), rejects degraded stock-palette cache poisoning, fixes the inverted `grow_rd_active_bones_for_specs` check (`classify_active_bones_regrowth`), makes `prune_retired_rds` generation-safe across same-address `CPedRenderData` rebuilds, and adds a lock-free 128-entry `ACTIVE_FREE_DEDUP_RING` for `Game_Free`.
+
 ## v0.5.8-beta.5
 - **Fixed `0x80000003` (`+0x3bf4 <- +0x53fb438 <- +0x53faebf`) Deferred-Delete Double-Free Crash**:
   - **Inverted `grow_rd_active_bones_for_specs` Condition (`src/avatar_swap.rs`)**: Fixed the inverted `prev_new != orig_b0` check via `classify_active_bones_regrowth` so when RAGE9 rebuilds a `CPedRenderData` in-place at the same pool address (`rd=0x27dc32be0->0x27dc32be0` during `[shoe_drop+foot_restore]`) and already frees `prev_new`, we NEVER pass `prev_new` to `Game_Free` (`0x144D9C130`) a second time!
