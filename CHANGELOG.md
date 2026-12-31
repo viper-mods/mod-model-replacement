@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.8-beta.5
+- **Fixed `0x80000003` (`+0x3bf4 <- +0x53fb438 <- +0x53faebf`) Deferred-Delete Double-Free Crash**:
+  - **Inverted `grow_rd_active_bones_for_specs` Condition (`src/avatar_swap.rs`)**: Fixed the inverted `prev_new != orig_b0` check via `classify_active_bones_regrowth` so when RAGE9 rebuilds a `CPedRenderData` in-place at the same pool address (`rd=0x27dc32be0->0x27dc32be0` during `[shoe_drop+foot_restore]`) and already frees `prev_new`, we NEVER pass `prev_new` to `Game_Free` (`0x144D9C130`) a second time!
+  - **Generation-Safe `prune_retired_rds` (`src/body_packs.rs`)**: Match `saved_skin_remap_bufs` and `saved_active_bone_bufs` against still-patched `(rdp, entries_ptr)` pairs rather than bare `rdp` addresses (plus defensive `absorb_game_skin_rebuild` before re-growing), cleanly retiring same-address rebuilt `CPedRenderData` buffers without leaking or double-freeing.
+  - **Lock-Free `ACTIVE_FREE_DEDUP_RING` (`src/sga_flush.rs`)**: Added a 128-entry dedup guard to `defer_free_active_bones` so the same `GameAlloc` pointer can never be queued to `Game_Free` twice.
+  - **Live `orig_drw` Guard for Stashed Garments (`src/body_packs.rs`)**: Only re-attach a warm VRAM `ClonedClothingDrawable` from `stashed_cloth_clones` when `ndrw == s.orig_drw` (guaranteeing its borrowed `VCL`, `MeshletData`, and `m_BoneIds` remain 100% live in `DwdStore`).
+
 ## v0.5.8-beta.4
 - **Instant Shoe Swaps (`< 6 ms` Remove & Re-Equip — 225x Faster!)**:
   - **Dual-Variant Companion Meshlet (`ClonedFootMeshletVariant`)**: In `install_pack_on_ped`, foot-triangle culling (`compute_heel_foot_cull_mask`) is deferred to per-part meshlet generation when cloned drawables are active, producing BOTH the barefoot (`13,229t`) and closed-shoe foot-culled (`9,136t`) meshlet buffers in ONE pass (`~3 ms` extra at boot, sharing the exact same VB, 8-bone weights, bone palette, and `soft_surface` pointer) and immediately populating BOTH variants in `BodyMeshCache`.

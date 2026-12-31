@@ -6029,18 +6029,16 @@ fn match_render_data_for_in_place_rebind(
             continue;
         }
         // Check warm VRAM stash for a recently dropped refitted garment or closed shoe!
+        // SAFETY: `ClonedClothingDrawable` borrows `orig_drw`'s live `VCL`, `MeshletData`, and
+        // `m_BoneIds`, so ONLY re-attach a stashed clone when `ndrw == s.orig_drw` (exact same
+        // live streamed `DwdStore` drawable!). If `DwdStore` re-streamed the garment at a new
+        // address `ndrw != s.orig_drw`, decline cleanly so `GarmentRefitCache` rebuilds against `ndrw`.
         if ndrw != 0 {
             let stashed_pos = meta
                 .stashed_cloths
                 .iter()
                 .enumerate()
                 .find(|(si, s)| !used_stashed[*si] && s.orig_drw != 0 && s.orig_drw == ndrw)
-                .or_else(|| {
-                    meta.stashed_cloths
-                        .iter()
-                        .enumerate()
-                        .find(|(si, s)| !used_stashed[*si] && fp_match(s.fp, nfp))
-                })
                 .map(|(si, _)| si);
             if let Some(si) = stashed_pos {
                 let s = meta.stashed_cloths[si];
@@ -6461,19 +6459,22 @@ impl PedPackSwap {
     }
 
     /// Prunes `patched_rds` / `per_rd_mat_targets` entries for any old `CPedRenderData` that has
-    /// rotated out of `cur_dh` (`DH_RENDER_DATA_RENDER` & `DH_RENDER_DATA_MAIN`), freeing its
-    /// orphaned `orig_a8`/`orig_b0` backups without touching still-live RDs.
+    /// rotated out of `cur_dh` (`DH_RENDER_DATA_RENDER` & `DH_RENDER_DATA_MAIN`) **OR** was rebuilt
+    /// in-place at the SAME pool address with a new `entries_ptr` (`rd=0x27dc32be0->0x27dc32be0`
+    /// in `b75_mr058b4`!), freeing its orphaned `orig_a8`/`orig_b0` backups without touching
+    /// still-live patched RDs or double-freeing buffers RAGE9 already freed.
     fn prune_retired_rds(&mut self, cur_dh: usize) {
         let live = live_render_data_entries(cur_dh);
         if self.patched_rds.iter().all(|p| live.contains(p)) {
             return;
         }
         self.patched_rds.retain(|p| live.contains(p));
+        let still_patched = |rdp: usize| self.patched_rds.iter().any(|&(pr, _)| pr == rdp);
         self.per_rd_mat_targets
-            .retain(|(rdp, _)| live.iter().any(|&(lr, _)| lr == *rdp));
+            .retain(|(rdp, _)| still_patched(*rdp));
         let mut dead_a8 = Vec::new();
         self.saved_skin_remap_bufs.retain(|&e| {
-            if live.iter().any(|&(lr, _)| lr == e.0) {
+            if still_patched(e.0) {
                 true
             } else {
                 dead_a8.push(e);
@@ -6482,7 +6483,7 @@ impl PedPackSwap {
         });
         let mut dead_b0 = Vec::new();
         self.saved_active_bone_bufs.retain(|&e| {
-            if live.iter().any(|&(lr, _)| lr == e.0) {
+            if still_patched(e.0) {
                 true
             } else {
                 dead_b0.push(e);
@@ -7185,6 +7186,13 @@ impl PedPackSwap {
         // 1. Re-apply GPU skinning active-bone growth + remap ONLY onto newly unpatched `CPedRenderData`s.
         if !self.gpu_skin_specs.is_empty() {
             for &rdp in &rds_to_patch {
+                let _ = crate::avatar_swap::absorb_game_skin_rebuild(
+                    rdp,
+                    &mut self.saved_active_bone_bufs,
+                    &mut self.saved_skin_remap_bufs,
+                    &mut self.gpu_skin_u32_backup,
+                    &mut self.gpu_skin_u16_backup,
+                );
                 let _ = unsafe {
                     grow_rd_active_bones_for_specs(
                         rdp,
@@ -20186,32 +20194,45 @@ mod tests {
             .expect("dropping bracelet + toenails must succeed in-place");
         apply_plan(&mut meta, &p3, &nude);
 
-        // Step 4: Re-equip Closed Flat Shoes -> MUST succeed in-place & re-enable foot cull (4093)!
+        // Step 4: Re-equip Closed Flat Shoes (same live `orig_drw = 0x2070` as when dropped!) ->
+        // MUST succeed in-place & re-enable foot cull (4093)!
         let shoes_back = vec![
             (0, 0x5000, head_fp),
             (1, 0x5010, torso_fp),
             (2, 0x5020, legs_fp),
             (3, 0x5030, detail_fp),
-            (4, 0x5070, shoes_fp),
+            (4, 0x2070, shoes_fp),
         ];
         let p4 = match_render_data_for_in_place_rebind(&meta, Some(0), &shoes_back)
-            .expect("re-equipping stashed closed flat shoes MUST succeed in-place");
+            .expect("re-equipping stashed closed flat shoes with live orig_drw MUST succeed in-place");
         assert_eq!(p4.desired_heel_culled, 4093);
         assert_eq!(p4.restored_cloth_count, 1);
         apply_plan(&mut meta, &p4, &shoes_back);
         assert_eq!(meta.heel_culled, 4093);
         assert_eq!(meta.alt_foot_heel_culled, Some(0));
 
-        // Step 5: Re-equip Top + Bottom + Bracelet + Toenails reappear -> ALL instant in-place!
+        // Step 4b: If RAGE9 re-streamed a stashed garment at a DIFFERENT `orig_drw` (`0x9999 != 0x1050`),
+        // Step 6 MUST decline so `ClonedClothingDrawable` never dereferences an unloaded `VCL`/`MeshletData`!
+        let restreamed_top_diff_drw = vec![
+            (0, 0x5500, head_fp),
+            (1, 0x5510, torso_fp),
+            (2, 0x5520, legs_fp),
+            (3, 0x5530, detail_fp),
+            (4, 0x2070, shoes_fp),
+            (5, 0x9999, top_fp),
+        ];
+        assert!(match_render_data_for_in_place_rebind(&meta, Some(0), &restreamed_top_diff_drw).is_none());
+
+        // Step 5: Re-equip Top + Bottom (live `orig_drw` 0x1050/0x1060) + Bracelet + Toenails -> ALL instant in-place!
         let full_back = vec![
             (0, 0x6000, head_fp),
             (1, 0x6010, torso_fp),
             (2, 0x6020, legs_fp),
             (3, 0x6030, detail_fp),
             (4, 0x6040, bracelet_fp),
-            (5, 0x6050, top_fp),
-            (6, 0x6060, bottom_fp),
-            (7, 0x6070, shoes_fp),
+            (5, 0x1050, top_fp),
+            (6, 0x1060, bottom_fp),
+            (7, 0x2070, shoes_fp),
             (8, 0x6080, toenails_fp),
         ];
         let p5 = match_render_data_for_in_place_rebind(&meta, Some(0), &full_back)
@@ -20301,5 +20322,50 @@ mod tests {
         assert_eq!(parts_roundtrip[1].tris, 9136);
         assert_eq!(parts_roundtrip[1].md_words, vec![100, 200]);
         assert_eq!(parts_roundtrip[1].md_hdr, 0x1111);
+    }
+
+    #[test]
+    fn active_bones_regrowth_never_double_frees_game_rebuilt_buffer_b75_regression() {
+        // Direct regression for `b75_mr058b4` crash (`0x80000003` at `+0x3bf4 <- +0x53fb438 <- +0x53faebf`):
+        // At `t=101.257`, RAGE9 rebuilt `rd=0x27dc32be0` in-place (freeing `new_b0_1` and installing
+        // fresh `orig_b0_2`), then `grow_rd_active_bones_for_specs` ran on `0x27dc32be0`.
+        // Previously `if prev_new != 0 && prev_new != orig_b0` was INVERTED and double-freed `new_b0_1`!
+        let orig_b0_1 = 0x132c_0001usize;
+        let new_b0_1 = 0x134f_0001usize;
+        let orig_b0_2 = 0x135a_0002usize;
+        let new_b0_2 = 0x136c_0002usize;
+
+        // Case 1: RAGE9 rebuilt `*(rd + 0xB0)` in-place (`cur_orig_b0 = orig_b0_2 != new_b0_1`):
+        // MUST NEVER free `new_b0_1`! Must free orphaned `orig_b0_1` and track `(orig_b0_2, new_b0_2)`.
+        let (next_orig, next_new, to_free) =
+            crate::avatar_swap::classify_active_bones_regrowth(orig_b0_1, new_b0_1, orig_b0_2, new_b0_2);
+        assert_eq!(next_orig, orig_b0_2);
+        assert_eq!(next_new, new_b0_2);
+        assert_eq!(to_free, Some(orig_b0_1));
+        assert_ne!(to_free, Some(new_b0_1));
+
+        // Case 2: Normal re-growth while OUR `new_b0_1` is still live (`cur_orig_b0 == new_b0_1`):
+        // Must keep `orig_b0_1`, store `new_b0_2`, and defer-free our superseded `new_b0_1`!
+        let (next_orig2, next_new2, to_free2) =
+            crate::avatar_swap::classify_active_bones_regrowth(orig_b0_1, new_b0_1, new_b0_1, new_b0_2);
+        assert_eq!(next_orig2, orig_b0_1);
+        assert_eq!(next_new2, new_b0_2);
+        assert_eq!(to_free2, Some(new_b0_1));
+
+        // Case 3: Previously absorbed slot (`prev_new == 0`): record `(orig_b0_2, new_b0_2)`, free nothing.
+        let (next_orig3, next_new3, to_free3) =
+            crate::avatar_swap::classify_active_bones_regrowth(0, 0, orig_b0_2, new_b0_2);
+        assert_eq!(next_orig3, orig_b0_2);
+        assert_eq!(next_new3, new_b0_2);
+        assert_eq!(to_free3, None);
+
+        // Case 4: Dedup ring in `sga_flush` prevents double-queuing the same `active_bones` ptr!
+        let ptr = 0x136c_311a_usize;
+        sga_flush::unmark_deferred_active_bone_free(ptr);
+        assert!(sga_flush::claim_deferred_active_bone_free_once(ptr));
+        assert!(!sga_flush::claim_deferred_active_bone_free_once(ptr));
+        sga_flush::unmark_deferred_active_bone_free(ptr);
+        assert!(sga_flush::claim_deferred_active_bone_free_once(ptr));
+        sga_flush::unmark_deferred_active_bone_free(ptr);
     }
 }

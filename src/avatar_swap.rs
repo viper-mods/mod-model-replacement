@@ -381,24 +381,52 @@ pub(crate) unsafe fn grow_rd_active_bones_for_specs(
         }
     }
 
-    // Track `(rd_ptr, true_orig_b0, current_new_b0)` — if `rd_ptr` was already grown once, keep
-    // the original `orig_b0` and defer-free the superseded intermediate `new_b0`!
+    // Track `(rd_ptr, true_orig_b0, current_new_b0)` safely across both normal re-growth
+    // (`orig_b0 == prev_new`) AND in-place RAGE9 rebuilds (`orig_b0 != prev_new`, where RAGE9
+    // ALREADY freed `prev_new` — NEVER double-free `prev_new`!).
     if let Some(slot) = saved_active_bufs.iter_mut().find(|e| e.0 == rd_ptr) {
-        let prev_new = slot.2;
-        if slot.1 == 0 {
-            // The game rebuilt the table since (see `absorb_game_rebuild`): the array it holds
-            // now is the one to put back.
-            slot.1 = orig_b0;
-        }
-        slot.2 = new_b0;
-        if prev_new != 0 && prev_new != orig_b0 {
-            sga_flush::defer_free_active_bones(prev_new);
+        let (next_orig, next_new, to_defer_free) =
+            classify_active_bones_regrowth(slot.1, slot.2, orig_b0, new_b0);
+        slot.1 = next_orig;
+        slot.2 = next_new;
+        if let Some(ptr) = to_defer_free {
+            sga_flush::defer_free_active_bones(ptr);
         }
     } else {
         saved_active_bufs.push((rd_ptr, orig_b0, new_b0));
     }
 
     Some((orig_n_act, new_n_act, orig_b0, new_b0))
+}
+
+/// Pure state transition when `grow_rd_active_bones_for_specs` updates an existing
+/// `saved_active_bufs` entry `(rd_ptr, prev_orig, prev_new)` after swapping `cur_orig_b0 -> new_b0`.
+///
+/// Returns `(next_orig, next_new, optional_ptr_to_defer_free)`:
+/// - `prev_new != 0 && cur_orig_b0 == prev_new`: OUR `prev_new` was still live on `rd_ptr` and
+///   we just superseded it with `new_b0` -> keep `prev_orig`, store `new_b0`, defer-free `prev_new`!
+/// - `prev_new != 0 && cur_orig_b0 != prev_new`: RAGE9 already rebuilt `*(rd_ptr + 0xB0)` in-place
+///   and ALREADY freed `prev_new`! NEVER touch/free `prev_new` (doing so caused the `0x80000003`
+///   double-free crash at `+0x3bf4 <- +0x53fb438 <- +0x53faebf` in `b75_mr058b4`!). Instead,
+///   defer-free our orphaned `prev_orig` (if distinct from `cur_orig_b0`) and record `(cur_orig_b0, new_b0)`.
+/// - `prev_new == 0`: slot was previously absorbed -> record `(cur_orig_b0, new_b0)`, free nothing.
+#[inline]
+pub(crate) fn classify_active_bones_regrowth(
+    prev_orig: usize,
+    prev_new: usize,
+    cur_orig_b0: usize,
+    new_b0: usize,
+) -> (usize, usize, Option<usize>) {
+    if prev_new == 0 {
+        (cur_orig_b0, new_b0, None)
+    } else if cur_orig_b0 == prev_new {
+        let keep_orig = if prev_orig != 0 { prev_orig } else { cur_orig_b0 };
+        (keep_orig, new_b0, Some(prev_new))
+    } else {
+        let orphan = (prev_orig != 0 && prev_orig != cur_orig_b0 && prev_orig != new_b0)
+            .then_some(prev_orig);
+        (cur_orig_b0, new_b0, orphan)
+    }
 }
 
 /// Restores grown `*(rd_ptr + RD_SKIN_ACTIVE_BONES)` (`+0xB0`) arrays cleanly!
