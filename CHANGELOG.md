@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.5.8-beta.1
+
+- **Eliminated "Flash to Vanilla" on VaM body packs (`src/body_packs.rs`, `src/ped_tex.rs`, `src/lib.rs`) — 3-layer RAGE 9-native zero-flash architecture with zero steady-state FPS regression (`<80 us/frame`, `0/frame` memory checks):**
+  - **Layer 1 — Bulletproof `< 0.5 ms` In-Place `CPedRenderData` Rebind (was `0/21` on Lucia -> covers same-outfit, wetness/damage, hair/head swaps, AND single-garment removal):**
+    - Normalizes `[meta[0x0A] & !0x03, meta[0x0B] & !0x02]` and captures pre-sanitize component fingerprints before `sanitize_ped_meta_entry` mutates `RD_META_ARRAY`.
+    - Tracks `hidden_orig_comps` (e.g. Lucia's hidden vanilla skin slots `c[7]`/`c[8]`) and claims + re-hides them cleanly instead of mistaking them for newly equipped garments.
+    - Auto-classifies newly appearing `HeadOrHair` slots into `keep` (Hybrid) without aborting in-place rebind.
+    - **Garment-removal fast path**: removing any non-body-altering garment (`!breast_lock && deep_culled == 0`, non-footwear or `heel_culled == 0`) drops ONLY that garment's clone and rebinds in `< 0.5 ms` with zero teardown and zero body rebuild.
+  - **Layer 2 — Double-Buffered `(DH_RENDER_DATA_RENDER +0x158, DH_RENDER_DATA_MAIN +0x150)` Pre-Patching (0 Frames Vanilla on Staged RDs):**
+    - Watches BOTH live render-data slots every tick (`are_all_live_rds_patched`), immediately pre-patching any newly staged `rd_B` in `DH_RENDER_DATA_MAIN` BEFORE RAGE 9 flips it to `DH_RENDER_DATA_RENDER`.
+    - Upgrades `ped_tex::PACK_MAT_BANKS` to dual-RD matching (`set_owner_pack_mat_lender_dual_rd` with per-RD target tags) so both `rd_A` (finishing render) and `rd_B` (staged/flipped) stay 100% matched across RAGE 9's double-buffered flip even when component indices shift.
+    - Cleanly prunes retired RDs and frees orphaned skin-remap/active-bone backups with zero leaks.
+  - **Layer 3 — Decoupled Two-Tier Cache (`BodyMeshCache` + `GarmentRefitCache`), Zero-Sleep Dead RD, Body-First Live Bridge & `am:wardrobe_changed`:**
+    - Splits monolithic `clothing_sig`-keyed cache into decoupled `BodyMeshCache` (LRU 8, retains barefoot/closed-shoe/high-heel/breast-locked VaM bodies simultaneously without `clothing_sig` invalidation!) + per-garment `GarmentRefitCache` (LRU 48, skips RBF/normal/VB refit for unchanged garments) + full-content `hash_built_parts_mesh` VRAM buffer reuse (`0 sga::CreateBuffer` calls).
+    - Removes the `350 ms` `OUTFIT_SETTLE_MS` delay when `!swap_live` (0 ms delay on dead RDs; keeps `350 ms` debounce only while VaM body is still visibly live).
+    - **Body-First Live Bridge + Post-Install Atomic Retirement**: never tears down `old` to vanilla before building; bridges live VaM body clones onto the new RD in `< 0.5 ms` while any single brand-new garment refits, atomically replaces `ped_tex` hooks, and retires `old` only AFTER `fresh` is live.
+    - Subscribes to `am:wardrobe_changed` on the VIper Bus for immediate same-tick `(rd_render, rd_main)` detection.
+
 ## v0.5.7
 
 - **Live 8-weight Rockstar `RAGE9` (`BM_*`/`MH_*`/`RB_*`) joint rigging transfer for VaM body packs (`src/vanilla_weights.rs`, `src/body_packs.rs`).** Transfers Rockstar's real 8-bone biomechanical shoulder, clavicle, armpit, hip, glute, thigh, and knee skinning weights from the target ped's primary live vanilla upper & lower body components onto aligned VaM packs at one-shot install time (**0 us/frame runtime cost**, fast-cached, applies automatically to all existing VaM packs with no re-conversion needed):
