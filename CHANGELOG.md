@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.5.8-beta.2
+
+- **Hotfix: Crash-on-load panic right after instant in-place rebind (`src/body_packs.rs`).** Fixed pre-existing hardcoded `[bool; 3]` array `in_place_rebound` (when `TargetSlot::ALL` has 4 slots and `TargetSlot::CurrentPlayer.index() == 3`), which panicked (`index out of bounds: the len is 3 but the index is 3`) the very first time Lucia's new `< 0.5 ms` in-place `CPedRenderData` rebind succeeded! Coupled `TargetSlot::COUNT = TargetSlot::ALL.len()` across `BodyPackManager::slots` and `in_place_rebound`, and hardened every slice/Vec index across Layers 1–3 (`match_render_data_for_in_place_rebind`, `bridge_live_body_onto_rd`, `try_rebind_render_data_in_place`, `install_pack_on_ped`, `BodyPackManager::tick`) with `.get(...)` / `.get_mut(...)`.
+
 ## v0.5.8-beta.1
 
 - **Eliminated "Flash to Vanilla" on VaM body packs (`src/body_packs.rs`, `src/ped_tex.rs`, `src/lib.rs`) — 3-layer RAGE 9-native zero-flash architecture with zero steady-state FPS regression (`<80 us/frame`, `0/frame` memory checks):**

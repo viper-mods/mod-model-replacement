@@ -4167,6 +4167,7 @@ pub enum TargetSlot {
 
 impl TargetSlot {
     pub const ALL: [Self; 4] = [Self::CurrentPlayer, Self::Lucia, Self::Jason, Self::NearestNpc];
+    pub const COUNT: usize = Self::ALL.len();
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -5530,20 +5531,20 @@ fn match_render_data_for_in_place_rebind(
         old_fp: CompGeomFingerprint,
     ) -> Option<usize> {
         let new_cc = new_comps.len();
-        if old_ci < old_to_new.len() {
-            if let Some(existing) = old_to_new[old_ci] {
-                return Some(existing);
-            }
+        if let Some(Some(existing)) = old_to_new.get(old_ci).copied() {
+            return Some(existing);
         }
         // 1. Exact same index + exact same drawable pointer.
         if old_ci < new_cc
-            && !used_new[old_ci]
+            && !used_new.get(old_ci).copied().unwrap_or(true)
             && orig_drw != 0
-            && new_comps[old_ci].1 == orig_drw
+            && new_comps.get(old_ci).is_some_and(|c| c.0 == old_ci && c.1 == orig_drw)
         {
-            used_new[old_ci] = true;
-            if old_ci < old_to_new.len() {
-                old_to_new[old_ci] = Some(old_ci);
+            if let Some(u) = used_new.get_mut(old_ci) {
+                *u = true;
+            }
+            if let Some(slot) = old_to_new.get_mut(old_ci) {
+                *slot = Some(old_ci);
             }
             return Some(old_ci);
         }
@@ -5551,12 +5552,14 @@ fn match_render_data_for_in_place_rebind(
         if orig_drw != 0 {
             if let Some(pos) = new_comps
                 .iter()
-                .position(|&(nci, ndrw, _)| !used_new[nci] && ndrw == orig_drw)
+                .position(|&(nci, ndrw, _)| !used_new.get(nci).copied().unwrap_or(true) && ndrw == orig_drw)
             {
-                let nci = new_comps[pos].0;
-                used_new[nci] = true;
-                if old_ci < old_to_new.len() {
-                    old_to_new[old_ci] = Some(nci);
+                let nci = new_comps.get(pos)?.0;
+                if let Some(u) = used_new.get_mut(nci) {
+                    *u = true;
+                }
+                if let Some(slot) = old_to_new.get_mut(old_ci) {
+                    *slot = Some(nci);
                 }
                 return Some(nci);
             }
@@ -5567,12 +5570,14 @@ fn match_render_data_for_in_place_rebind(
         };
         if old_fp.vert_count > 0
             && old_ci < new_cc
-            && !used_new[old_ci]
-            && fp_match(new_comps[old_ci].2, old_fp)
+            && !used_new.get(old_ci).copied().unwrap_or(true)
+            && new_comps.get(old_ci).is_some_and(|c| c.0 == old_ci && fp_match(c.2, old_fp))
         {
-            used_new[old_ci] = true;
-            if old_ci < old_to_new.len() {
-                old_to_new[old_ci] = Some(old_ci);
+            if let Some(u) = used_new.get_mut(old_ci) {
+                *u = true;
+            }
+            if let Some(slot) = old_to_new.get_mut(old_ci) {
+                *slot = Some(old_ci);
             }
             return Some(old_ci);
         }
@@ -5580,12 +5585,14 @@ fn match_render_data_for_in_place_rebind(
         if old_fp.vert_count > 0 {
             if let Some(pos) = new_comps
                 .iter()
-                .position(|&(nci, _, nfp)| !used_new[nci] && fp_match(nfp, old_fp))
+                .position(|&(nci, _, nfp)| !used_new.get(nci).copied().unwrap_or(true) && fp_match(nfp, old_fp))
             {
-                let nci = new_comps[pos].0;
-                used_new[nci] = true;
-                if old_ci < old_to_new.len() {
-                    old_to_new[old_ci] = Some(nci);
+                let nci = new_comps.get(pos)?.0;
+                if let Some(u) = used_new.get_mut(nci) {
+                    *u = true;
+                }
+                if let Some(slot) = old_to_new.get_mut(old_ci) {
+                    *slot = Some(nci);
                 }
                 return Some(nci);
             }
@@ -5598,7 +5605,7 @@ fn match_render_data_for_in_place_rebind(
         Vec::with_capacity(meta.host_entries.len());
     for &h in &meta.host_entries {
         let new_ci = claim_comp(&mut used_new, &mut old_to_new, new_comps, h.comp_idx, h.orig_drw, h.fp)?;
-        let new_drw = new_comps[new_ci].1;
+        let new_drw = new_comps.get(new_ci).map(|c| c.1).unwrap_or(0);
         if new_drw == 0 {
             return None;
         }
@@ -5616,7 +5623,7 @@ fn match_render_data_for_in_place_rebind(
         if let Some(new_ci) =
             claim_comp(&mut used_new, &mut old_to_new, new_comps, c.comp_idx, c.orig_drw, c.fp)
         {
-            let new_drw = new_comps[new_ci].1;
+            let &(_, new_drw, new_fp) = new_comps.get(new_ci)?;
             if new_drw == 0 {
                 return None;
             }
@@ -5625,7 +5632,7 @@ fn match_render_data_for_in_place_rebind(
                 InPlaceCompRecord {
                     comp_idx: new_ci,
                     orig_drw: new_drw,
-                    fp: new_comps[new_ci].2,
+                    fp: new_fp,
                     is_footwear: c.is_footwear,
                 },
             ));
@@ -5646,7 +5653,7 @@ fn match_render_data_for_in_place_rebind(
         if meta.cloth_entries.iter().any(|c| c.comp_idx == oc.comp_idx) {
             continue;
         }
-        if oc.comp_idx < old_to_new.len() && old_to_new[oc.comp_idx].is_some() {
+        if old_to_new.get(oc.comp_idx).copied().flatten().is_some() {
             continue;
         }
         let matched = claim_comp(&mut used_new, &mut old_to_new, new_comps, oc.comp_idx, oc.orig_drw, oc.fp);
@@ -5671,12 +5678,14 @@ fn match_render_data_for_in_place_rebind(
         if let Some(new_ci) =
             claim_comp(&mut used_new, &mut old_to_new, new_comps, hc.comp_idx, hc.orig_drw, hc.fp)
         {
-            new_hidden_orig_comps.push(InPlaceCompRecord {
-                comp_idx: new_ci,
-                orig_drw: new_comps[new_ci].1,
-                fp: new_comps[new_ci].2,
-                is_footwear: hc.is_footwear,
-            });
+            if let Some(&(_, ndrw, nfp)) = new_comps.get(new_ci) {
+                new_hidden_orig_comps.push(InPlaceCompRecord {
+                    comp_idx: new_ci,
+                    orig_drw: ndrw,
+                    fp: nfp,
+                    is_footwear: hc.is_footwear,
+                });
+            }
         }
     }
 
@@ -5709,12 +5718,13 @@ fn match_render_data_for_in_place_rebind(
             }
             None => None,
         };
+        let new_fp = new_comps.get(new_ci).map(|c| c.2).unwrap_or(h.fp);
         new_host_entries.push(InPlaceHostEntry {
             comp_idx: new_ci,
             orig_drw: new_drw,
             donor_comp: new_donor,
             update_cloned_sg: h.update_cloned_sg,
-            fp: new_comps[new_ci].2,
+            fp: new_fp,
         });
     }
 
@@ -5734,7 +5744,7 @@ fn match_render_data_for_in_place_rebind(
         }
     }
     for &(nci, ndrw, nfp) in new_comps {
-        if used_new[nci] {
+        if used_new.get(nci).copied().unwrap_or(false) {
             continue;
         }
         if nfp.is_head_or_hair {
@@ -5783,8 +5793,9 @@ fn match_render_data_for_in_place_rebind(
             .any(|(o, n)| o.comp_idx != n.comp_idx || o.orig_drw != n.orig_drw)
         || kept_cloth_entries.len() != meta.cloth_entries.len()
         || kept_cloth_entries.iter().any(|&(old_idx, new_rec)| {
-            let o = &meta.cloth_entries[old_idx];
-            o.comp_idx != new_rec.comp_idx || o.orig_drw != new_rec.orig_drw
+            meta.cloth_entries
+                .get(old_idx)
+                .is_none_or(|o| o.comp_idx != new_rec.comp_idx || o.orig_drw != new_rec.orig_drw)
         });
 
     Some(InPlaceRebindPlan {
@@ -6177,33 +6188,47 @@ impl PedPackSwap {
                      orig_drw: usize,
                      old_fp: CompGeomFingerprint|
          -> Option<usize> {
-            if old_ci < o2n.len() {
-                if let Some(ex) = o2n[old_ci] {
-                    return Some(ex);
-                }
+            if let Some(Some(ex)) = o2n.get(old_ci).copied() {
+                return Some(ex);
             }
             let fp_eq = |a: CompGeomFingerprint, b: CompGeomFingerprint| {
                 a.vert_count == b.vert_count && a.pal_count == b.pal_count && a.meta_ab == b.meta_ab
             };
-            let found = if old_ci < new_cc && !used[old_ci] && orig_drw != 0 && new_comps[old_ci].1 == orig_drw {
+            let found = if old_ci < new_cc
+                && !used.get(old_ci).copied().unwrap_or(true)
+                && orig_drw != 0
+                && new_comps.get(old_ci).is_some_and(|c| c.1 == orig_drw)
+            {
                 Some(old_ci)
             } else if orig_drw != 0 {
-                new_comps.iter().position(|&(nci, ndrw, _)| !used[nci] && ndrw == orig_drw)
+                new_comps
+                    .iter()
+                    .find(|&&(nci, ndrw, _)| !used.get(nci).copied().unwrap_or(true) && ndrw == orig_drw)
+                    .map(|&(nci, _, _)| nci)
             } else {
                 None
             }
             .or_else(|| {
-                if old_fp.vert_count > 0 && old_ci < new_cc && !used[old_ci] && fp_eq(new_comps[old_ci].2, old_fp) {
+                if old_fp.vert_count > 0
+                    && old_ci < new_cc
+                    && !used.get(old_ci).copied().unwrap_or(true)
+                    && new_comps.get(old_ci).is_some_and(|c| fp_eq(c.2, old_fp))
+                {
                     Some(old_ci)
                 } else if old_fp.vert_count > 0 {
-                    new_comps.iter().position(|&(nci, _, nfp)| !used[nci] && fp_eq(nfp, old_fp))
+                    new_comps
+                        .iter()
+                        .find(|&&(nci, _, nfp)| !used.get(nci).copied().unwrap_or(true) && fp_eq(nfp, old_fp))
+                        .map(|&(nci, _, _)| nci)
                 } else {
                     None
                 }
             })?;
-            used[found] = true;
-            if old_ci < o2n.len() {
-                o2n[old_ci] = Some(found);
+            if let Some(u) = used.get_mut(found) {
+                *u = true;
+            }
+            if let Some(slot) = o2n.get_mut(old_ci) {
+                *slot = Some(found);
             }
             Some(found)
         };
@@ -6211,7 +6236,7 @@ impl PedPackSwap {
         let mut host_map: Vec<(usize, usize, Option<usize>, bool)> = Vec::with_capacity(meta.host_entries.len());
         for &h in &meta.host_entries {
             let nci = claim(&mut used_new, &mut old_to_new, h.comp_idx, h.orig_drw, h.fp)?;
-            if new_comps[nci].1 == 0 {
+            if new_comps.get(nci).map(|c| c.1).unwrap_or(0) == 0 {
                 return None;
             }
             host_map.push((h.comp_idx, nci, h.donor_comp, h.update_cloned_sg));
@@ -6227,7 +6252,7 @@ impl PedPackSwap {
         let mut cloth_map: Vec<(usize, usize, usize)> = Vec::new();
         for (cidx, &c) in meta.cloth_entries.iter().enumerate() {
             if let Some(nci) = claim(&mut used_new, &mut old_to_new, c.comp_idx, c.orig_drw, c.fp) {
-                let ndrw = new_comps[nci].1;
+                let ndrw = new_comps.get(nci).map(|c| c.1).unwrap_or(0);
                 if ndrw != 0 {
                     cloth_map.push((cidx, nci, ndrw));
                 }
@@ -6505,14 +6530,10 @@ impl PedPackSwap {
             .copied()
             .filter(|pair| !self.patched_rds.contains(pair))
             .collect();
-        if unpatched.is_empty() {
+        let Some(&(new_rd, new_entries)) = unpatched.first() else {
             self.prune_retired_rds(cur_dh);
             return true;
-        }
-        // Prefer unpatched `rd_render` first; if `rd_render` is ALREADY patched and `rd_main`
-        // (`DH_RENDER_DATA_MAIN`) is the unpatched one, we caught RAGE9's staging window BEFORE
-        // the flip (`is_prepatch_main == true` -> 0 frames vanilla guaranteed!).
-        let (new_rd, new_entries) = unpatched[0];
+        };
         let is_prepatch_main = live_pairs.first().is_some_and(|&(r, _)| r != new_rd);
 
         let new_cc = try_read::<u32>(new_rd + nm::RD_COMP_COUNT).unwrap_or(0) as usize;
@@ -12077,9 +12098,11 @@ fn install_pack_on_ped(
         let bmask = try_read::<[u32; 4]>(cand.drw + nm::DRAWABLE_BUCKET_MASKS).unwrap_or([0; 4]);
         let eff_bone_ids: &[u32] = b.part_merged_pal.as_deref().unwrap_or(&cand.stock_pal);
         let existing_sga = if can_reuse_pool_sga {
-            reusable_sga.as_mut().and_then(|pool| pool.bufs[bi].take())
+            reusable_sga
+                .as_mut()
+                .and_then(|pool| pool.bufs.get_mut(bi).and_then(Option::take))
         } else if let Some(ref obufs) = borrowed_old_sga {
-            Some(obufs[bi])
+            obufs.get(bi).copied()
         } else {
             None
         };
@@ -12117,7 +12140,9 @@ fn install_pack_on_ped(
             // Put unused pool buffers back so RAII drop frees them cleanly (never drop borrowed old!).
             if !used_borrowed_old {
                 if let Some(pool) = reusable_sga.as_mut() {
-                    pool.bufs[bi] = Some((vb_sga, md_sga));
+                    if let Some(slot) = pool.bufs.get_mut(bi) {
+                        *slot = Some((vb_sga, md_sga));
+                    }
                 }
             }
         }
@@ -15282,7 +15307,7 @@ impl SavedBodyPacks {
 pub struct BodyPackManager {
     packs: Vec<DiscoveredPack>,
     cache: Vec<LoadedPackAssets>,
-    slots: [Option<ActiveSlot>; 4],
+    slots: [Option<ActiveSlot>; TargetSlot::COUNT],
     pub full_mode: bool,
     pub debug_overlay: DebugOverlayMode,
     debug_uv_tex: Option<RuntimeTexture>,
@@ -16255,10 +16280,10 @@ impl BodyPackManager {
         // - Otherwise bypass the 100 ms throttle immediately for a fast-cache rebind on Frame 0!
         let mut urgent_rebind = false;
         let mut alt_snapshot_started = false;
-        let mut in_place_rebound: [bool; 3] = [false; 3];
+        let mut in_place_rebound: [bool; TargetSlot::COUNT] = [false; TargetSlot::COUNT];
         for target in TargetSlot::ALL {
             let ti = target.index();
-            if let Some(slot) = self.slots[ti].as_mut() {
+            if let Some(Some(slot)) = self.slots.get_mut(ti) {
                 if let Some(ref mut sw) = slot.swap {
                     if let Some(ped) = resolve_target_ped(g, target, slot.pinned_npc_addr, false) {
                         let cur_dh = crate::live_ptrs::ped_draw_handler(&ped);
@@ -16278,7 +16303,9 @@ impl BodyPackManager {
                             let cur_sig = read_worn_body_signature(&ped);
                             if cur_sig != 0 && sw.try_rebind_render_data_in_place(&ped, cur_dh) {
                                 slot.watchdog.note_success(cur_sig, true);
-                                in_place_rebound[ti] = true;
+                                if let Some(flag) = in_place_rebound.get_mut(ti) {
+                                    *flag = true;
+                                }
                             } else if !sw.is_render_rd_patched(cur_dh) {
                                 urgent_rebind = true;
                             }
@@ -16291,10 +16318,10 @@ impl BodyPackManager {
             let dbg_uv = self.ensure_debug_uv_tex(g);
             for target in TargetSlot::ALL {
                 let ti = target.index();
-                if !in_place_rebound[ti] {
+                if !in_place_rebound.get(ti).copied().unwrap_or(false) {
                     continue;
                 }
-                let Some(slot) = self.slots[ti].as_mut() else { continue };
+                let Some(Some(slot)) = self.slots.get_mut(ti) else { continue };
                 let Some(ci) = self.cache.iter().position(|c| c.folder_name == slot.pack_folder) else {
                     continue;
                 };
@@ -16392,8 +16419,7 @@ impl BodyPackManager {
                     });
                     if can_atomic_replace {
                         let mut reused_old_sga = false;
-                        let install_res = {
-                            let old_mut = slot.swap.as_mut().unwrap();
+                        let install_res = if let Some(old_mut) = slot.swap.as_mut() {
                             install_pack_on_ped(
                                 &ped,
                                 &mut self.cache[ci],
@@ -16403,6 +16429,8 @@ impl BodyPackManager {
                                 genital_rig_enabled,
                                 true,
                             )
+                        } else {
+                            Err(String::from("atomic replace target swap missing"))
                         };
                         match install_res {
                             Ok(mut fresh) => {
@@ -18946,5 +18974,179 @@ mod tests {
         };
         assert_eq!(hash_built_parts_mesh(&[mk_part(0xAA)]), hash_built_parts_mesh(&[mk_part(0xAA)]));
         assert_ne!(hash_built_parts_mesh(&[mk_part(0xAA)]), hash_built_parts_mesh(&[mk_part(0xBB)]));
+    }
+
+    #[test]
+    fn target_slot_in_place_rebound_table_covers_all_four_slots_including_current_player_idx3() {
+        // Direct regression for v0.5.8-beta.1 crash (`panicked at src/body_packs.rs:16294:21:
+        // index out of bounds: the len is 3 but the index is 3`):
+        // `TargetSlot::ALL` has 4 entries and `TargetSlot::CurrentPlayer.index() == 3`!
+        assert_eq!(TargetSlot::COUNT, TargetSlot::ALL.len());
+        assert_eq!(TargetSlot::COUNT, 4);
+        let mut in_place_rebound: [bool; TargetSlot::COUNT] = [false; TargetSlot::COUNT];
+        // Rebind Lucia (`index == 0`), then iterate ALL slots starting with `CurrentPlayer (index == 3)`.
+        in_place_rebound[TargetSlot::Lucia.index()] = true;
+        assert!(in_place_rebound.iter().any(|&b| b));
+        let mut rebound_slots = Vec::new();
+        for target in TargetSlot::ALL {
+            let ti = target.index();
+            assert!(ti < TargetSlot::COUNT, "TargetSlot::{target:?} index {ti} >= COUNT");
+            if in_place_rebound.get(ti).copied().unwrap_or(false) {
+                rebound_slots.push(target);
+            }
+        }
+        assert_eq!(rebound_slots, vec![TargetSlot::Lucia]);
+
+        // Also test every individual slot (including `CurrentPlayer` at index 3).
+        for target in TargetSlot::ALL {
+            let mut flags = [false; TargetSlot::COUNT];
+            flags[target.index()] = true;
+            for probe in TargetSlot::ALL {
+                assert_eq!(flags[probe.index()], probe == target);
+            }
+        }
+    }
+
+    #[test]
+    fn fp_rebind_bobinson_exact_22_to_23_comp_shift_hosts_9_7_8_to_6_4_5_with_3_cloth() {
+        // Exact reproduction of Bobinson's `v058b1_crash_viper-model-replacement.log`:
+        // Initial install: cc=22, hosts=[9, 7, 8], clothing clones=[1, 15, 16], hidden=[12, 13, 18],
+        // head mat lender=6.
+        // At t=67.664: RAGE9 reallocated rd (cc=22 -> 23) shifting hosts [9, 7, 8] -> [6, 4, 5]
+        // and keeping all 3 body + 3 cloth clones live in VRAM with dropped_cloth=0!
+        let fp = |v: u32, p: u16, ab: [u8; 2], head: bool| CompGeomFingerprint {
+            vert_count: v,
+            pal_count: p,
+            meta_ab: normalize_meta_ab(ab),
+            is_head_or_hair: head,
+        };
+        let orig_specs: [(u32, u16, [u8; 2], bool, bool); 22] = [
+            (1141, 14, [0x00, 0x00], false, false), // 0: rigid accessory
+            (4192, 71, [0x20, 0x00], false, false), // 1: cloth shirt (cloned)
+            (528, 4, [0x00, 0x00], true, false),    // 2: hair
+            (236, 1, [0x00, 0x00], true, false),    // 3: head/eyes
+            (434, 6, [0x00, 0x00], true, false),    // 4: head/brows
+            (8983, 51, [0x10, 0x00], true, false),  // 5: head mesh
+            (3628, 39, [0x10, 0x00], true, false),  // 6: head mat lender
+            (8127, 102, [0x16, 0x10], false, false),// 7: host legs/arms
+            (4103, 62, [0x10, 0x20], false, false), // 8: host detail
+            (10440, 199, [0x94, 0x10], false, false),// 9: host upper torso
+            (3, 1, [0x00, 0x00], true, false),      // 10: stub
+            (3, 1, [0x00, 0x00], true, false),      // 11: stub
+            (106, 12, [0x10, 0x00], false, false),  // 12: hidden vanilla skin
+            (267, 22, [0x10, 0x00], false, false),  // 13: hidden vanilla skin
+            (4, 8, [0x00, 0x00], true, false),      // 14: stub
+            (5307, 68, [0x20, 0x00], false, false), // 15: cloth shorts (cloned)
+            (8126, 16, [0x20, 0x00], false, true),  // 16: cloth shoes (cloned, footwear)
+            (3, 1, [0x00, 0x00], true, false),      // 17: stub
+            (350, 2, [0x00, 0x00], false, true),    // 18: hidden toenails
+            (224, 1, [0x00, 0x00], true, false),    // 19: hair/lash
+            (194, 1, [0x00, 0x00], true, false),    // 20: hair/lash
+            (17, 8, [0x00, 0x00], true, false),     // 21: head accessory
+        ];
+        let keep = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 17, 19, 20, 21];
+        let orig_comps: Vec<InPlaceCompRecord> = orig_specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(v, p, ab, h, fw))| InPlaceCompRecord {
+                comp_idx: i,
+                orig_drw: 0x10000 + i * 0x100,
+                fp: fp(v, p, ab, h),
+                is_footwear: fw,
+            })
+            .collect();
+        let hidden_orig_comps: Vec<InPlaceCompRecord> = orig_comps
+            .iter()
+            .copied()
+            .filter(|r| !keep.contains(&r.comp_idx))
+            .collect();
+        assert_eq!(hidden_orig_comps.iter().map(|r| r.comp_idx).collect::<Vec<_>>(), vec![12, 13, 18]);
+
+        let meta = InPlaceRebindMeta {
+            mode: PackMode::Hybrid,
+            comp_count: 22,
+            keep,
+            host_entries: vec![
+                InPlaceHostEntry { comp_idx: 9, orig_drw: orig_comps[9].orig_drw, donor_comp: None, update_cloned_sg: false, fp: orig_comps[9].fp },
+                InPlaceHostEntry { comp_idx: 7, orig_drw: orig_comps[7].orig_drw, donor_comp: Some(8), update_cloned_sg: true, fp: orig_comps[7].fp },
+                InPlaceHostEntry { comp_idx: 8, orig_drw: orig_comps[8].orig_drw, donor_comp: Some(7), update_cloned_sg: true, fp: orig_comps[8].fp },
+            ],
+            cloth_entries: vec![orig_comps[1], orig_comps[15], orig_comps[16]],
+            orig_comps: orig_comps.clone(),
+            hidden_orig_comps,
+            pack_mat_targets: vec![
+                (0xdead, 9, ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF),
+                (0xdead, 7, ped_tex::PACK_MAT_FLAG_PRESERVE_COMP_BUF | ped_tex::pack_mat_flag_donor(8)),
+                (0xdead, 8, ped_tex::PACK_MAT_FLAG_BORROW),
+            ],
+            breast_lock: false,
+            deep_culled: 0,
+            heel_culled: 4093,
+            high_heels_active: false,
+        };
+
+        // Reallocated RD with 23 comps shifting old [7, 8, 9] -> new [4, 5, 6] + extra HeadOrHair slot!
+        let order: [Option<usize>; 23] = [
+            Some(0), Some(1), Some(5), Some(6),
+            Some(7), Some(8), Some(9), // hosts [9, 7, 8] -> [6, 4, 5]!
+            Some(2), Some(3), Some(4), Some(10), Some(11),
+            Some(12), Some(13), Some(14), Some(15), Some(16), Some(17),
+            Some(18), Some(19), Some(20), Some(21), None,
+        ];
+        let new_comps: Vec<(usize, usize, CompGeomFingerprint)> = order
+            .iter()
+            .enumerate()
+            .map(|(nci, opt)| match opt {
+                Some(old_i) => (nci, 0x90000 + nci * 0x100, orig_comps[*old_i].fp),
+                None => (nci, 0x99999, fp(312, 3, [0x00, 0x00], true)), // extra HeadOrHair
+            })
+            .collect();
+
+        let plan = match_render_data_for_in_place_rebind(&meta, Some(6), &new_comps)
+            .expect("Bobinson 22->23 comp shift with 3 body + 3 cloth clones MUST rebind in-place");
+        assert_eq!(plan.new_host_entries.iter().map(|h| h.comp_idx).collect::<Vec<_>>(), vec![6, 4, 5]);
+        assert_eq!(plan.kept_cloth_entries.len(), 3);
+        assert_eq!(plan.dropped_cloth_count, 0);
+        assert_eq!(plan.new_mat_lender_comp, Some(3));
+        assert!(!plan.new_keep.contains(&12) && !plan.new_keep.contains(&13) && !plan.new_keep.contains(&18));
+        assert!(plan.new_keep.contains(&22));
+    }
+
+    #[test]
+    fn in_place_rebind_handles_sparse_new_comps_without_panicking() {
+        let host_fp = CompGeomFingerprint {
+            vert_count: 8127,
+            pal_count: 102,
+            meta_ab: [0x14, 0x10],
+            is_head_or_hair: false,
+        };
+        let meta = InPlaceRebindMeta {
+            mode: PackMode::Hybrid,
+            comp_count: 1,
+            keep: vec![0],
+            host_entries: vec![InPlaceHostEntry {
+                comp_idx: 0,
+                orig_drw: 0x1000,
+                donor_comp: None,
+                update_cloned_sg: false,
+                fp: host_fp,
+            }],
+            cloth_entries: vec![],
+            orig_comps: vec![InPlaceCompRecord {
+                comp_idx: 0,
+                orig_drw: 0x1000,
+                fp: host_fp,
+                is_footwear: false,
+            }],
+            hidden_orig_comps: vec![],
+            pack_mat_targets: vec![],
+            breast_lock: false,
+            deep_culled: 0,
+            heel_culled: 0,
+            high_heels_active: false,
+        };
+        // Non-contiguous/out-of-bounds `nci = 99` in `new_comps` must cleanly return `None`, NEVER panic!
+        let malformed = vec![(99, 0x1000, host_fp)];
+        assert!(match_render_data_for_in_place_rebind(&meta, None, &malformed).is_none());
     }
 }
