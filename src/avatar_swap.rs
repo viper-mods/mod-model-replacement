@@ -287,6 +287,80 @@ pub(crate) fn rage9_live_bone_slots(skel: usize) -> Vec<bool> {
 /// 1. Copies `orig_b0[0..orig_n_act]` verbatim into `new_b0` and appends missing live bones at tail.
 /// 2. Writes `*(rd_ptr + 0xB0) = new_b0` FIRST (concurrent render thread sees identical `0..orig_n_act`).
 /// 3. THEN raises `*(u32*)(rd_ptr + 0xB8 + lod*4)` to `new_n_act` for all active LODs (`orig > 0`)
+/// Tracked replacement for `*(rdp + RD_SKIN_ACTIVE_BONES)` (`+0xB0`).
+///
+/// Storing `new_n_act` and `new_b0_hash` (FNV-1a of `new_b0[0..new_n_act]`) alongside the pointer
+/// detects BOTH in-place overwrites AND `Game_Free -> Game_Alloc` ABA pointer reuse when RAGE9's
+/// `CPedRenderData_BuildSkinRemap` (`0x1427BB164`) rebuilds skinning tables on the same
+/// `CPedRenderData` (e.g. Lucia streaming LOD1 -> LOD0 after a protagonist switch). Without this,
+/// `restore_for_ped` mistook RAGE9's freshly rebuilt `b0` at the recycled address for our old
+/// buffer, freed RAGE9's live `b0`, and wrote our stale LOD1 `orig_b0` back over an LOD0 `a8`!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SavedActiveBoneBuf {
+    pub rdp: usize,
+    pub orig_b0: usize,
+    pub new_b0: usize,
+    pub new_n_act: u32,
+    pub new_b0_hash: u64,
+    pub rebuilt: bool,
+}
+
+#[inline]
+pub(crate) fn fnv1a_u16_slice(vals: &[u16]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &v in vals {
+        for b in v.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+#[inline]
+pub(crate) unsafe fn fnv1a_u16_ptr(ptr: usize, count: usize) -> Option<u64> {
+    if count == 0 || count > 4096 || !valid_u16_readable(ptr, count * 2) {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for i in 0..count {
+        let v = rd::<u16>(ptr + i * 2);
+        for b in v.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    Some(h)
+}
+
+/// Returns `true` iff `*(rdp + RD_SKIN_ACTIVE_BONES)` STILL holds OUR untouched `new_b0` buffer
+/// (matching pointer, `active_counts[0]`, and FNV-1a bone-table content hash).
+/// When `check_count` is `false` (after `restore_gpu_skin_u32_backup` has already shrunk
+/// `active_counts`), still verifies pointer + FNV-1a hash of `new_b0[0..entry.new_n_act]`.
+pub(crate) fn active_bones_still_ours(
+    rdp: usize,
+    entry: &SavedActiveBoneBuf,
+    check_count: bool,
+) -> bool {
+    if entry.rebuilt || entry.new_b0 == 0 || !rd_ptr_readable(rdp, 0xC8) {
+        return false;
+    }
+    let cur_b0 = unsafe { rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES) };
+    if cur_b0 != entry.new_b0 {
+        return false;
+    }
+    if entry.new_n_act == 0 {
+        return true;
+    }
+    if check_count {
+        let cur_cnt = unsafe { rd::<u32>(rdp + RD_SKIN_ACTIVE_COUNTS) };
+        if cur_cnt != entry.new_n_act {
+            return false;
+        }
+    }
+    unsafe { fnv1a_u16_ptr(cur_b0, entry.new_n_act as usize) == Some(entry.new_b0_hash) }
+}
+
 ///    so main pass, shadow pass, and LOD1+ all dynamically upload all `new_n_act` real bone matrices!
 ///
 /// Returns `Some((orig_n_act, new_n_act, orig_b0, new_b0))` when grown.
@@ -297,7 +371,7 @@ pub(crate) unsafe fn grow_rd_active_bones_for_specs(
     skel_parents: &[Option<usize>],
     fallback_parents: &[Option<usize>],
     mut u32_backup: Option<&mut Vec<(usize, u32)>>,
-    saved_active_bufs: &mut Vec<(usize, usize, usize)>,
+    saved_active_bufs: &mut Vec<SavedActiveBoneBuf>,
 ) -> Option<(usize, usize, usize, usize)> {
     if specs.is_empty() || !rd_ptr_readable(rd_ptr, 0xC8) || !sga_u16_writable(rd_ptr + RD_SKIN_ACTIVE_BONES, 24) {
         return None;
@@ -317,6 +391,7 @@ pub(crate) unsafe fn grow_rd_active_bones_for_specs(
     };
 
     let mut active: Vec<u16> = (0..orig_n_act).map(|j| rd::<u16>(orig_b0 + j * 2)).collect();
+    let orig_b0_hash = fnv1a_u16_slice(&active);
     for spec in specs {
         for &(_, bi) in &spec.slot_bones {
             if active.contains(&bi) {
@@ -361,6 +436,7 @@ pub(crate) unsafe fn grow_rd_active_bones_for_specs(
 
     let new_b0 = sga_flush::alloc_active_bones_u16(&active)?;
     let new_n_act = active.len();
+    let new_b0_hash = fnv1a_u16_slice(&active);
 
     // Step 1: Publish `new_b0` BEFORE raising `active_counts` (concurrent render threads reading
     // `orig_n_act` from `new_b0` see exact identical `0..orig_n_act` entries!).
@@ -381,19 +457,40 @@ pub(crate) unsafe fn grow_rd_active_bones_for_specs(
         }
     }
 
-    // Track `(rd_ptr, true_orig_b0, current_new_b0)` safely across both normal re-growth
-    // (`orig_b0 == prev_new`) AND in-place RAGE9 rebuilds (`orig_b0 != prev_new`, where RAGE9
-    // ALREADY freed `prev_new` — NEVER double-free `prev_new`!).
-    if let Some(slot) = saved_active_bufs.iter_mut().find(|e| e.0 == rd_ptr) {
-        let (next_orig, next_new, to_defer_free) =
-            classify_active_bones_regrowth(slot.1, slot.2, orig_b0, new_b0);
-        slot.1 = next_orig;
-        slot.2 = next_new;
+    // Track `(rd_ptr, true_orig_b0, current_new_b0, count, hash)` safely across both normal
+    // re-growth (`orig_b0 == prev_new` with matching count & content hash) AND in-place RAGE9
+    // rebuilds / ABA pointer reuse (where RAGE9 ALREADY replaced `prev_new` — NEVER double-free!).
+    if let Some(slot) = saved_active_bufs.iter_mut().find(|e| e.rdp == rd_ptr) {
+        let prev_still_ours = !slot.rebuilt
+            && slot.new_b0 != 0
+            && orig_b0 == slot.new_b0
+            && (slot.new_n_act == 0
+                || (orig_n_act as u32 == slot.new_n_act && orig_b0_hash == slot.new_b0_hash));
+        let eff_prev_new = if prev_still_ours { slot.new_b0 } else { 0 };
+        let (next_orig, next_new, to_defer_free) = if !prev_still_ours && slot.new_b0 != 0 {
+            let orphan = (slot.orig_b0 != 0 && slot.orig_b0 != orig_b0 && slot.orig_b0 != new_b0)
+                .then_some(slot.orig_b0);
+            (orig_b0, new_b0, orphan)
+        } else {
+            classify_active_bones_regrowth(slot.orig_b0, eff_prev_new, orig_b0, new_b0)
+        };
+        slot.orig_b0 = next_orig;
+        slot.new_b0 = next_new;
+        slot.new_n_act = new_n_act as u32;
+        slot.new_b0_hash = new_b0_hash;
+        slot.rebuilt = false;
         if let Some(ptr) = to_defer_free {
             sga_flush::defer_free_active_bones(ptr);
         }
     } else {
-        saved_active_bufs.push((rd_ptr, orig_b0, new_b0));
+        saved_active_bufs.push(SavedActiveBoneBuf {
+            rdp: rd_ptr,
+            orig_b0,
+            new_b0,
+            new_n_act: new_n_act as u32,
+            new_b0_hash,
+            rebuilt: false,
+        });
     }
 
     Some((orig_n_act, new_n_act, orig_b0, new_b0))
@@ -436,7 +533,7 @@ pub(crate) fn classify_active_bones_regrowth(
 /// skin tables on `rdp` (our saved state for them is then dropped, never freed or written again).
 pub(crate) fn absorb_game_skin_rebuild(
     rdp: usize,
-    saved_active: &mut [(usize, usize, usize)],
+    saved_active: &mut [SavedActiveBoneBuf],
     saved_remap: &mut [(usize, usize, usize)],
     u32_backup: &mut Vec<(usize, u32)>,
     u16_backup: &mut Vec<(usize, u16)>,
@@ -448,10 +545,18 @@ pub(crate) fn absorb_game_skin_rebuild(
     let cur_a8 = unsafe { rd::<usize>(rdp + RD_SKIN_REMAP_BUF) };
     let mut active_rebuilt = false;
     let mut remap_rebuilt = false;
-    for slot in saved_active.iter_mut().filter(|e| e.0 == rdp) {
-        if slot.2 != 0 && slot.2 != cur_b0 {
-            // Ours was freed by the game; the original array before ours is orphaned (left).
-            *slot = (rdp, 0, 0);
+    for slot in saved_active.iter_mut().filter(|e| e.rdp == rdp) {
+        if slot.new_b0 != 0 && !active_bones_still_ours(rdp, slot, true) {
+            // RAGE9 replaced or overwrote `*(rdp + 0xB0)` (including ABA pointer reuse at the
+            // exact same heap address!): NEVER free `cur_b0` or restore stale `orig_b0` onto `rdp`.
+            if slot.orig_b0 != 0 && slot.orig_b0 != cur_b0 {
+                unsafe { sga_flush::defer_free_active_bones(slot.orig_b0) };
+            }
+            slot.orig_b0 = 0;
+            slot.new_b0 = 0;
+            slot.new_n_act = 0;
+            slot.new_b0_hash = 0;
+            slot.rebuilt = true;
             active_rebuilt = true;
         }
     }
@@ -465,9 +570,10 @@ pub(crate) fn absorb_game_skin_rebuild(
         return false;
     }
     // CRITICAL: Only discard `u32_backup` (`RD_SKIN_ACTIVE_COUNTS`) when `*(rd + 0xB0)` itself
-    // was replaced by the game (`active_rebuilt`). If only `*(rd + 0xA8)` was rebuilt while our
-    // grown `*(rd + 0xB0)` is still live, we MUST keep `u32_backup` so `restore_for_ped` shrinks
-    // `RD_SKIN_ACTIVE_COUNTS` back to `orig_b0`'s capacity before restoring `orig_b0`!
+    // was replaced or overwritten by the game (`active_rebuilt`). If only `*(rd + 0xA8)` was
+    // rebuilt while our grown `*(rd + 0xB0)` is genuinely untouched (matching pointer, count, AND
+    // content hash), keep `u32_backup` so `restore_for_ped` shrinks `RD_SKIN_ACTIVE_COUNTS` back
+    // to `orig_b0`'s capacity before restoring `orig_b0`!
     if active_rebuilt {
         let counts = rdp + RD_SKIN_ACTIVE_COUNTS;
         u32_backup.retain(|&(a, _)| a < counts || a >= counts + 16);
@@ -530,18 +636,18 @@ pub(crate) fn classify_skin_buf_restore(
 /// `restore_native_skin_remap_buffers` / `restore_active_bone_buffers` still frees orphaned
 /// `orig_a8` / `orig_b0` cleanly.
 pub(crate) fn discard_rebuilt_skin_backups(
-    saved_active: &[(usize, usize, usize)],
+    saved_active: &mut [SavedActiveBoneBuf],
     saved_remap: &[(usize, usize, usize)],
     u32_backup: &mut Vec<(usize, u32)>,
     u16_backup: &mut Vec<(usize, u16)>,
 ) {
-    for &(rdp, _, new_b0) in saved_active {
-        if new_b0 == 0 || !rd_ptr_readable(rdp, 0xC8) {
+    for entry in saved_active.iter_mut() {
+        if entry.new_b0 == 0 || !rd_ptr_readable(entry.rdp, 0xC8) {
             continue;
         }
-        let cur_b0 = unsafe { rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES) };
-        if cur_b0 != new_b0 {
-            let counts = rdp + RD_SKIN_ACTIVE_COUNTS;
+        if !active_bones_still_ours(entry.rdp, entry, true) {
+            entry.rebuilt = true;
+            let counts = entry.rdp + RD_SKIN_ACTIVE_COUNTS;
             u32_backup.retain(|&(a, _)| a < counts || a >= counts + 16);
         }
     }
@@ -559,28 +665,34 @@ pub(crate) fn discard_rebuilt_skin_backups(
 
 pub(crate) unsafe fn restore_active_bone_buffers(
     same_rd: bool,
-    saved_active_bufs: &mut Vec<(usize, usize, usize)>,
+    saved_active_bufs: &mut Vec<SavedActiveBoneBuf>,
 ) {
-    for (rdp, orig_b0, new_b0) in saved_active_bufs.drain(..) {
+    for entry in saved_active_bufs.drain(..) {
         let cur_b0 = if same_rd
-            && rd_ptr_readable(rdp, 0xB8)
-            && sga_u16_writable(rdp + RD_SKIN_ACTIVE_BONES, 8)
+            && rd_ptr_readable(entry.rdp, 0xB8)
+            && sga_u16_writable(entry.rdp + RD_SKIN_ACTIVE_BONES, 8)
         {
-            rd::<usize>(rdp + RD_SKIN_ACTIVE_BONES)
+            rd::<usize>(entry.rdp + RD_SKIN_ACTIVE_BONES)
         } else {
             0
         };
-        match classify_skin_buf_restore(same_rd, cur_b0, orig_b0, new_b0) {
+        let still_ours = same_rd
+            && cur_b0 == entry.new_b0
+            && active_bones_still_ours(entry.rdp, &entry, false);
+        let eff_cur = if still_ours { cur_b0 } else { 0 };
+        match classify_skin_buf_restore(same_rd, eff_cur, entry.orig_b0, entry.new_b0) {
             SkinBufRestoreAction::Skip => {}
             SkinBufRestoreAction::RestoreOrigAndFreeNew => {
-                wr::<usize>(rdp + RD_SKIN_ACTIVE_BONES, orig_b0);
-                sga_flush::defer_free_active_bones(new_b0);
+                wr::<usize>(entry.rdp + RD_SKIN_ACTIVE_BONES, entry.orig_b0);
+                sga_flush::defer_free_active_bones(entry.new_b0);
             }
             SkinBufRestoreAction::FreeOrphanedOrigOnly => {
-                // Either `CPedRenderData` was rebuilt/destroyed OR RAGE9 already replaced
-                // `*(rdp + 0xB0)` in-place and freed `new_b0` via `0x144D9C130`: never touch
-                // `new_b0`, and defer-free our unreferenced `orig_b0` instead!
-                sga_flush::defer_free_active_bones(orig_b0);
+                // Either `CPedRenderData` was rebuilt/destroyed OR RAGE9 already replaced /
+                // overwrote `*(rdp + 0xB0)` (including ABA pointer reuse): never touch or free
+                // `cur_b0`, and defer-free our unreferenced `orig_b0` only if distinct from `cur_b0`!
+                if entry.orig_b0 != 0 && entry.orig_b0 != cur_b0 {
+                    sga_flush::defer_free_active_bones(entry.orig_b0);
+                }
             }
         }
     }
@@ -2572,8 +2684,8 @@ pub struct EnhancedAvatarSwap {
     gpu_skin_u32_backup: Vec<(usize, u32)>,
     /// Native `sga::CreateBuffer` (`0x140AD0AD0`) replacements `(rdp, orig_a8, new_a8)`.
     saved_skin_remap_bufs: Vec<(usize, usize, usize)>,
-    /// Native `GameAlloc` (`0x144F97130`) active-bone array replacements `(rdp, orig_b0, new_b0)`.
-    saved_active_bone_bufs: Vec<(usize, usize, usize)>,
+    /// Native `GameAlloc` (`0x144F97130`) active-bone array replacements with ABA content hash.
+    saved_active_bone_bufs: Vec<SavedActiveBoneBuf>,
     /// Per-host GPU skinning remap specs re-verified in `tick_textures` (compare-before-write).
     gpu_skin_specs: Vec<GpuSkinSpec>,
     /// Live `crSkeleton` `bone_to_slot` bitmap (`true` iff bone has a live `object[slot]` matrix).
@@ -4310,7 +4422,7 @@ impl EnhancedAvatarSwap {
         let mut saved_palettes: Vec<SavedModelPalette> = Vec::new();
         let mut gpu_skin_u16_backup: Vec<(usize, u16)> = Vec::new();
         let mut gpu_skin_u32_backup: Vec<(usize, u32)> = Vec::new();
-        let mut saved_active_bone_bufs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut saved_active_bone_bufs: Vec<SavedActiveBoneBuf> = Vec::new();
         let mut gpu_skin_specs: Vec<GpuSkinSpec> = Vec::new();
         let mut saved_drw_bounds: Vec<(usize, [f32; 12])> = Vec::new();
         let mut saved_model_aabbs: Vec<(usize, Vec<[f32; 8]>)> = Vec::new();
@@ -7036,7 +7148,7 @@ impl EnhancedAvatarSwap {
         //     `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
         if safety.rd_live {
             discard_rebuilt_skin_backups(
-                &self.saved_active_bone_bufs,
+                &mut self.saved_active_bone_bufs,
                 &self.saved_skin_remap_bufs,
                 &mut self.gpu_skin_u32_backup,
                 &mut self.gpu_skin_u16_backup,
@@ -7997,26 +8109,38 @@ mod tests {
     #[test]
     fn absorb_game_skin_rebuild_preserves_active_count_backup_when_only_remap_changed() {
         // Regression for beta.61 wardrobe-exit crash: when GTA VI rebuilds ONLY `*(rd + 0xA8)`
-        // (`cur_a8` changed) while `*(rd + 0xB0)` (`cur_b0`) is still our grown active-bones
-        // table, `u32_backup` (`RD_SKIN_ACTIVE_COUNTS`) MUST be preserved so `restore_for_ped`
-        // shrinks active counts back to `orig_b0`'s capacity before restoring `orig_b0`!
+        // (`cur_a8` changed) while `*(rd + 0xB0)` (`cur_b0`) is still our genuinely untouched
+        // grown active-bones table (matching pointer, count, AND bone-list FNV-1a hash),
+        // `u32_backup` (`RD_SKIN_ACTIVE_COUNTS`) MUST be preserved so `restore_for_ped` shrinks
+        // active counts back to `orig_b0`'s capacity before restoring `orig_b0`!
         use super::{
-            absorb_game_skin_rebuild, RD_SKIN_ACTIVE_BONES, RD_SKIN_ACTIVE_COUNTS,
-            RD_SKIN_REMAP_BUF,
+            absorb_game_skin_rebuild, fnv1a_u16_slice, SavedActiveBoneBuf, RD_SKIN_ACTIVE_BONES,
+            RD_SKIN_ACTIVE_COUNTS, RD_SKIN_REMAP_BUF,
         };
-        let mut fake_rd = [0u8; 0x100];
+        let mut fake_rd = [0u64; 0x20];
         let rdp = fake_rd.as_mut_ptr() as usize;
-        let orig_b0 = 0x1111_0000usize;
-        let new_b0 = 0x2222_0000usize;
+        let orig_b0_buf = [1u16, 2, 3, 4];
+        let new_b0_buf = [1u16, 2, 3, 4, 10, 11];
+        let orig_b0 = orig_b0_buf.as_ptr() as usize;
+        let new_b0 = new_b0_buf.as_ptr() as usize;
         let orig_a8 = 0x3333_0000usize;
         let new_a8 = 0x4444_0000usize;
-        let fake_a8 = [0u8; 0x40];
+        let fake_a8 = [0u64; 8];
         let game_new_a8 = fake_a8.as_ptr() as usize;
         unsafe {
             *(rdp.wrapping_add(RD_SKIN_ACTIVE_BONES) as *mut usize) = new_b0; // UNCHANGED!
+            *(rdp.wrapping_add(RD_SKIN_ACTIVE_COUNTS) as *mut u32) = new_b0_buf.len() as u32;
             *(rdp.wrapping_add(RD_SKIN_REMAP_BUF) as *mut usize) = game_new_a8; // REBUILT!
         }
-        let mut saved_active = [(rdp, orig_b0, new_b0)];
+        let expected_slot = SavedActiveBoneBuf {
+            rdp,
+            orig_b0,
+            new_b0,
+            new_n_act: new_b0_buf.len() as u32,
+            new_b0_hash: fnv1a_u16_slice(&new_b0_buf),
+            rebuilt: false,
+        };
+        let mut saved_active = [expected_slot];
         let mut saved_remap = [(rdp, orig_a8, new_a8)];
         let mut u32_backup = vec![(rdp + RD_SKIN_ACTIVE_COUNTS, 337u32)];
         let mut u16_backup = vec![(0x9999_0000usize, 12u16)];
@@ -8029,13 +8153,100 @@ mod tests {
         );
         assert!(rebuilt);
         assert_eq!(saved_remap[0], (rdp, 0, 0), "rebuilt remap slot must be cleared");
-        assert_eq!(saved_active[0], (rdp, orig_b0, new_b0), "untouched active-bone slot must stay");
+        assert_eq!(saved_active[0], expected_slot, "untouched active-bone slot must stay");
         assert_eq!(
             u32_backup,
             vec![(rdp + RD_SKIN_ACTIVE_COUNTS, 337u32)],
             "active count backup MUST be preserved when only remap buffer changed!"
         );
         assert!(u16_backup.is_empty(), "stale remap u16 backup must be cleared");
+    }
+
+    #[test]
+    fn absorb_and_restore_detect_aba_same_addr_active_bones_overwrite() {
+        // Regression for 2027-01-01 bobinson Lucia->Jason switch (`t=199.513 -> 203.236 -> 203.981`):
+        // RAGE9 rebuilt `CPedRenderData` in-place (LOD1 -> LOD0) and overwrote / reused the EXACT
+        // same `*(rd + 0xB0)` address (`new_b0`) with a new LOD0 bone ordering! Previously, pointer-
+        // only checks missed this ABA collision and restored stale LOD1 `orig_b0` (333 bones) over
+        // LOD0 `a8` (`len=2846`), scrambling head/face/hair skinning (`comp[6] gpu_remap=128/1`).
+        use super::{
+            absorb_game_skin_rebuild, discard_rebuilt_skin_backups, fnv1a_u16_slice,
+            restore_active_bone_buffers, restore_gpu_skin_u32_backup, SavedActiveBoneBuf,
+            RD_SKIN_ACTIVE_BONES, RD_SKIN_ACTIVE_COUNTS, RD_SKIN_REMAP_BUF,
+        };
+        let mut fake_rd = [0u64; 0x20];
+        let rdp = fake_rd.as_mut_ptr() as usize;
+        let orig_lod1_b0 = [1u16, 2, 3, 4];
+        let mut recycled_b0 = [1u16, 2, 3, 4, 10, 11];
+        let orig_hash_ours = fnv1a_u16_slice(&recycled_b0);
+        let orig_b0_ptr = orig_lod1_b0.as_ptr() as usize;
+        let fake_a8 = [0u64; 8];
+        let game_new_a8 = fake_a8.as_ptr() as usize;
+
+        // RAGE9 overwrote `recycled_b0` IN-PLACE at the EXACT SAME ADDRESS with LOD0 bone order!
+        recycled_b0.copy_from_slice(&[1, 50, 2, 51, 3, 52]);
+        let recycled_b0_ptr = recycled_b0.as_ptr() as usize;
+        unsafe {
+            *(rdp.wrapping_add(RD_SKIN_ACTIVE_BONES) as *mut usize) = recycled_b0_ptr;
+            *(rdp.wrapping_add(RD_SKIN_ACTIVE_COUNTS) as *mut u32) = 6;
+            *(rdp.wrapping_add(RD_SKIN_REMAP_BUF) as *mut usize) = game_new_a8;
+        }
+
+        // Case 1: `absorb_game_skin_rebuild` catches the ABA content-hash change immediately.
+        let mut saved_active = vec![SavedActiveBoneBuf {
+            rdp,
+            orig_b0: orig_b0_ptr,
+            new_b0: recycled_b0_ptr,
+            new_n_act: 6,
+            new_b0_hash: orig_hash_ours,
+            rebuilt: false,
+        }];
+        let mut saved_remap = vec![(rdp, 0x3333_0000usize, 0x4444_0000usize)];
+        let mut u32_backup = vec![(rdp + RD_SKIN_ACTIVE_COUNTS, 4u32)];
+        let mut u16_backup = vec![(0x9999_0000usize, 12u16)];
+        assert!(absorb_game_skin_rebuild(
+            rdp,
+            &mut saved_active,
+            &mut saved_remap,
+            &mut u32_backup,
+            &mut u16_backup,
+        ));
+        assert!(saved_active[0].rebuilt, "ABA overwrite must mark active bones rebuilt");
+        assert!(u32_backup.is_empty(), "stale LOD1 active_counts backup must be discarded");
+
+        // Case 2: even if `restore_for_ped` runs directly without prior `absorb_game_skin_rebuild`,
+        // `discard_rebuilt_skin_backups` + `restore_active_bone_buffers` MUST leave RAGE9's live
+        // `recycled_b0_ptr` and count=6 untouched!
+        let mut saved_active2 = vec![SavedActiveBoneBuf {
+            rdp,
+            orig_b0: orig_b0_ptr,
+            new_b0: recycled_b0_ptr,
+            new_n_act: 6,
+            new_b0_hash: orig_hash_ours,
+            rebuilt: false,
+        }];
+        let mut u32_backup2 = vec![(rdp + RD_SKIN_ACTIVE_COUNTS, 4u32)];
+        let mut u16_backup2 = Vec::new();
+        discard_rebuilt_skin_backups(
+            &mut saved_active2,
+            &[(rdp, 0x3333_0000usize, game_new_a8)],
+            &mut u32_backup2,
+            &mut u16_backup2,
+        );
+        unsafe {
+            restore_gpu_skin_u32_backup(&mut u32_backup2);
+            restore_active_bone_buffers(true, &mut saved_active2);
+        }
+        assert_eq!(
+            unsafe { *(rdp.wrapping_add(RD_SKIN_ACTIVE_BONES) as *const usize) },
+            recycled_b0_ptr,
+            "must NEVER overwrite RAGE9's live rebuilt *(rd + 0xB0) with stale LOD1 orig_b0!"
+        );
+        assert_eq!(
+            unsafe { *(rdp.wrapping_add(RD_SKIN_ACTIVE_COUNTS) as *const u32) },
+            6,
+            "must NEVER shrink RAGE9's live rebuilt active_counts back to stale LOD1 count!"
+        );
     }
 
     #[test]

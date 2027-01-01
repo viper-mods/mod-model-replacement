@@ -6249,7 +6249,7 @@ struct BridgedRdState {
     gpu_skin_u16_backup: Vec<(usize, u16)>,
     gpu_skin_u32_backup: Vec<(usize, u32)>,
     saved_skin_remap_bufs: Vec<(usize, usize, usize)>,
-    saved_active_bone_bufs: Vec<(usize, usize, usize)>,
+    saved_active_bone_bufs: Vec<crate::avatar_swap::SavedActiveBoneBuf>,
 }
 
 struct PedPackSwap {
@@ -6291,8 +6291,8 @@ struct PedPackSwap {
     gpu_skin_u32_backup: Vec<(usize, u32)>,
     /// Native RAGE9 `sga::CreateBuffer` (`0x140AD0AD0`) `*(rd+0xA8)` swaps: `(rdp, orig_a8, new_a8)`.
     saved_skin_remap_bufs: Vec<(usize, usize, usize)>,
-    /// Native RAGE9 `GameAlloc` (`0x144F97130`) `*(rd+0xB0)` active-bone swaps: `(rdp, orig_b0, new_b0)`.
-    saved_active_bone_bufs: Vec<(usize, usize, usize)>,
+    /// Native RAGE9 `GameAlloc` (`0x144F97130`) `*(rd+0xB0)` active-bone swaps with ABA content hash.
+    saved_active_bone_bufs: Vec<crate::avatar_swap::SavedActiveBoneBuf>,
     /// Per-host GPU skinning remap specs re-verified in `tick_swap_textures` (compare-before-write).
     gpu_skin_specs: Vec<GpuSkinSpec>,
     /// Live `crSkeleton` `bone_to_slot` bitmap (`true` iff bone has a real live `object[slot]`).
@@ -6501,7 +6501,7 @@ impl PedPackSwap {
         });
         let mut dead_b0 = Vec::new();
         self.saved_active_bone_bufs.retain(|&e| {
-            if still_patched(e.0) {
+            if still_patched(e.rdp) {
                 true
             } else {
                 dead_b0.push(e);
@@ -7714,7 +7714,7 @@ impl PedPackSwap {
             // `*(rd + 0xB0) = orig_b0` so concurrent render threads never read past `orig_b0`!
             if same_rd {
                 crate::avatar_swap::discard_rebuilt_skin_backups(
-                    &self.saved_active_bone_bufs,
+                    &mut self.saved_active_bone_bufs,
                     &self.saved_skin_remap_bufs,
                     &mut self.gpu_skin_u32_backup,
                     &mut self.gpu_skin_u16_backup,
@@ -9315,7 +9315,11 @@ fn install_pack_on_ped(
     let room_tris: usize = budgets(&cands, mpt0, vpt0, &vec![1.0; cands.len()]).iter().sum();
     let simplified_holder;
     let was_simplified;
-    let asset: &GlbAsset = if total_tris > room_tris && room_tris > 0 {
+    // When `can_clone_drawable == true`, every host renders from our freshly allocated VRAM
+    // `ClonedHostDrawable` buffers — NEVER decimate the VaM body down to vanilla's stock LOD1
+    // `room_tris` (which on a Lucia -> Jason switch crushed 27,718t -> 7,807t and broke neck
+    // seam snapping + `baked_g2f_mask` + `genital_rig`!).
+    let asset: &GlbAsset = if !can_clone_drawable && total_tris > room_tris && room_tris > 0 {
         let target = (room_tris * 96) / 100;
         let follow: Vec<u32> = targets.iter().map(|t| t.map_or(u32::MAX, |t| t as u32)).collect();
         simplified_holder = raw_asset.simplified(target, &follow);
@@ -9883,6 +9887,7 @@ fn install_pack_on_ped(
             z_hi: f32::NEG_INFINITY,
             v_hi: 0.0,
             tri_cap: 0,
+            pal_len: 0,
             has_grid: false,
         };
         cands.len()
@@ -10081,6 +10086,7 @@ fn install_pack_on_ped(
                     z_hi,
                     v_hi,
                     tri_cap: 0,
+                    pal_len: cand.stock_pal.len(),
                     has_grid: true,
                 };
                 vanilla_grids[ci] = Some(grid);
@@ -12226,7 +12232,16 @@ fn install_pack_on_ped(
     for attempt in 0..8usize {
         // Never collapse `vanilla_seam_tol` to 1.0 (which disabled UV seam splitting completely!).
         let vanilla_seam_tol = [0.12f32, 0.18, 0.26, 0.36][attempt.min(3)];
-        let budget = budgets(&cands, mpt, vpt, &scale);
+        let mut budget = budgets(&cands, mpt, vpt, &scale);
+        if can_clone_drawable && !vanilla_hybrid_active {
+            let sum: usize = budget.iter().sum();
+            if sum > 0 && sum < tri_count {
+                let mult = (tri_count + sum - 1) / sum + 1;
+                for b in &mut budget {
+                    *b = b.saturating_mul(mult);
+                }
+            }
+        }
         let assigned = if vanilla_hybrid_active {
             assign_vanilla_hybrid(&budget)
         } else {
@@ -12567,7 +12582,7 @@ fn install_pack_on_ped(
                 };
 
             let (vb_len, md_len, _) = cand.room;
-            let enforce_stock_room = !(vanilla_hybrid_active && can_clone_drawable);
+            let enforce_stock_room = !can_clone_drawable;
             if enforce_stock_room && (vb.bytes.len() > vb_len || md_words.len() * 4 > md_len) {
                 last_overflow_reason = format!(
                     "comp[{}] vb {}/{}B md {}/{}B",
@@ -12775,7 +12790,7 @@ fn install_pack_on_ped(
     let mut gpu_skin_u16_backup: Vec<(usize, u16)> = Vec::new();
     let mut gpu_skin_u32_backup: Vec<(usize, u32)> = Vec::new();
     let mut saved_skin_remap_bufs: Vec<(usize, usize, usize)> = Vec::new();
-    let mut saved_active_bone_bufs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut saved_active_bone_bufs: Vec<crate::avatar_swap::SavedActiveBoneBuf> = Vec::new();
     if let Some(ref mut br) = bridged_rd_state {
         gpu_skin_u16_backup.append(&mut br.gpu_skin_u16_backup);
         gpu_skin_u32_backup.append(&mut br.gpu_skin_u32_backup);

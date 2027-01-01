@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.5.9-beta.2
+- **Fixed Broken VaM Body on Protagonist Switch (Partner LOD1 ↔ LOD0 Transition)**:
+  - **ABA Pointer-Reuse / In-Place Overwrite Guard on `*(rd + 0xB0)` (`src/avatar_swap.rs`)**: Replaced raw `(rdp, orig_b0, new_b0)` tuples with `SavedActiveBoneBuf` tracking `active_counts[0]` and an FNV-1a content hash of `new_b0[0..new_n_act]`. When RAGE9's `CPedRenderData_BuildSkinRemap` rebuilds `*(rd + 0xB0)` in-place or at a recycled heap address on the same `CPedRenderData` (e.g. Lucia streaming LOD1 → LOD0 right after switching to Jason), `absorb_game_skin_rebuild`, `discard_rebuilt_skin_backups`, `grow_rd_active_bones_for_specs`, and `restore_active_bone_buffers` now detect the change immediately instead of restoring stale LOD1 `orig_b0` underneath an LOD0 remap table (which scrambled head/face/hair skinning until clothes forced a fresh `CPedRenderData`).
+  - **Zero Unnecessary LOD1 Mesh Decimation Under `ClonedHostDrawable` (`src/body_packs.rs`)**: Gated `room_tris` simplification and stock VB/MD room checks on `!can_clone_drawable` (cloned drawables allocate fresh VRAM `sgaBuffer`s and never write into vanilla LOD1 buffers), keeping full `15,311v/27,718t` geometry, `neck_seam`, `baked_g2f_mask`, and 18-bone `genital_rig` intact when a protagonist becomes an AI partner ped.
+  - **Palette-Aware Hybrid Host Planner on LOD1 Partners (`src/vanilla_skin.rs`)**: `plan_vanilla_skin_hosts_for_clone` now checks `VanillaHostMeta.pal_len` so `detail_ci` never steals the ped's only large-palette legs host (`c[5]`, `pal=61`) when `c[4]` (`pal=102`) is absent at LOD1 — routing VaM detail to `c[8]` (`pal=22`) and keeping `c[5]` (`pal=61`) for full lower-body skinning with zero bone-pruning distortion.
+
 ## v0.5.9-beta.1
 - **Local-Only Dirt / Injury / Shading Diagnostic Capture (`src/dirt_diag.rs`, zero telemetry / zero idle overhead)**:
   - Added **Dump Dirt/Injury Diag (Local File)** in `Body Packs > Diagnostics & Debug`, appending a crash-safe, timestamped local snapshot to `mods\model_replacement_dirt_diag.txt` (showing the exact saved path in an in-game toast).

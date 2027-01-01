@@ -1100,6 +1100,7 @@ pub struct VanillaHostMeta {
     pub z_hi: f32,
     pub v_hi: f32,
     pub tri_cap: usize,
+    pub pal_len: usize,
     pub has_grid: bool,
 }
 
@@ -1121,9 +1122,25 @@ pub struct VanillaSkinPlan {
 
 /// Plans universal vanilla skin & shader-group ownership across ANY GTA VI ped/outfit.
 pub fn plan_vanilla_skin_hosts(hosts: &[VanillaHostMeta], detail_tris: usize) -> VanillaSkinPlan {
+    plan_vanilla_skin_hosts_for_clone(hosts, detail_tris, false)
+}
+
+/// Clone-aware host planner for `Vanilla Skin (Hybrid)`:
+/// - When `can_clone_drawable == false`: preserves exact legacy `choose_detail_host` capacity rules.
+/// - When `can_clone_drawable == true`: NEVER steals the ped's only large-palette `lower_donor`
+///   (e.g. Lucia LOD1 partner `c[5]` `pal=61` when `c[4]` `pal=102` is absent) as `detail_ci` if
+///   doing so would force the full lower body onto a tiny groin/nipple slot (`c[8]` `pal=22`, which
+///   pruned 77/99 lower-body bones!). Instead, assigns that tiny slot (`c[8]`, `pal >= 20`) as
+///   `detail_ci` (cloned VB holds 1,881 detail tris trivially; 22 bones easily covers pelvis +
+///   18-bone `genital_rig`), leaving `c[5]` (`pal=61`) as the self-donating lower-body host!
+pub fn plan_vanilla_skin_hosts_for_clone(
+    hosts: &[VanillaHostMeta],
+    detail_tris: usize,
+    can_clone_drawable: bool,
+) -> VanillaSkinPlan {
     let n = hosts.len();
     let caps: Vec<usize> = hosts.iter().map(|h| h.tri_cap).collect();
-    let detail_ci = choose_detail_host(&caps, detail_tris);
+    let mut detail_ci = choose_detail_host(&caps, detail_tris);
 
     // 1. Identify the true upper-body vanilla skin donor (highest `z_hi` with clean `0..1` UVs).
     let upper_donor = (0..n)
@@ -1145,6 +1162,41 @@ pub fn plan_vanilla_skin_hosts(hosts: &[VanillaHostMeta], detail_tris: usize) ->
                 .total_cmp(&hosts[b].z_lo)
                 .then_with(|| hosts[b].tri_cap.cmp(&hosts[a].tri_cap))
         });
+
+    // 2b. Protect `lower_donor` under `can_clone_drawable` when no other large-palette lower-body
+    //     substitute exists (e.g. Lucia LOD1 partner where `c[4]` `pal=102` disappears, leaving
+    //     only `c[6]` `pal=198`, `c[5]` `pal=61`, `c[8]` `pal=22`, `c[7]` `pal=12`).
+    if can_clone_drawable {
+        if let (Some(dci), Some(ld)) = (detail_ci, lower_donor) {
+            if dci == ld && hosts[ld].pal_len > 0 {
+                let min_lower_pal = hosts[ld].pal_len.min(48);
+                let has_big_lower_alt = (0..n).any(|ci| {
+                    Some(ci) != upper_donor
+                        && ci != ld
+                        && hosts[ci].has_grid
+                        && hosts[ci].pal_len >= min_lower_pal
+                });
+                if !has_big_lower_alt {
+                    let alt_detail = (0..n)
+                        .filter(|&ci| {
+                            Some(ci) != upper_donor
+                                && ci != ld
+                                && hosts[ci].has_grid
+                                && hosts[ci].pal_len >= 20
+                        })
+                        .max_by(|&a, &b| {
+                            hosts[a]
+                                .pal_len
+                                .cmp(&hosts[b].pal_len)
+                                .then_with(|| hosts[a].tri_cap.cmp(&hosts[b].tri_cap))
+                        });
+                    if let Some(alt) = alt_detail {
+                        detail_ci = Some(alt);
+                    }
+                }
+            }
+        }
+    }
 
     // 3. If `detail_ci` happens to be `lower_donor` (e.g. Lucia's `comp[4]` 4103v legs!), pick a
     //    redundant/garment host (e.g. `comp[3]` `v_hi=1.98`, overlapping torso Z) to donate its
@@ -1247,7 +1299,10 @@ pub fn plan_vanilla_skin_hosts_with_male_genital(
     can_clone_drawable: bool,
 ) -> (VanillaSkinPlan, Option<usize>) {
     if !is_male_target {
-        return (plan_vanilla_skin_hosts(hosts, detail_tris), None);
+        return (
+            plan_vanilla_skin_hosts_for_clone(hosts, detail_tris, can_clone_drawable),
+            None,
+        );
     }
     let n = hosts.len();
     let upper_donor = (0..n)
@@ -3911,17 +3966,41 @@ mod tests {
         // ci=2: comp[4] (actual legs!, z=-1.01..0.04, v_hi=1.00, cap=4500)
         // ci=3: comp[7] (pelvis band, z=-0.17..-0.10, v_hi=0.22, cap=300)
         let hosts = [
-            VanillaHostMeta { z_lo: -0.10, z_hi: 0.46, v_hi: 0.99, tri_cap: 13000, has_grid: true },
-            VanillaHostMeta { z_lo: -0.08, z_hi: 0.26, v_hi: 1.98, tri_cap: 11500, has_grid: true },
-            VanillaHostMeta { z_lo: -1.01, z_hi: 0.04, v_hi: 1.00, tri_cap: 4500, has_grid: true },
-            VanillaHostMeta { z_lo: -0.17, z_hi: -0.10, v_hi: 0.22, tri_cap: 300, has_grid: true },
+            VanillaHostMeta { z_lo: -0.10, z_hi: 0.46, v_hi: 0.99, tri_cap: 13000, pal_len: 199, has_grid: true },
+            VanillaHostMeta { z_lo: -0.08, z_hi: 0.26, v_hi: 1.98, tri_cap: 11500, pal_len: 102, has_grid: true },
+            VanillaHostMeta { z_lo: -1.01, z_hi: 0.04, v_hi: 1.00, tri_cap: 4500, pal_len: 62, has_grid: true },
+            VanillaHostMeta { z_lo: -0.17, z_hi: -0.10, v_hi: 0.22, tri_cap: 300, pal_len: 22, has_grid: true },
         ];
-        let plan = plan_vanilla_skin_hosts(&hosts, 2644);
-        // comp[4] (ci=2) holds detail VB, while comp[3] (ci=1, garment v_hi=1.98) donates its SG to VaM detail!
+        let plan = plan_vanilla_skin_hosts_for_clone(&hosts, 2644, true);
+        // comp[4] (ci=2) holds detail VB, while comp[3] (ci=1, garment v_hi=1.98, pal=102) donates its SG to VaM detail!
         assert_eq!(plan.detail_ci, Some(2));
         assert_eq!(plan.detail_sg_ci, Some(1));
         // comp[5] (ci=0) uses upper donor (0); comp[3] (ci=1) & comp[7] (ci=3) use untouched legs donor (2)!
         assert_eq!(plan.host_vanilla_donor, vec![Some(0), Some(2), None, Some(2)]);
+    }
+
+    #[test]
+    fn plan_vanilla_skin_hosts_lod1_partner_protects_legs_palette_from_22_bone_groin_slot() {
+        // Exact Lucia LOD1 partner hosts from 2027-01-01 bobinson log (`t=199.266`, right after
+        // Lucia -> Jason switch when `c[4]` `pal=102` temporarily disappeared):
+        // ci=0: c[6] upper body (`pal=198`, z=-0.08..0.46)
+        // ci=1: c[5] lower body / legs (`pal=61`, z=-1.01..0.02)
+        // ci=2: c[8] tiny groin slot (`pal=22`, z=-0.17..-0.10)
+        // ci=3: c[7] tiny nipple slot (`pal=12`, z=0.26..0.27)
+        let hosts = [
+            VanillaHostMeta { z_lo: -0.08, z_hi: 0.46, v_hi: 0.99, tri_cap: 5168, pal_len: 198, has_grid: true },
+            VanillaHostMeta { z_lo: -1.01, z_hi: 0.02, v_hi: 1.00, tri_cap: 2112, pal_len: 61, has_grid: true },
+            VanillaHostMeta { z_lo: -0.17, z_hi: -0.10, v_hi: 0.22, tri_cap: 153, pal_len: 22, has_grid: true },
+            VanillaHostMeta { z_lo: 0.26, z_hi: 0.27, v_hi: 0.68, tri_cap: 118, pal_len: 12, has_grid: true },
+        ];
+        let plan = plan_vanilla_skin_hosts_for_clone(&hosts, 1881, true);
+        // Must put VaM detail on `c[8]` (ci=2, pal=22) and keep `c[5]` (ci=1, pal=61) for full legs
+        // so ZERO lower-body bones get pruned by `c[8]`'s 22-bone palette!
+        assert_eq!(plan.detail_ci, Some(2), "c[8] (pal=22) must host VaM detail on LOD1 Lucia");
+        assert_eq!(plan.detail_sg_ci, Some(2));
+        assert_eq!(plan.host_vanilla_donor[0], Some(0), "c[6] self-donates upper body");
+        assert_eq!(plan.host_vanilla_donor[1], Some(1), "c[5] self-donates lower body (61 bones)");
+        assert_eq!(plan.host_vanilla_donor[2], None, "c[8] is VaM detail");
     }
 
     #[test]
@@ -4647,11 +4726,11 @@ mod tests {
         // 0: c[10] upper body, 1: c[4] upper garment (v_hi=1.98), 2: c[2] legs/feet,
         // 3: c[8] wrist/watch (x=0.61..0.65), 4: c[6] vanilla penis (x=-0.04..0.04, z=-0.18..-0.06)
         let hosts = vec![
-            VanillaHostMeta { z_lo: -0.07, z_hi: 0.56, v_hi: 0.99, tri_cap: 13400, has_grid: true },
-            VanillaHostMeta { z_lo: -0.05, z_hi: 0.34, v_hi: 1.98, tri_cap: 6097, has_grid: true },
-            VanillaHostMeta { z_lo: -1.00, z_hi: 0.07, v_hi: 1.00, tri_cap: 4338, has_grid: true },
-            VanillaHostMeta { z_lo: -0.11, z_hi: -0.04, v_hi: 1.00, tri_cap: 5582, has_grid: true },
-            VanillaHostMeta { z_lo: -0.18, z_hi: -0.06, v_hi: 0.98, tri_cap: 352, has_grid: true },
+            VanillaHostMeta { z_lo: -0.07, z_hi: 0.56, v_hi: 0.99, tri_cap: 13400, pal_len: 199, has_grid: true },
+            VanillaHostMeta { z_lo: -0.05, z_hi: 0.34, v_hi: 1.98, tri_cap: 6097, pal_len: 102, has_grid: true },
+            VanillaHostMeta { z_lo: -1.00, z_hi: 0.07, v_hi: 1.00, tri_cap: 4338, pal_len: 62, has_grid: true },
+            VanillaHostMeta { z_lo: -0.11, z_hi: -0.04, v_hi: 1.00, tri_cap: 5582, pal_len: 20, has_grid: true },
+            VanillaHostMeta { z_lo: -0.18, z_hi: -0.06, v_hi: 0.98, tri_cap: 352, pal_len: 22, has_grid: true },
         ];
         let x_bounds = vec![
             (-0.64, 0.64),
