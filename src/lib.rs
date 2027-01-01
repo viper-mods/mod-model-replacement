@@ -50,6 +50,7 @@ mod body_shape;
 #[allow(dead_code)]
 mod camera;
 mod deferred_retire;
+mod dirt_diag;
 mod draw_spy;
 #[allow(dead_code)]
 mod drawable_guard;
@@ -108,7 +109,7 @@ impl Drop for FramePerfGuard {
     }
 }
 
-pub const MOD_VERSION: &str = "0.5.8";
+pub const MOD_VERSION: &str = "0.5.9";
 
 /// Maps a [`viper::glb::GlbError`] to a specific, actionable player-facing reason instead of a
 /// generic "invalid mesh" error.
@@ -7517,6 +7518,9 @@ impl ReplaceMenu {
             Row::action("Dump Clothing Test Set")
                 .detail("mods\\model_replacement_dumps\\")
                 .description("Saves vanilla body + VaM body + every worn garment (pre-refit & post-refit .obj + meta.json) to outfit_001, outfit_002, ... for offline volumetric clothing verification."),
+            Row::action("Dump Dirt/Injury Diag (Local File)")
+                .detail("mods\\model_replacement_dirt_diag.txt")
+                .description("100% local-only (zero telemetry): appends a snapshot of live ped dirt/blood/injury/wetness state, CPedDrawHandler material/damage buffers, shader samplers/params, and CPV/UV channels to a local text file."),
         ];
         Page::new(PAGE_BODY_PACK_DEBUG, "Diagnostics & Debug", rows)
     }
@@ -8626,6 +8630,17 @@ impl ReplaceMenu {
                         match res {
                             Ok(msg) | Err(msg) => {
                                 let _ = g.notify(msg);
+                            }
+                        }
+                    }
+                    5 => {
+                        let ctx = self.shared.borrow().body_packs.active_diag_context_for_player(g);
+                        match dirt_diag::capture_player_dirt_diag(g, &ctx) {
+                            Ok((path, seq)) => {
+                                let _ = g.notify(&format!("Saved Dirt/Injury Diag #{seq} -> {path}"));
+                            }
+                            Err(msg) => {
+                                let _ = g.notify(&format!("Dirt/Injury Diag failed: {msg}"));
                             }
                         }
                     }
