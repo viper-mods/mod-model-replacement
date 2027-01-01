@@ -80,6 +80,24 @@ static LAST_DUMP_OUTFIT_ID: core::sync::atomic::AtomicU32 =
 static LAST_DUMP_COMP_COUNT: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
+pub(crate) fn diag_local_mods_dir(source_dir: &str) -> String {
+    let clean = source_dir.replace('/', "\\");
+    let lower = clean.to_ascii_lowercase();
+    if let Some(pos) = lower.find("\\body_packs") {
+        let base = clean[..pos].trim_end_matches('\\');
+        if !base.is_empty() {
+            return String::from(base);
+        }
+    }
+    if let Some(appdata) = win_fs::viper_appdata_dir() {
+        let base = appdata.trim_end_matches('\\');
+        if !base.is_empty() {
+            return format!("{base}\\mods");
+        }
+    }
+    String::from("mods")
+}
+
 fn clothing_dump_root_dir(source_dir: &str) -> Option<String> {
     let clean = source_dir.replace('/', "\\");
     let lower = clean.to_ascii_lowercase();
@@ -17271,6 +17289,70 @@ impl BodyPackManager {
                 }
             }
         }
+    }
+
+    /// Builds a read-only snapshot of active VaM body-pack state on the current player ped
+    /// for `dirt_diag::capture_player_dirt_diag` (100% local-only, zero runtime overhead).
+    pub fn active_diag_context_for_player(&self, g: &Game<'_>) -> crate::dirt_diag::ActivePackDiagContext {
+        let player_addr = g.player().ok().map(|p| p.entity().address()).unwrap_or(0);
+        let fallback_src = self
+            .packs
+            .first()
+            .map(|p| p.source_dir.as_str())
+            .unwrap_or("");
+        let mut ctx = crate::dirt_diag::ActivePackDiagContext {
+            active_body: false,
+            pack_folder: String::new(),
+            mode_label: String::from("Vanilla"),
+            skin_mode_label: String::from(crate::vanilla_skin::current_skin_mode().label()),
+            output_dir: diag_local_mods_dir(fallback_src),
+            ..Default::default()
+        };
+        for target in TargetSlot::ALL {
+            let Some(ref slot) = self.slots[target.index()] else {
+                continue;
+            };
+            let Some(ref sw) = slot.swap else {
+                continue;
+            };
+            if player_addr != 0 && sw.ped_addr != player_addr {
+                continue;
+            }
+            ctx.active_body = true;
+            ctx.pack_folder = slot.pack_folder.clone();
+            ctx.mode_label = String::from(slot.mode.label());
+            ctx.hosts = sw.hosts.clone();
+            ctx.vam_tex_hosts = sw.vam_tex_hosts.clone();
+            ctx.cloned_hosts = sw
+                .cloned_drws
+                .iter()
+                .map(|c| (c.comp_idx, c.drw_ptr(), c.use_alt_foot_variant))
+                .collect();
+            ctx.cloned_cloths = sw
+                .cloned_clothing_drws
+                .iter()
+                .map(|c| (c.comp_idx, c.drw_ptr()))
+                .collect();
+            ctx.mat_lender_comp = sw.mat_lender_comp;
+            ctx.used_ped_tex_hooks = sw.used_ped_tex_hooks;
+            if let Some(ref m) = sw.in_place_meta {
+                ctx.pack_mat_targets = m
+                    .pack_mat_targets
+                    .iter()
+                    .map(|&(_, ci, fl)| (ci, fl))
+                    .collect();
+            }
+            if let Some(src) = self
+                .packs
+                .iter()
+                .find(|p| p.folder_name == slot.pack_folder)
+                .map(|p| p.source_dir.as_str())
+            {
+                ctx.output_dir = diag_local_mods_dir(src);
+            }
+            break;
+        }
+        ctx
     }
 
     pub fn diagnostics(&self) -> PackDiagnostics {

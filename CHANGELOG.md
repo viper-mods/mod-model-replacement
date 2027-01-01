@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.5.9-beta.1
+- **Local-Only Dirt / Injury / Shading Diagnostic Capture (`src/dirt_diag.rs`, zero telemetry / zero idle overhead)**:
+  - Added **Dump Dirt/Injury Diag (Local File)** in `Body Packs > Diagnostics & Debug`, appending a crash-safe, timestamped local snapshot to `mods\model_replacement_dirt_diag.txt` (showing the exact saved path in an in-game toast).
+  - Captures live player ped state (`model`, `health`, `pos`, active Vanilla vs VaM swap & toggles), `CPedDrawHandler` damage/dirt/wetness/material structures (`dh+0x878` `CPedDamageSet*`, `dh+0x880` `0x2737F80B` non-zero entries, `dh+0xAB0`, `*(dh+0x5C0)+comp*0x80` floats + `m+0x08`/`m+0x30/0x38/0x40` texture headers, and non-zero `dh+0x580..0xB80` scan), full per-component `RD_META_ARRAY`, `grmShaderGroup`/`grmShader` samplers & float parameters, and `grcVertexBuffer` VCL + anatomical-region `ch24/ch25/ch26/ch27` CPV & `UV0/UV1/UV2` statistics.
+
 ## v0.5.8
 - **Zero-Flash & Instant (`< 6 ms`) Clothing / Shoe / Accessory Swaps on VaM Bodies** (zero steady-state FPS regression: `< 80 us/frame`, `0/frame` memory checks):
   - **Layer 1 — Bulletproof `< 0.5 ms` In-Place `CPedRenderData` Rebind**: Normalizes pre-sanitize `meta_ab` fingerprints, claims & re-hides `hidden_orig_comps` (Lucia's vanilla skin slots & toenails), auto-keeps newly appearing `HeadOrHair` slots in Hybrid mode, and re-reads `post_sig` *after* updating `RD_HIDDEN_MASK` (eliminating all spurious 450 ms follow-up watchdog rebuilds!).
