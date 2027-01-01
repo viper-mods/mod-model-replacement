@@ -6260,6 +6260,10 @@ struct PedPackSwap {
     /// All currently live `(rd_ptr, entries_ptr)` pairs patched on `dh` (at most 2:
     /// `DH_RENDER_DATA_RENDER` + staged `DH_RENDER_DATA_MAIN` during a double-buffered flip).
     patched_rds: Vec<(usize, usize)>,
+    /// Snapshot of `(rdp, comp_idx, r_drw, r_sg)` for each active host & donor on `patched_rds`
+    /// so `refresh_swap_alt_lists_fast` detects in-place RAGE9 `COMP_SG_HD` streaming/drift
+    /// (`0 -> non-zero`, `sg_A -> sg_B`, `sg_A -> 0`) on the exact same frame with 0 syscalls!
+    host_sg_sig: Vec<(usize, usize, usize, usize)>,
     /// Per-RD material-hook target sets so `rd_A` (finishing render) and `rd_B` (staged in
     /// `DH_RENDER_DATA_MAIN`) both stay matched simultaneously even if component indices shifted!
     per_rd_mat_targets: Vec<(usize, Vec<(usize, usize, usize)>)>,
@@ -6864,20 +6868,17 @@ impl PedPackSwap {
             let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
             let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
             let target_sg = donor_opt
-                .and_then(|dci| {
-                    (dci < new_cc)
-                        .then(|| try_read::<usize>(new_entries + dci * nm::COMP_ENTRY_STRIDE + nm::COMP_SG_HD))
-                        .flatten()
-                        .filter(|&p| plausible(p))
-                })
+                .map(|dci| resolve_comp_live_sg(new_entries, new_cc, dci))
                 .unwrap_or(0);
             if upd_sg && target_sg != 0 {
                 self.cloned_drws[cloned_idx].set_shader_group(target_sg);
             } else if plausible(r_sg) {
                 self.cloned_drws[cloned_idx].set_shader_group(r_sg);
             }
-            if plausible(r_drw) && plausible(r_sg) {
-                pack_sg_overrides.push((r_drw, r_sg, target_sg, cloned_drw_ptr, 0));
+            if let Some(tup) =
+                build_host_pack_sg_override(r_drw, r_sg, target_sg, cloned_drw_ptr, e)
+            {
+                pack_sg_overrides.push(tup);
             }
         }
         let mut bridged_cloth_ncis = Vec::new();
@@ -7258,22 +7259,9 @@ impl PedPackSwap {
                 continue;
             };
             let cloned_drw_ptr = self.cloned_drws[cloned_idx].drw_ptr();
-            let own_new_sg = (ci < new_cc)
-                .then(|| try_read::<usize>(new_entries + ci * nm::COMP_ENTRY_STRIDE + nm::COMP_SG_HD))
-                .flatten()
-                .filter(|&p| plausible(p))
-                .unwrap_or(0);
+            let own_new_sg = resolve_comp_live_sg(new_entries, new_cc, ci);
             let target_sg = donor_comp_opt
-                .and_then(|dci| {
-                    (dci < new_cc)
-                        .then(|| {
-                            try_read::<usize>(
-                                new_entries + dci * nm::COMP_ENTRY_STRIDE + nm::COMP_SG_HD,
-                            )
-                        })
-                        .flatten()
-                        .filter(|&p| plausible(p))
-                })
+                .map(|dci| resolve_comp_live_sg(new_entries, new_cc, dci))
                 .unwrap_or(0);
             if update_cloned_sg && target_sg != 0 {
                 self.cloned_drws[cloned_idx].set_shader_group(target_sg);
@@ -7288,14 +7276,27 @@ impl PedPackSwap {
                     let e = ep + ci * nm::COMP_ENTRY_STRIDE;
                     let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
                     let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
-                    if plausible(r_drw) && plausible(r_sg) {
-                        let tup = (r_drw, r_sg, target_sg, cloned_drw_ptr, 0);
+                    if let Some(tup) =
+                        build_host_pack_sg_override(r_drw, r_sg, target_sg, cloned_drw_ptr, e)
+                    {
                         if !pack_sg_overrides.contains(&tup) {
                             pack_sg_overrides.push(tup);
                         }
-                        if self.vam_tex_hosts.contains(&ci) && !new_host_sgs.contains(&r_sg) {
-                            new_host_sgs.push(r_sg);
-                        }
+                    }
+                    let live_sg = if plausible(r_sg) {
+                        r_sg
+                    } else if plausible(r_drw) {
+                        try_read::<usize>(r_drw + nm::DRAWABLE_SHADER_GROUP)
+                            .filter(|&p| plausible(p))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if live_sg != 0
+                        && self.vam_tex_hosts.contains(&ci)
+                        && !new_host_sgs.contains(&live_sg)
+                    {
+                        new_host_sgs.push(live_sg);
                     }
                 }
             }
@@ -7499,6 +7500,7 @@ impl PedPackSwap {
 
         self.rd_ptr = new_rd;
         self.entries_ptr = new_entries;
+        self.host_sg_sig = snapshot_host_sg_sig(&self.patched_rds, &meta_host_entries);
         self.host_sgs = new_host_sgs;
         self.tex_bound = false;
         self.last_walk_ms = 0;
@@ -7814,6 +7816,7 @@ impl PedPackSwap {
         self.saved_hidden_masks.clear();
         self.saved_comp_flags.clear();
         self.hosts.clear();
+        self.host_sg_sig.clear();
         self.vam_tex_hosts.clear();
         self.host_sgs.clear();
         self.comp_guard = None;
@@ -13500,16 +13503,18 @@ fn install_pack_on_ped(
                         let e = ep + cand.idx * nm::COMP_ENTRY_STRIDE;
                         let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
                         let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
-                        if plausible(r_drw) && plausible(r_sg) {
-                            let tup = (r_drw, r_sg, l.sg, cloned_drw_ptr, 0);
+                        if let Some(tup) =
+                            build_host_pack_sg_override(r_drw, r_sg, l.sg, cloned_drw_ptr, e)
+                        {
                             if !pack_sg_overrides.contains(&tup) {
                                 pack_sg_overrides.push(tup);
                             }
                         }
                     }
                 }
-                if plausible(hd_sg) {
-                    let tup = (cand.drw, hd_sg, l.sg, cloned_drw_ptr, 0);
+                if let Some(tup) =
+                    build_host_pack_sg_override(cand.drw, hd_sg, l.sg, cloned_drw_ptr, entry0)
+                {
                     if !pack_sg_overrides.contains(&tup) {
                         pack_sg_overrides.push(tup);
                     }
@@ -13558,16 +13563,18 @@ fn install_pack_on_ped(
                     let e = ep + cand.idx * nm::COMP_ENTRY_STRIDE;
                     let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
                     let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
-                    if plausible(r_drw) && plausible(r_sg) {
-                        let tup = (r_drw, r_sg, target_sg, cloned_drw_ptr, 0);
+                    if let Some(tup) =
+                        build_host_pack_sg_override(r_drw, r_sg, target_sg, cloned_drw_ptr, e)
+                    {
                         if !pack_sg_overrides.contains(&tup) {
                             pack_sg_overrides.push(tup);
                         }
                     }
                 }
             }
-            if plausible(hd_sg) {
-                let tup = (cand.drw, hd_sg, target_sg, cloned_drw_ptr, 0);
+            if let Some(tup) =
+                build_host_pack_sg_override(cand.drw, hd_sg, target_sg, cloned_drw_ptr, entry0)
+            {
                 if !pack_sg_overrides.contains(&tup) {
                     pack_sg_overrides.push(tup);
                 }
@@ -13604,9 +13611,10 @@ fn install_pack_on_ped(
             }
         }
         viper::log!(
-            "body_packs:   host comp[{}] hd_sg={:#x} diff_sh={:?} orig_sh={:?} st20={} pal={} skin={} vis={} bmask={:#x} cloth={:#x} meta_ab=({:#04x},{:#04x}) mask={:#x} tex_cnt={} borrowed={}",
+            "body_packs:   host comp[{}] hd_sg={:#x} null_hd_sg={} diff_sh={:?} orig_sh={:?} st20={} pal={} skin={} vis={} bmask={:#x} cloth={:#x} meta_ab=({:#04x},{:#04x}) mask={:#x} tex_cnt={} borrowed={}",
             cand.idx,
             own_sg,
+            !plausible(hd_sg),
             own_diff_sh,
             orig_sh,
             cand.st20,
@@ -14230,12 +14238,18 @@ fn install_pack_on_ped(
         .map(|&(r, _)| (r, pack_mat_targets.clone()))
         .collect();
 
+    let host_sg_sig = in_place_meta
+        .as_ref()
+        .map(|m| snapshot_host_sg_sig(&patched_rds, &m.host_entries))
+        .unwrap_or_default();
+
     Ok(PedPackSwap {
         ped_addr,
         dh,
         rd_ptr,
         entries_ptr,
         patched_rds,
+        host_sg_sig,
         per_rd_mat_targets,
         hosts: hosts_used,
         vam_tex_hosts,
@@ -15482,10 +15496,98 @@ fn collect_cloned_alt_suppress_comps(hosts: &[usize], clothing: &[usize]) -> (u6
     (mask, comps)
 }
 
+/// Builds one `PACK_SG_BANKS` entry `(hd_drw, exp_orig_sg, target_sg, cloned_drw, exp_entry)`
+/// for a body-pack host component.
+///
+/// Mirrors `avatar_swap.rs` and `ClonedClothingDrawable`:
+/// - When `*(entry + COMP_SG_HD)` is non-null, key by `(r_drw, r_sg)` (`exp_entry = 0`) for
+///   strict Frame-0 rebuild safety.
+/// - When `*(entry + COMP_SG_HD) == 0` (e.g. a freshly streamed LOD1 -> LOD0 host such as Lucia
+///   `comp[4]` drawing through `drw->m_ShaderGroup` directly), key by `(r_drw, 0, ..., entry_ptr)`
+///   so `ped_tex::get_comp_hook` STILL substitutes `cloned_drw_ptr` + `target_sg` on Frame 0 (and
+///   keeps matching if RAGE9 streams `COMP_SG_HD` in-place later!) instead of rendering the
+///   vanilla mesh against VaM's remapped bone table!
+#[inline]
+fn build_host_pack_sg_override(
+    r_drw: usize,
+    r_sg: usize,
+    target_sg: usize,
+    cloned_drw_ptr: usize,
+    entry_ptr: usize,
+) -> Option<(usize, usize, usize, usize, usize)> {
+    if !plausible(r_drw) {
+        return None;
+    }
+    if plausible(r_sg) {
+        Some((r_drw, r_sg, target_sg, cloned_drw_ptr, 0))
+    } else if (cloned_drw_ptr != 0 || target_sg != 0) && plausible(entry_ptr) {
+        Some((r_drw, 0, target_sg, cloned_drw_ptr, entry_ptr))
+    } else {
+        None
+    }
+}
+
+/// Resolves a component's live shader group from `entries_ptr`, preferring `COMP_SG_HD` and
+/// falling back to `*(COMP_DRW_HD + DRAWABLE_SHADER_GROUP)` when `COMP_SG_HD == 0`.
+#[inline]
+fn resolve_comp_live_sg(entries_ptr: usize, comp_count: usize, comp_idx: usize) -> usize {
+    if !plausible(entries_ptr) || comp_idx >= comp_count {
+        return 0;
+    }
+    let e = entries_ptr + comp_idx * nm::COMP_ENTRY_STRIDE;
+    if let Some(sg) = try_read::<usize>(e + nm::COMP_SG_HD).filter(|&p| plausible(p)) {
+        return sg;
+    }
+    try_read::<usize>(e + nm::COMP_DRW_HD)
+        .filter(|&d| plausible(d))
+        .and_then(|d| try_read::<usize>(d + nm::DRAWABLE_SHADER_GROUP))
+        .filter(|&p| plausible(p))
+        .unwrap_or(0)
+}
+
+/// Pure check whether any tracked `(rdp, comp_idx, r_drw, r_sg)` tuple changed in-place.
+#[inline]
+fn host_sg_sig_drifted(
+    prev: &[(usize, usize, usize, usize)],
+    cur: &[(usize, usize, usize, usize)],
+) -> bool {
+    prev != cur
+}
+
+/// Snapshots `(rdp, comp_idx, r_drw, r_sg)` for every active host & donor on `patched_rds`
+/// using plain unaligned reads (zero syscalls; `patched_rds` are live RDs owned by `dh`).
+fn snapshot_host_sg_sig(
+    patched_rds: &[(usize, usize)],
+    host_entries: &[InPlaceHostEntry],
+) -> Vec<(usize, usize, usize, usize)> {
+    let mut out = Vec::with_capacity(patched_rds.len() * host_entries.len().saturating_mul(2));
+    for &(rdp, ep) in patched_rds {
+        if !plausible(rdp) || !plausible(ep) {
+            continue;
+        }
+        let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize)
+            .min(MAX_PED_COMPS);
+        for h in host_entries {
+            for ci in [Some(h.comp_idx), h.donor_comp].into_iter().flatten() {
+                if ci >= cc || out.iter().any(|&(r, c, _, _)| r == rdp && c == ci) {
+                    continue;
+                }
+                let e = ep + ci * nm::COMP_ENTRY_STRIDE;
+                let r_drw = unsafe { core::ptr::read_unaligned((e + nm::COMP_DRW_HD) as *const usize) };
+                let r_sg = unsafe { core::ptr::read_unaligned((e + nm::COMP_SG_HD) as *const usize) };
+                out.push((rdp, ci, r_drw, r_sg));
+            }
+        }
+    }
+    out
+}
+
 /// Zero-syscall per-frame refresh of cloned-drawable host & refitted-clothing `alt_list` heads
-/// (`*(entry + 0x50)`). Runs unthrottled every frame before the 100 ms upkeep gate so
-/// double-buffered / rotating `CPedRenderData` list heads are captured atomically into
-/// `ped_tex::ALT_LIST_BANKS` without ever flickering back to the vanilla mesh for a frame.
+/// (`*(entry + 0x50)`) AND in-place `COMP_SG_HD` streaming/drift detection (mirroring
+/// `avatar_swap.rs`). Runs unthrottled every frame before the 100 ms upkeep gate so
+/// double-buffered / rotating `CPedRenderData` list heads AND asynchronous `COMP_SG_HD`
+/// updates (`0 -> per-ped SG` or `sg_A -> sg_B`) are captured atomically without ever
+/// dropping a cloned body host back to the vanilla mesh.
 fn refresh_swap_alt_lists_fast(swap: &mut PedPackSwap, dh: usize) {
     if !swap.used_ped_tex_hooks
         || (swap.cloned_drws.is_empty() && swap.cloned_clothing_drws.is_empty())
@@ -15493,7 +15595,8 @@ fn refresh_swap_alt_lists_fast(swap: &mut PedPackSwap, dh: usize) {
     {
         return;
     }
-    for rdp in crate::live_ptrs::render_data_ptrs(dh) {
+    let live_rds = crate::live_ptrs::render_data_ptrs(dh);
+    for &rdp in &live_rds {
         let ep = unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_ENTRIES) as *const usize) };
         let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize)
             .min(MAX_PED_COMPS);
@@ -15514,6 +15617,134 @@ fn refresh_swap_alt_lists_fast(swap: &mut PedPackSwap, dh: usize) {
                     if plausible(head) {
                         let _ = ped_tex::note_alt_list(head, h);
                     }
+                }
+            }
+        }
+    }
+
+    // Zero-allocation steady-state check: detect if RAGE9 populated or replaced `COMP_SG_HD`
+    // in-place on any already-patched live `CPedRenderData` (e.g. `0 -> 0x1366ee680` after LOD1
+    // -> LOD0 streaming, or `sg_A -> sg_B` on an in-place shader refresh).
+    if !swap.host_sg_sig.is_empty() {
+        let mut drifted = false;
+        for &(rdp, ci, prev_drw, prev_sg) in &swap.host_sg_sig {
+            if !live_rds.contains(&rdp) {
+                continue;
+            }
+            let ep = unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_ENTRIES) as *const usize) };
+            let cc = (unsafe { core::ptr::read_unaligned((rdp + nm::RD_COMP_COUNT) as *const u32) } as usize)
+                .min(MAX_PED_COMPS);
+            if !plausible(ep) || ci >= cc {
+                continue;
+            }
+            let e = ep + ci * nm::COMP_ENTRY_STRIDE;
+            let cur_drw = unsafe { core::ptr::read_unaligned((e + nm::COMP_DRW_HD) as *const usize) };
+            let cur_sg = unsafe { core::ptr::read_unaligned((e + nm::COMP_SG_HD) as *const usize) };
+            if cur_drw != prev_drw || cur_sg != prev_sg {
+                drifted = true;
+                break;
+            }
+        }
+        if drifted {
+            if let Some(meta) = swap.in_place_meta.as_ref() {
+                let mut pack_sg_overrides: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+                let mut vam_sg_changed = false;
+                let active_patched_rds: Vec<(usize, usize)> = swap
+                    .patched_rds
+                    .iter()
+                    .copied()
+                    .filter(|&(rdp, _)| live_rds.contains(&rdp))
+                    .collect();
+                for h in &meta.host_entries {
+                    let Some(cloned_idx) = swap.cloned_drws.iter().position(|c| c.comp_idx == h.comp_idx) else {
+                        continue;
+                    };
+                    let cloned_drw_ptr = swap.cloned_drws[cloned_idx].drw_ptr();
+                    let mut newest_target_sg = 0usize;
+                    let mut newest_own_sg = 0usize;
+                    for &(rdp, _) in &active_patched_rds {
+                        let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
+                        let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize)
+                            .min(MAX_PED_COMPS);
+                        if !plausible(ep) || h.comp_idx >= cc {
+                            continue;
+                        }
+                        let e = ep + h.comp_idx * nm::COMP_ENTRY_STRIDE;
+                        let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
+                        let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
+                        let target_sg = h
+                            .donor_comp
+                            .map(|dci| resolve_comp_live_sg(ep, cc, dci))
+                            .unwrap_or(0);
+                        if target_sg != 0 {
+                            newest_target_sg = target_sg;
+                        }
+                        if plausible(r_sg) {
+                            newest_own_sg = r_sg;
+                        }
+                        if let Some(tup) =
+                            build_host_pack_sg_override(r_drw, r_sg, target_sg, cloned_drw_ptr, e)
+                        {
+                            if !pack_sg_overrides.contains(&tup) {
+                                pack_sg_overrides.push(tup);
+                            }
+                        }
+                        if swap.vam_tex_hosts.contains(&h.comp_idx)
+                            && plausible(r_sg)
+                            && !swap.host_sgs.contains(&r_sg)
+                        {
+                            vam_sg_changed = true;
+                        }
+                    }
+                    if h.update_cloned_sg && newest_target_sg != 0 {
+                        swap.cloned_drws[cloned_idx].set_shader_group(newest_target_sg);
+                        if swap.vam_tex_hosts.contains(&h.comp_idx)
+                            && !swap.host_sgs.contains(&newest_target_sg)
+                        {
+                            vam_sg_changed = true;
+                        }
+                    } else if newest_own_sg != 0 {
+                        swap.cloned_drws[cloned_idx].set_shader_group(newest_own_sg);
+                    }
+                }
+                for ccd in &mut swap.cloned_clothing_drws {
+                    let ccd_ptr = ccd.drw_ptr();
+                    for &(rdp, _) in &active_patched_rds {
+                        let ep = try_read::<usize>(rdp + nm::RD_COMP_ENTRIES).unwrap_or(0);
+                        let cc = (try_read::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize)
+                            .min(MAX_PED_COMPS);
+                        if !plausible(ep) || ccd.comp_idx >= cc {
+                            continue;
+                        }
+                        let e = ep + ccd.comp_idx * nm::COMP_ENTRY_STRIDE;
+                        let r_drw = try_read::<usize>(e + nm::COMP_DRW_HD).unwrap_or(0);
+                        if r_drw == ccd._orig_drw {
+                            let r_sg = try_read::<usize>(e + nm::COMP_SG_HD).unwrap_or(0);
+                            if plausible(r_sg) {
+                                ccd.set_shader_group(r_sg);
+                            }
+                            let exp_sg = if plausible(r_sg) { r_sg } else { 0 };
+                            let tup = (r_drw, exp_sg, 0, ccd_ptr, e);
+                            if !pack_sg_overrides.contains(&tup) {
+                                pack_sg_overrides.push(tup);
+                            }
+                        }
+                    }
+                }
+                if !pack_sg_overrides.is_empty() {
+                    ped_tex::set_owner_pack_sg_drw_entry_map(swap.dh, &pack_sg_overrides);
+                }
+                let next_sig = snapshot_host_sg_sig(&active_patched_rds, &meta.host_entries);
+                if host_sg_sig_drifted(&swap.host_sg_sig, &next_sig) {
+                    viper::log!(
+                        "body_packs: refreshed in-place COMP_SG_HD drift (hosts={:?}, entries={}, vam_rebind={vam_sg_changed})",
+                        swap.hosts,
+                        pack_sg_overrides.len(),
+                    );
+                    swap.host_sg_sig = next_sig;
+                }
+                if vam_sg_changed {
+                    swap.tex_bound = false;
                 }
             }
         }
@@ -20464,5 +20695,79 @@ mod tests {
         sga_flush::unmark_deferred_active_bone_free(ptr);
         assert!(sga_flush::claim_deferred_active_bone_free_once(ptr));
         sga_flush::unmark_deferred_active_bone_free(ptr);
+    }
+
+    #[test]
+    fn null_hd_sg_body_host_uses_entry_override_and_survives_async_sg_stream_regression() {
+        // Direct regression for `bobinson-20270101-0700` (`t=189.013` after Lucia LOD1 -> LOD0
+        // streaming on switch to Jason): `comp[4]` (VaM Lower Body + Legs, `8289v/13229t`) had
+        // `*(entry + COMP_SG_HD) == 0` while `COMP_DRW_HD != 0` and borrowed `comp[5]`'s legs SG.
+        // Previously `if plausible(r_drw) && plausible(r_sg)` skipped `comp[4]` completely from
+        // `pack_sg_overrides`, leaving vanilla `comp[4]` drawing against VaM's 77-bone remap!
+        let r_drw = 0x1d03_9900_00usize;
+        let target_sg = 0x138a_0c0c_0usize;
+        let cloned_drw = 0x245c_d350_000usize;
+        let entry = 0x27dc_3a94_0usize + 4 * nm::COMP_ENTRY_STRIDE;
+        let other_ped_entry = 0x27dc_9900_0usize + 4 * nm::COMP_ENTRY_STRIDE;
+
+        // 1. NULL `COMP_SG_HD` (`r_sg == 0`): MUST register `(r_drw, 0, target_sg, cloned_drw, entry)`.
+        let tup_null = build_host_pack_sg_override(r_drw, 0, target_sg, cloned_drw, entry)
+            .expect("NULL COMP_SG_HD body host must still register entry-keyed override");
+        assert_eq!(tup_null, (r_drw, 0, target_sg, cloned_drw, entry));
+
+        // 2. `get_comp_hook` matches on Frame 0 while `hd_sg == 0` AND keeps matching if RAGE9
+        //    asynchronously streams `COMP_SG_HD` from `0 -> 0x1366ee680` on the same `entry`!
+        assert_eq!(
+            ped_tex::match_pack_comp_override_entry(entry, r_drw, 0, &[tup_null]),
+            Some((target_sg, cloned_drw))
+        );
+        assert_eq!(
+            ped_tex::match_pack_comp_override_entry(entry, r_drw, 0x1366_ee68_0, &[tup_null]),
+            Some((target_sg, cloned_drw))
+        );
+        // 3. Another ped (or a newly rebuilt `CPedRenderData`) sharing `r_drw` MUST NOT match!
+        assert_eq!(
+            ped_tex::match_pack_comp_override_entry(other_ped_entry, r_drw, 0, &[tup_null]),
+            None
+        );
+
+        // 4. Non-null `COMP_SG_HD`: preserves `(r_drw, r_sg, target_sg, cloned_drw, 0)` Frame-0 safety.
+        let r_sg = 0x1366_ee68_0usize;
+        let tup_sg = build_host_pack_sg_override(r_drw, r_sg, target_sg, cloned_drw, entry)
+            .expect("non-null COMP_SG_HD body host must register sg-keyed override");
+        assert_eq!(tup_sg, (r_drw, r_sg, target_sg, cloned_drw, 0));
+        assert_eq!(
+            ped_tex::match_pack_comp_override_entry(entry, r_drw, r_sg, &[tup_sg]),
+            Some((target_sg, cloned_drw))
+        );
+        assert_eq!(
+            ped_tex::match_pack_comp_override_entry(entry, r_drw, 0x1395_7a64_0, &[tup_sg]),
+            None
+        );
+
+        // 5. Invalid/null drawable is always rejected.
+        assert_eq!(build_host_pack_sg_override(0, 0, target_sg, cloned_drw, entry), None);
+    }
+
+    #[test]
+    fn host_sg_sig_drift_detection() {
+        let base = vec![
+            (0x27dc_3a94_0usize, 6usize, 0x1d01_0000_0usize, 0x138a_0dac_0usize),
+            (0x27dc_3a94_0usize, 4usize, 0x1d03_9900_0usize, 0usize),
+            (0x27dc_3a94_0usize, 5usize, 0x1d02_0000_0usize, 0x138a_0c0c_0usize),
+        ];
+        assert!(!host_sg_sig_drifted(&base, &base));
+
+        let mut streamed_in = base.clone();
+        streamed_in[1].3 = 0x1366_ee68_0;
+        assert!(host_sg_sig_drifted(&base, &streamed_in));
+
+        let mut swapped_sg = streamed_in.clone();
+        swapped_sg[1].3 = 0x1395_7a64_0;
+        assert!(host_sg_sig_drifted(&streamed_in, &swapped_sg));
+
+        let mut cleared_sg = swapped_sg.clone();
+        cleared_sg[1].3 = 0;
+        assert!(host_sg_sig_drifted(&swapped_sg, &cleared_sg));
     }
 }
